@@ -18,6 +18,7 @@
 #[cfg(all(test, windows))]
 mod agility;
 #[cfg(windows)]
+mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
