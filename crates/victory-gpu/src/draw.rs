@@ -3561,6 +3561,29 @@ impl State {
                 look_audit(index, at, len, frame, uploaded, looks, looked == print, false);
                 if looked != print {
                     slot_painted(index);
+                    // The look audit: what the texture uploaded again is.
+                    // One the host wrote (a copy's or a bake's result)
+                    // holds on the card what title memory never got.
+                    if look_audit_on() {
+                        let view = heap.handle(index).and_then(crate::descriptor::view);
+                        let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                        if let Some(&View::Shader(resource, _)) = placed.as_ref().or(view.as_ref()) {
+                            let resource = resource as This;
+                            tracing::info!(
+                                slot = index,
+                                resource = format_args!("{:#x}", resource as usize),
+                                bytes = len,
+                                kind = ?crate::resource::texture_kind(resource),
+                                host_wrote = crate::texture::host_wrote(resource as usize),
+                                title_fills = crate::resource::title_fills(resource),
+                                alias = crate::resource::alias_of(resource).is_some(),
+                                had_copy = crate::resource::made_copy(resource).is_some(),
+                                landed_lately = crate::watch::landed_lately(at as usize, len as usize, 8),
+                                frames_after_upload = frame.saturating_sub(uploaded),
+                                "look audit: a texture found changed is uploaded again"
+                            );
+                        }
+                    }
                 }
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);

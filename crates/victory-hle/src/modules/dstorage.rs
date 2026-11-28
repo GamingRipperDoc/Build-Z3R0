@@ -1597,6 +1597,18 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // A test switch (`VICTORY_DSTORAGE_DELAY_MS`, unset: none): every
+    // request waits this long before it writes its destination. Its status
+    // entry comes after the write as always, so a title that waits for its
+    // requests sees them later and nothing else; one that uses a
+    // destination without waiting uses it before the bytes are there.
+    static DELAY: OnceLock<u64> = OnceLock::new();
+    let delay = *DELAY.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_DELAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    if delay > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
