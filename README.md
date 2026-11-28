@@ -106,8 +106,18 @@ What these runs do not show:
 
 ### Open problems
 
-- **Scrambled clothing texture.** Seen in one run of four. The cause is not
-  found.
+- **Clothing textures come out wrong in some runs.** The title composes a
+  character's clothing at run time from several source textures, and does so
+  again many times during a scene. Seen so far, each in one run: a shirt
+  drawn as a mosaic of scrambled blocks, a printed shirt without its print,
+  and a white shirt drawn dark with black blotches. The cause is not found.
+  A diagnostic (`VICTORY_LOOK_AUDIT=1`) shows the title rewriting textures
+  in parts after the layer has uploaded them, and the layer's check for
+  that reading too little of each texture to always notice. A wider check
+  (`VICTORY_LOOK_SPREAD=1`, `VICTORY_LOOK_WHOLE=1`) closes that gap at no
+  cost in frame time but does not fix the clothing: on 28 November 2026 two
+  of four runs with it had a clothing fault against none of six without, too
+  few runs to say it makes things worse. It is off by default.
 - **Texture memory is over the layer's own limit.** In every run the card held
   about 12.3 GB against the layer's line of about 11.0 GB, also with the scene
   at 1080p. The log warns in every run that textures changed after their
