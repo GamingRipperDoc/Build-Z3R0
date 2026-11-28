@@ -1016,6 +1016,128 @@ fn look_audit(index: u32, at: u64, len: u64, frame: u64, uploaded: u64, looks: u
     );
 }
 
+/// A source of a bake as the bake audit saw it: slot, memory, a digest of
+/// each 4 KiB page, the bake's frame and the looks made at it since.
+struct Baked {
+    slot: u32,
+    at: u64,
+    len: u64,
+    pages: Vec<u64>,
+    frame: u64,
+    checks: u8,
+}
+
+/// The sources of late bakes, until [`bake_audit_recheck`] has looked at
+/// them twice; and of each slot the pages its memory held at its last bake.
+static BAKED: std::sync::Mutex<Vec<Baked>> = std::sync::Mutex::new(Vec::new());
+type BakedLast = std::collections::HashMap<u32, (u64, u64, Vec<u64>)>;
+static BAKED_LAST: std::sync::Mutex<Option<BakedLast>> = std::sync::Mutex::new(None);
+
+/// The bake audit (with `VICTORY_LOOK_AUDIT=1`): of every source of a draw
+/// of the title's bake ([`State::bring_bake_sources`]) with title memory of
+/// up to 16 MiB, a line with the bake's target and what was known of the
+/// source when the bake was recorded (`state`: the slot shows its present
+/// view, it had a host copy, it is an alias of a texture the host writes,
+/// its contents are the host's own), whether that copy held the bytes its
+/// memory holds, whether shaders' writes were put into that memory in the
+/// last 8 frames, and how many of its pages changed since the bake before.
+/// [`bake_audit_recheck`] then says whether the memory changed after the
+/// bake: a bake reads its sources once, so one that read a texture still
+/// being filled keeps what it read.
+fn bake_audit(index: u32, resource: This, first: u32, target: (usize, Option<(u64, u32, u32)>), state: [bool; 4]) {
+    if !look_audit_on() {
+        return;
+    }
+    let Some((at, len)) = crate::texture::title_span(resource, first) else { return };
+    if len == 0 || len > 16 << 20 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let pages = crate::texture::page_prints(at, len);
+    let same = crate::texture::unchanged(resource, first);
+    let landed = crate::watch::landed_lately(at as usize, len as usize, 8);
+    let since = {
+        let mut last = BAKED_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match last.get_or_insert_with(BakedLast::new).insert(index, (at, len, pages.clone())) {
+            Some((was_at, was_len, before)) if was_at == at && was_len == len => {
+                (0..pages.len()).filter(|&i| pages[i] != before[i]).count() as i64
+            }
+            _ => -1,
+        }
+    };
+    let [shown, had_copy, alias, hosts] = state;
+    tracing::info!(
+        frame,
+        target = format_args!("{:#x}", target.0),
+        target_kind = ?target.1,
+        slot = index,
+        kind = ?crate::resource::texture_kind(resource),
+        address = format_args!("{at:#x}"),
+        bytes = len,
+        first_level = first,
+        shown,
+        had_copy,
+        alias,
+        hosts,
+        copy_same = same,
+        landed_lately = landed,
+        pages_changed_since_last_bake = since,
+        "bake audit: a source"
+    );
+    let mut baked = BAKED.lock().unwrap_or_else(|e| e.into_inner());
+    if baked.len() < 8192 {
+        baked.push(Baked { slot: index, at, len, pages, frame, checks: 0 });
+    }
+}
+
+/// The bake audit's looks at the sources of late bakes, 4 and 60 frames
+/// after each: see [`bake_audit`].
+fn bake_audit_recheck() {
+    if !look_audit_on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    // The due ones are taken out and looked at with no lock held: a look
+    // reads title memory and writes the log.
+    let mut due: Vec<Baked> = {
+        let mut baked = BAKED.lock().unwrap_or_else(|e| e.into_inner());
+        if baked.is_empty() {
+            return;
+        }
+        let (due, rest) = std::mem::take(&mut *baked)
+            .into_iter()
+            .partition(|b| frame >= b.frame + if b.checks == 0 { 4 } else { 60 });
+        *baked = rest;
+        due
+    };
+    due.retain_mut(|b| {
+        let now = crate::texture::page_prints(b.at, b.len);
+        let changed: Vec<usize> = (0..now.len()).filter(|&i| now[i] != b.pages[i]).collect();
+        if !changed.is_empty() {
+            let runs = 1 + changed.windows(2).filter(|pair| pair[1] != pair[0] + 1).count();
+            tracing::warn!(
+                slot = b.slot,
+                address = format_args!("{:#x}", b.at),
+                bytes = b.len,
+                pages = now.len(),
+                changed = changed.len(),
+                runs,
+                first = changed[0],
+                last = changed[changed.len() - 1],
+                baked_at = b.frame,
+                frames_after_bake = frame - b.frame,
+                "bake audit: a bake source's memory changed after the bake"
+            );
+            b.pages = now;
+        }
+        b.checks += 1;
+        b.checks < 2
+    });
+    if !due.is_empty() {
+        BAKED.lock().unwrap_or_else(|e| e.into_inner()).append(&mut due);
+    }
+}
+
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -2892,6 +3014,16 @@ impl State {
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
                 continue;
             };
+            if look_audit_on() {
+                let target = self.targets.first().map_or(0, |&t| t as usize);
+                let state = [
+                    shown,
+                    had_copy,
+                    crate::resource::alias_of(resource).is_some(),
+                    !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize),
+                ];
+                bake_audit(index, resource, first, (target, crate::resource::texture_kind(target as This)), state);
+            }
             // A view placed in the memory of a texture the host writes, in
             // another format (`crate::resource::alias_of`): `readable`
             // copies that texture's texels into it on the host, no upload.
@@ -3211,6 +3343,7 @@ impl State {
             }
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
+        bake_audit_recheck();
         let entered = std::time::Instant::now();
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
