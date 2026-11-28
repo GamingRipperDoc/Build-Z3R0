@@ -41,6 +41,15 @@ const COLUMNS: u32 = 60;
 /// blank and a note.
 const ROWS: usize = 20;
 const LINES: u32 = ROWS as u32 + 5;
+/// The console, and the picture row of each: only the one of the console picked is shown.
+const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
+const X_RES: &str = "VICTORY_MENU_RES";
+const S_RES: &str = "VICTORY_MENU_S_RES";
+const DLSS: &str = "VICTORY_MENU_DLSS";
+/// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
+/// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
+/// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
+const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -74,7 +83,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     // With CONSOLE, the profile: the launcher sets the builder's switch and what goes with it.
     Item { var: "VICTORY_MENU_RT", label: "RAY TRACING", values: &[("off", "OFF (LIGHT ESTIMATE)"), ("on", "ON (SLOWER OUTDOORS)")], live: false },
-    Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE",values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: X_RES, label: "SERIES X PICTURE",values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    // In place of SERIES X PICTURE when CONSOLE is Series S.
+    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540 (FASTEST)")], live: false },
     // The layer's switches.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
@@ -300,15 +311,43 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
+    /// The value of the setting `var` as the menu holds it now.
+    fn value(&self, var: &str) -> &str {
+        ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
+    }
+
+    /// Row `row` is left out: the picture row of the console not picked.
+    fn hidden(&self, row: usize) -> bool {
+        let series_s = self.value(CONSOLE) == "series-s";
+        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+    }
+
+    /// The rows shown, settings then actions.
+    fn rows(&self) -> Vec<usize> {
+        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+    }
+
+    /// The row shown `step` (+1 / -1) from the one picked, round the ends.
+    fn step(&self, step: isize) -> usize {
+        let rows = self.rows();
+        let n = rows.len() as isize;
+        match rows.iter().position(|r| *r == self.at) {
+            Some(p) => rows[(p as isize + step).rem_euclid(n) as usize],
+            None => rows.iter().copied().find(|r| *r > self.at).unwrap_or(rows[0]),
+        }
+    }
+
     fn lines(&self) -> Vec<String> {
-        let total = ITEMS.len() + ACTIONS.len();
-        let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let rows = self.rows();
+        let total = rows.len();
+        let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
             "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
-        for row in first..(first + ROWS).min(total) {
+        for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
@@ -339,6 +378,28 @@ impl Menu {
             self.apply_live(i);
         }
         self.note.clear();
+        self.match_series_s(item.var);
+    }
+
+    /// On Series S the scene's size and DLSS's mode are one choice: a change of either
+    /// (`changed`) sets the other. DLSS off is the game's 720, and 720 picked leaves it off.
+    fn match_series_s(&mut self, changed: &str) {
+        let (Some(dlss), Some(res)) = (ITEMS.iter().position(|i| i.var == DLSS), ITEMS.iter().position(|i| i.var == S_RES)) else {
+            return;
+        };
+        if self.value(CONSOLE) != "series-s" {
+            return;
+        }
+        let off = matches!(self.values[dlss].as_str(), "" | "off");
+        if changed == DLSS {
+            let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
+            size.clone_into(&mut self.values[res]);
+        } else if changed == S_RES
+            && !(off && self.values[res] == "720")
+            && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
+        {
+            (*mode).clone_into(&mut self.values[dlss]);
+        }
     }
 
     /// A setting the build reads at each use: changed in this run's environment at once.
@@ -468,7 +529,6 @@ impl Menu {
         if pressed.is_empty() {
             return;
         }
-        let total = ITEMS.len() + ACTIONS.len();
         for vk in pressed {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
@@ -481,8 +541,8 @@ impl Menu {
                 continue;
             }
             match vk {
-                VK_UP => self.at = (self.at + total - 1) % total,
-                VK_DOWN => self.at = (self.at + 1) % total,
+                VK_UP => self.at = self.step(-1),
+                VK_DOWN => self.at = self.step(1),
                 VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
@@ -614,6 +674,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_picture_line_is_the_consoles() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        menu.started = menu.values.clone();
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        let (console, rt, x, s, dlss) = (at(CONSOLE), at("VICTORY_MENU_RT"), at(X_RES), at(S_RES), at(DLSS));
+        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        "series-x".clone_into(&mut menu.values[console]);
+        assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
+        // down from the ray tracing line: the Series X line, never the hidden one
+        menu.at = rt;
+        assert_eq!(menu.step(1), x);
+        assert!(!menu.rows().contains(&s));
+        "series-s".clone_into(&mut menu.values[console]);
+        assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
+        assert_eq!(menu.step(1), s);
+        assert_eq!(menu.step(-1), console);
+        // the size and DLSS's mode follow each other on Series S
+        "quality".clone_into(&mut menu.values[dlss]);
+        "720".clone_into(&mut menu.values[s]);
+        menu.change(s, 1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("626", "balanced"));
+        menu.change(s, 1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
+        "off".clone_into(&mut menu.values[dlss]);
+        menu.change(dlss, -1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "dlaa"));
+        "off".clone_into(&mut menu.values[dlss]);
+        "626".clone_into(&mut menu.values[s]);
+        menu.change(s, -1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
+        menu.change(s, 2);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
     }
 
     #[test]
