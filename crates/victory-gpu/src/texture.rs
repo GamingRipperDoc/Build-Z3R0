@@ -1811,6 +1811,27 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// A digest of every 4 KiB of the title memory `[at, at + len)`, for the
+/// look audit (`VICTORY_LOOK_AUDIT=1`): [`fingerprint`] reads 48 KiB of a
+/// texture, this reads all of it. Read through the kernel as that is, so
+/// pages not there count as zeros.
+pub(crate) fn page_prints(at: u64, len: u64) -> Vec<u64> {
+    const PAGE: usize = 4 << 10;
+    const CHUNK: usize = 64 << 10;
+    let len = len as usize;
+    let mut prints = Vec::with_capacity(len.div_ceil(PAGE));
+    let mut read = vec![0u8; CHUNK];
+    let mut from = 0;
+    while from < len {
+        let bytes = CHUNK.min(len - from);
+        read[..bytes].fill(0);
+        crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+        prints.extend(read[..bytes].chunks(PAGE).map(|page| digest(page).0 as u64));
+        from += bytes;
+    }
+    prints
+}
+
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging

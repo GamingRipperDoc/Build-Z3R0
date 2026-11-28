@@ -922,6 +922,68 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+
+/// `VICTORY_LOOK_AUDIT=1` (a diagnostic; off by default).
+fn look_audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOK_AUDIT").is_some_and(|v| v == "1"))
+}
+
+/// Since the start, with the look audit: audits made, and those that found
+/// a texture's memory changed where the look's samples were as before.
+pub(crate) static LOOK_AUDITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The look audit (`VICTORY_LOOK_AUDIT=1`): a look at an uploaded texture
+/// picked by index reads 48 KiB of it (`texture::fingerprint`); this reads
+/// all of a texture of 256 KiB to 16 MiB at its upload and at every look,
+/// and says when 4 KiB pages of it changed since the time before while the
+/// look's samples did not (`sample_same`): the host copy then keeps the
+/// bytes from before. `record` alone at an upload. With the audit the looks
+/// also go on every 400 frames past `RECHECK_FRAMES`.
+#[allow(clippy::too_many_arguments)]
+fn look_audit(index: u32, at: u64, len: u64, frame: u64, uploaded: u64, looks: u8, sample_same: bool, record: bool) {
+    if !look_audit_on() || !(256 << 10..=16 << 20).contains(&len) {
+        return;
+    }
+    type Seen = std::collections::HashMap<u32, (u64, u64, Vec<u64>)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let now = crate::texture::page_prints(at, len);
+    let before = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.get_or_insert_with(Seen::new).insert(index, (at, len, now.clone()))
+    };
+    if record {
+        return;
+    }
+    LOOK_AUDITS[0].fetch_add(1, Ordering::Relaxed);
+    let Some((was_at, was_len, before)) = before else { return };
+    if was_at != at || was_len != len {
+        return;
+    }
+    let changed: Vec<usize> = (0..now.len()).filter(|&i| now[i] != before[i]).collect();
+    if changed.is_empty() {
+        return;
+    }
+    // Runs of changed pages one after the other.
+    let runs = 1 + changed.windows(2).filter(|pair| pair[1] != pair[0] + 1).count();
+    let missed = if sample_same { LOOK_AUDITS[1].fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+    tracing::warn!(
+        slot = index,
+        address = format_args!("{at:#x}"),
+        bytes = len,
+        pages = now.len(),
+        changed = changed.len(),
+        runs,
+        first = changed[0],
+        last = changed[changed.len() - 1],
+        frames_after_upload = frame.saturating_sub(uploaded),
+        looks,
+        sample_same,
+        missed,
+        "look audit: pages of an uploaded texture changed since the time before"
+    );
+}
+
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -3331,11 +3393,13 @@ impl State {
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
+                look_audit(index, at, len, frame, uploaded, looks, looked == print, false);
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None if look_audit_on() => Told::Recheck(frame + 400, (at, len), print, looks, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
@@ -3582,7 +3646,10 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|(at, len)| {
+                    look_audit(index, at, len, frame, frame, 0, true, true);
+                    (at, len, crate::texture::fingerprint(at, len))
+                })
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
@@ -3705,7 +3772,10 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    look_audit(index, at, len, frame, frame, 0, true, true);
+                    (at, len, crate::texture::fingerprint(at, len))
+                })
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
