@@ -1,3 +1,35 @@
+# Project VC
+
+A personal build of [victory-fork](https://github.com/fxceless/victory-fork)
+by fxceless, kept for one PC: Windows 10 22H2 with an AMD Radeon RX 9070 XT.
+It holds no game files.
+
+**What differs here from victory-fork.** This tree is victory-fork `main` at
+commit `2f3f399` plus four changes that were open pull requests there when
+this was put together. They are what makes the title start and draw correctly
+on Windows 10 and on AMD cards:
+
+- [#1216](https://github.com/fxceless/victory-fork/pull/1216) by
+  GamingRipperDoc: a slot picked by index is read as a constant buffer only
+  if it holds one.
+- [#402](https://github.com/fxceless/victory-fork/pull/402) by domints:
+  Windows 10 loads the D3D12 Agility SDK runtime for shader model 6.6.
+- [#317](https://github.com/fxceless/victory-fork/pull/317) by mynzjerko:
+  a shader change that avoids a crash in AMD's compiler.
+- [#1213](https://github.com/fxceless/victory-fork/pull/1213) by IxMxAMAR:
+  a second shader change that avoids a crash in AMD's compiler.
+
+\#402 and #1213 did not merge cleanly onto that commit; the merges here were
+resolved by hand and are not their authors' work.
+
+**Credit.** The code is the work of the people named in the section below and
+in the Credits further down, and of the pull request authors above. The
+licence is GPL-3.0, as upstream (see `LICENSE`).
+
+The rest of this file is victory-fork's own README, unchanged.
+
+---
+
 # VIctory fork
 
 **As of 27 November 2026 this repository is based on
