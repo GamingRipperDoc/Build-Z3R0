@@ -923,6 +923,38 @@ fn heap_recheck() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
 
+/// The slots of textures picked by index that a look found changed after
+/// their upload: ones the title fills in parts, over frames, with nothing
+/// to tell of it. Their looks read all of the texture ([`slot_print`]).
+static PAINTED: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+
+/// A look found slot `index`'s texture changed after its upload.
+fn slot_painted(index: u32) {
+    let mut painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
+    let painted = painted.get_or_insert_with(Default::default);
+    // (A slot is written with other textures over a run: not kept for good.)
+    if painted.len() >= 4096 {
+        painted.clear();
+    }
+    painted.insert(index);
+}
+
+/// The fingerprint a look at slot `index`'s texture compares: of 48 KiB of
+/// it (`texture::fingerprint`), or of all of it, up to 16 MiB, once a look
+/// has found it changed after an upload ([`PAINTED`]): a texture filled in
+/// parts was uploaded with some of them, and a later part between the
+/// pieces a look reads left the card with a mosaic of the texture and of
+/// what its memory held before (one run in seven of the opening, a shirt).
+/// `VICTORY_LOOK_WHOLE=1`; off by default (48 KiB always), as
+/// `VICTORY_LOOK_SPREAD` is and for the same reason.
+fn slot_print(index: u32, at: u64, len: u64) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = len <= 16 << 20
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_LOOK_WHOLE").is_some_and(|v| v == "1"))
+        && PAINTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|painted| painted.contains(&index));
+    if whole { crate::texture::fingerprint_whole(at, len) } else { crate::texture::fingerprint(at, len) }
+}
+
 /// `VICTORY_LOOK_AUDIT=1` (a diagnostic; off by default).
 fn look_audit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3392,8 +3424,11 @@ impl State {
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
+                let looked = timed(0, || slot_print(index, at, len));
                 look_audit(index, at, len, frame, uploaded, looks, looked == print, false);
+                if looked != print {
+                    slot_painted(index);
+                }
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
@@ -3648,7 +3683,7 @@ impl State {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                     memory.map(|(at, len)| {
                     look_audit(index, at, len, frame, frame, 0, true, true);
-                    (at, len, crate::texture::fingerprint(at, len))
+                    (at, len, slot_print(index, at, len))
                 })
                 });
                 tells.tell(index, write, match memory {
@@ -3774,7 +3809,7 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| {
                     look_audit(index, at, len, frame, frame, 0, true, true);
-                    (at, len, crate::texture::fingerprint(at, len))
+                    (at, len, slot_print(index, at, len))
                 })
             });
             rest(6, || crate::texture::unstage(resource));

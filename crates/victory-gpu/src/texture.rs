@@ -1781,10 +1781,15 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 }
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
-/// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
+/// it up to 48 KiB, else of 16 KiB at its start and 2 KiB of every 32 KiB
+/// after it (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    fingerprint_as(at, len, spread_looks())
+}
+
+/// [`fingerprint`], with the pieces spread over the texture or not.
+fn fingerprint_as(at: u64, len: u64, spread: bool) -> u64 {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1801,6 +1806,21 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         };
         if len <= 3 * WINDOW {
             take(0, len);
+        } else if spread {
+            // The first window, then 2 KiB of every 32 KiB: a texture is
+            // also filled in parts after its upload (pages 27 to 511 of 544
+            // in one run of the look audit, of which the windows at the
+            // start and the end saw nothing; 88 KiB right after the first
+            // window of a 4 MiB one in another), and a part that lies
+            // between three windows is one the card never gets. Any part of
+            // 32 KiB or more now holds a piece.
+            take(0, WINDOW);
+            let mut from = WINDOW;
+            while from + PIECE <= len {
+                take(from, PIECE);
+                from += EVERY;
+            }
+            take(len - PIECE, PIECE);
         } else {
             take(0, WINDOW);
             take((len / 2) & !0xfff, WINDOW);
@@ -1809,6 +1829,62 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
+}
+
+/// The pieces [`fingerprint`] reads of a texture of more than 48 KiB after
+/// its first window, and how far apart.
+const PIECE: usize = 2 << 10;
+const EVERY: usize = 32 << 10;
+
+/// Whether [`fingerprint`] reads pieces spread over all of a larger
+/// texture (`VICTORY_LOOK_SPREAD=1`; off by default: three windows at the
+/// start, the middle and the end). Off until runs show what it does to the
+/// picture: with it the look audit found no change missed in one run of the
+/// opening, at no cost in frame time, but that run's bakes left a shirt
+/// without its print, and whether the two are connected is not known.
+fn spread_looks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOK_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// A fingerprint of all of the title memory `[at, at + len)`, never 0: for
+/// the looks at a texture that was found changed after its upload
+/// (`draw::slot_print`), which is one being filled in parts.
+pub(crate) fn fingerprint_whole(at: u64, len: u64) -> u64 {
+    let mut print = 0u64;
+    for page in page_prints(at, len) {
+        print = (print.rotate_left(5) ^ page).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    print | 1
+}
+
+#[cfg(test)]
+mod look_tests {
+    /// A part of a texture rewritten between the old three windows changes
+    /// the fingerprint, and any byte changes the whole one.
+    #[test]
+    fn a_part_between_the_windows_is_seen() {
+        let mut memory = vec![7u8; 2 << 20];
+        let (at, len) = (memory.as_ptr() as u64, memory.len() as u64);
+        let (before, whole) = (super::fingerprint_as(at, len, true), super::fingerprint_whole(at, len));
+        let windows = super::fingerprint_as(at, len, false);
+        // 64 KiB a quarter of the way in: far from the start, middle and end.
+        memory[512 << 10..576 << 10].fill(9);
+        assert_ne!(super::fingerprint_as(at, len, true), before);
+        assert_ne!(super::fingerprint_whole(at, len), whole);
+        memory[512 << 10..576 << 10].fill(7);
+        assert_eq!(super::fingerprint_as(at, len, true), before);
+        // 32 KiB right after the first window.
+        memory[20 << 10..52 << 10].fill(9);
+        assert_ne!(super::fingerprint_as(at, len, true), before);
+        memory[20 << 10..52 << 10].fill(7);
+        // The three windows see none of it.
+        memory[512 << 10..576 << 10].fill(9);
+        assert_eq!(super::fingerprint_as(at, len, false), windows);
+        memory[512 << 10..576 << 10].fill(7);
+        memory[(1 << 20) + 5] = 8;
+        assert_ne!(super::fingerprint_whole(at, len), whole);
+    }
 }
 
 /// A digest of every 4 KiB of the title memory `[at, at + len)`, for the
