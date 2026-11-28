@@ -114,9 +114,17 @@ What these runs do not show:
   upload. Whether this is connected to the scrambled texture is not known.
 - **Memory is tight on 32 GB.** The process holds 28 to 29 GB and free RAM
   falls below 2 GB.
-- **Ray tracing is not tested on this tree.** It is off unless
-  `VICTORY_BVH_BUILDER=1` is set, and the launcher does not set it. Indoor
-  light comes from the layer's ambient estimate instead.
+- **Ray tracing does not survive the opening.** It is off unless
+  `VICTORY_BVH_BUILDER=1` is set, and the launcher does not set it; indoor
+  light then comes from the layer's ambient estimate. With it on
+  (28 November 2026, diagnostics build, two runs) the picture looked right
+  but neither run reached five minutes. One ended at about two minutes with
+  a crash in the title's own code. The other ended at just under five
+  minutes when the card was lost (`0x887A0005`), after frame times between
+  40 ms and 4 s. The process asked for about 32 GB against about 26 GB
+  without ray tracing, and free RAM fell under 0.5 GB. A browser was open
+  on the PC in both runs and held several GB, so how much of this is ray
+  tracing alone is not measured.
 
 ### Findings from the earlier code line
 
