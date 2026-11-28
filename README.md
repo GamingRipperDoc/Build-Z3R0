@@ -170,6 +170,9 @@ full history is kept.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the original project, with the loader, the runtime services,
   the Direct3D 12 back end and the shader recompiler.
+- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis
+  (zeex64): the fix for black beaches (its commit `f165475`), ported here
+  by hand.
 - **domints**, **mynzjerko** and **IxMxAMAR**: the three pull requests named
   above, which this build relies on.
 - The other projects and people named in the upstream Credits, which are kept
