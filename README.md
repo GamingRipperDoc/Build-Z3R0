@@ -142,7 +142,18 @@ What these runs do not show:
   40 ms and 4 s. The process asked for about 32 GB against about 26 GB
   without ray tracing, and free RAM fell under 0.5 GB. A browser was open
   on the PC in both runs and held several GB, so how much of this is ray
-  tracing alone is not measured.
+  tracing alone is not measured. Later the same day, with the browser
+  closed and the three switches upstream's built-in launcher sets beside
+  ray tracing (`VICTORY_DYNAMIC_WAIT=1`, `VICTORY_WATER_LIGHT=1`,
+  `VICTORY_POOL_FULLEST=0`), the indoor scenes of the opening ran lit as
+  they should be, at 30 to 34 frames a second on the release build; without
+  ray tracing the faces there are nearly black. Every run still lost the
+  card (`0x887A0006`), most at the cut to the first outdoor scene after
+  about 190 to 205 seconds, on the Series S profile as well. One
+  diagnostics run named a page fault on the card at an address no
+  allocation of the layer's owns. With `VICTORY_POOL_FULLEST=0` the
+  diagnostics build also reports textures placed in pieces of memory
+  smaller than their first level; whether that is the fault is not known.
 
 ### Findings from the earlier code line
 
