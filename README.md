@@ -549,8 +549,8 @@ The rules:
 - **A new switch is off by default** unless you measured that it helps; say
   what you measured.
 - **Changes reach `main` through pull requests.** The branch is protected:
-  a pull request needs one approval, and `main` cannot be force-pushed or
-  deleted.
+  a pull request needs one approval and a passing check run, and `main`
+  cannot be force-pushed or deleted.
 - **Check before you send.** Every pull request is built and tested
   automatically; the first one from a new contributor starts once the owner
   allows it. Run the same checks yourself first:
@@ -560,6 +560,13 @@ The rules:
   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   cargo test --workspace --locked
   ```
+
+  The automatic run has no graphics card, and on a PC that has one some
+  tests run on the card. On the RX 9070 XT one `victory-shader` test
+  (`the_record_count_of_a_structured_buffer_read_by_index`) stops the test
+  program with an access violation; why is not yet known. The asset-policy
+  test in `xtask` fails while files it does not allow lie in your checkout,
+  untracked ones too.
 
 - The licence is GPL-3.0-or-later, and your changes come under it.
 
