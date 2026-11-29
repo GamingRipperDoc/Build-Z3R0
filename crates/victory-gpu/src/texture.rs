@@ -128,6 +128,22 @@ const HOT_FRAMES: u64 = 64;
 /// the start (the six-star screen of the first seconds, which the hash
 /// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
 /// only, as before.
+/// Every how many frames a guarded texture the guard saw no write to is
+/// hashed anyway, by the texture's address so that they take turns
+/// (`VICTORY_TEXTURE_HASH_EVERY=<n>`, 8 if not given). The hash is there for
+/// writes through another view of the texture's pages, which the guard does
+/// not see; one it finds makes the texture hot ([`hot_textures`]) and hashed
+/// at every check from then on for a while. A diagnostics timeline of
+/// gameplay (tl-own6, 2026-11-29) had 35 MB a frame copied and hashed this
+/// way, 0.4 MB of it changed and no change the guard did not see: the copy
+/// and the hash were ~280 ms a second of the threads' time (WPR prof-own6).
+fn hash_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 1).unwrap_or(8)
+    })
+}
+
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
@@ -1481,13 +1497,13 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            let hash_every = hash_every();
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
