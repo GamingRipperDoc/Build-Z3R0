@@ -4448,6 +4448,22 @@ impl Host {
         })
     }
 
+    /// Whether the host device is a software adapter (WARP: the checks'
+    /// machine has no card, and tests of what only a card does skip there).
+    /// Told by the adapter's flag or by its maker: Microsoft's (0x1414) is
+    /// the software one under whatever name and flags a machine without a
+    /// card gives it; an adapter that does not answer counts as software
+    /// too.
+    #[cfg(test)]
+    pub(crate) fn software(&self) -> bool {
+        const MICROSOFT: u32 = 0x1414;
+        // SAFETY: a plain query.
+        match self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()) {
+            Some(d) => d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == MICROSOFT,
+            None => true,
+        }
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
