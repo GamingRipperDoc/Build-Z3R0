@@ -1674,6 +1674,7 @@ impl HwRtManager {
     }
 
     fn execute_blas_batch(&self, list: &HostList, builds: &[OwnedBuild]) {
+        let _span = crate::timeline::span("hwrt: BLAS batch");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
         };
@@ -2097,6 +2098,7 @@ impl HwRtManager {
             self.execute_blas_batch(list, std::slice::from_ref(b));
             return;
         }
+        let _span = crate::timeline::span("hwrt: TLAS build");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
         };
@@ -2717,6 +2719,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// pipeline of its own, which the list's state then sets again.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let Some(mgr) = manager() else { return false };
+    let _span = crate::timeline::span("hwrt: an op");
     let mut clobbered = false;
     match op {
         HwRtOp::Build(builds) => {
