@@ -1454,6 +1454,15 @@ const GUARDED: u8 = 3;
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
 
+/// `VICTORY_VERIFY_COPIES=<KiB>`: the largest refreshed range compared whole
+/// with title memory ([`Shadow::verify`]); 0 or unset: none.
+fn verify_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_VERIFY_COPIES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) << 10
+    })
+}
+
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
@@ -4057,6 +4066,10 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        // The test switch asks and compares at every refresh.
+        if verify_most() != 0 {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -4097,6 +4110,7 @@ impl Shadow {
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
+                self.verify(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -4115,6 +4129,108 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// Test switch (`VICTORY_VERIFY_COPIES=<KiB>`; off by default): after
+    /// every refresh that trusted the write watch or the guards, a range of
+    /// up to that many KiB is read whole from title memory and compared
+    /// with the copy. Where they differ it is said (with whether the copy
+    /// held only zeros there) once the same span differs with the same
+    /// title bytes on three refreshes in a row: a write of the title's
+    /// that arrives between the refresh and the look is copied by the next
+    /// refresh, and one still going on changes the bytes. Unless
+    /// `VICTORY_VERIFY_HEAL=0` the span is then copied again. With the
+    /// switch on no refresh is answered without asking
+    /// ([`Shadow::nothing_new`]).
+    fn verify(&self, from: usize, to: usize) {
+        let most = verify_most();
+        if most == 0
+            || to - from > most
+            || self.place.is_some()
+            || self.written.load(Ordering::Relaxed)
+            || self.changes_only.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        static HEAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let heal = *HEAL.get_or_init(|| std::env::var_os("VICTORY_VERIFY_HEAL").is_none_or(|v| v != "0"));
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(to - from, 0);
+            // (A page that is not mapped: nothing to compare with.)
+            if !crate::host::read_into(from as *const u8, title) {
+                return;
+            }
+            let start = self.start as usize;
+            // SAFETY: `[from, to)` lies inside the buffer (`update`), so
+            // these bytes are inside the copy's mapping.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), to - from) };
+            // Ranges found differing: how many refreshes in a row with the
+            // same title bytes in the same span (a write that is still
+            // going on changes them and starts the count again).
+            static DIFFERING: Mutex<Option<std::collections::HashMap<(u64, usize, usize), (u32, u64)>>> =
+                Mutex::new(None);
+            static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let key = (self.id, from, to);
+            let Some(a) = first_difference(held, title) else {
+                if let Some(map) = DIFFERING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    map.remove(&key);
+                }
+                return;
+            };
+            let b = last_difference(held, title).unwrap_or(a);
+            let print = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (a, b).hash(&mut h);
+                title[a..=b].hash(&mut h);
+                h.finish()
+            };
+            let times = {
+                let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = map.get_or_insert_with(Default::default).entry(key).or_insert((0, print));
+                *entry = if entry.1 == print { (entry.0 + 1, print) } else { (1, print) };
+                entry.0
+            };
+            let once = COUNTS[0].fetch_add(u64::from(times == 1), Ordering::Relaxed) + u64::from(times == 1);
+            if times == 1 && once.is_power_of_two() {
+                tracing::info!(
+                    differed_once = once,
+                    stale = COUNTS[1].load(Ordering::Relaxed),
+                    "verify: refreshed ranges that differed from title memory (VICTORY_VERIFY_COPIES)"
+                );
+            }
+            if times != 3 {
+                return;
+            }
+            let said = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if said <= 2000 || said.is_power_of_two() {
+                tracing::warn!(
+                    said,
+                    frame = crate::frame::current(),
+                    copy = self.id,
+                    copy_start = format_args!("{start:#x}"),
+                    copy_bytes = self.len,
+                    range = format_args!("{from:#x}..{to:#x}"),
+                    first = format_args!("{:#x}", from + a),
+                    span = b + 1 - a,
+                    held_zeros = held[a..=b].iter().all(|&x| x == 0),
+                    title_zeros = title[a..=b].iter().all(|&x| x == 0),
+                    on_the_card = self.card.is_some(),
+                    watched = self.watched.load(Ordering::Relaxed),
+                    heal,
+                    "verify: a host copy is stale after three refreshes with title memory unchanged (VICTORY_VERIFY_COPIES)"
+                );
+            }
+            if heal {
+                self.copy(from + a, from + b + 1);
+                if let Some(map) = DIFFERING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    map.remove(&key);
+                }
+            }
+        });
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
