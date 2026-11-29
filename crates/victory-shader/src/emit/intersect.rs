@@ -277,7 +277,10 @@ impl<'a> Lower<'a> {
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
                 (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
             }
-            NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
+            NodeAt::Memory { low, high, .. }
+                if !crate::emit::memory_near()
+                    || (crate::emit::memory_near_local() && crate::spill::is_spilled(self.x.native)) =>
+            {
                 // (As it was: `VICTORY_MEMORY_NEAR=0`.)
                 let (low, high) = self.address_plus(low, high, 64);
                 let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
@@ -297,6 +300,17 @@ impl<'a> Lower<'a> {
                 // The same page: the same copy, 64 bytes on.
                 self.cur = near;
                 let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
+                // (`VICTORY_MEMORY_NEAR=2`: through a handle of this block's own,
+                // at the slot the first half's look found.)
+                let own = if crate::emit::memory_near_local() {
+                    self.looks.iter().rev().find(|l| l.view == Some(handle)).map(|l| l.slot)
+                } else {
+                    None
+                };
+                let handle = match own {
+                    Some(slot) => self.memory_handle(near, slot),
+                    None => handle,
+                };
                 let near_at = NodeAt::Memory { handle, byte: near_byte, low, high, mapped };
                 let near_words = self.bvh_node_words(near_at, None, 0, 12);
                 let near_end = self.cur;

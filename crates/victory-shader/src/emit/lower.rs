@@ -3798,6 +3798,8 @@ impl<'a> Lower<'a> {
         // The earlier look's page: its view, the same start.
         self.cur = short;
         let view = match look.view {
+            // (`VICTORY_MEMORY_NEAR=2`: a handle of this block's own.)
+            _ if super::memory_near_local() => self.memory_handle(short, look.slot),
             Some(view) => view,
             None if look.base == base => {
                 let view = self.memory_handle(look.home, look.slot);

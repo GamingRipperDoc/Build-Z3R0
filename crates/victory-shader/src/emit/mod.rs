@@ -280,12 +280,40 @@ pub fn builder_fences() -> bool {
 /// Whether a load by address in a program that walks the title's structures
 /// takes the copy an earlier load of the same 64 KiB page found, without a
 /// look in the directory of its own (`lower.rs` `memory_near`;
-/// `VICTORY_MEMORY_NEAR=0`: every load looks). The same bytes are read
-/// either way: the switch is for measuring what the looks cost. Part of the
-/// translation: the shader cache keys on it.
+/// `VICTORY_MEMORY_NEAR=1`: on). The same bytes are meant to be read either
+/// way. Part of the translation: the shader cache keys on it.
+///
+/// Off unless asked for. On a Radeon RX 9070 XT (Windows 10) every run with
+/// the title's ray tracing and this on lost the device (0x887A0006, the
+/// display driver's timeout), 13 to 35 s after the structure builder
+/// started or at the first outdoor scene: 15 of 15 runs on 28 November
+/// 2026 (11 on this tree, 4 on test trees), against none of the first 4
+/// with it off. The pair that told it apart: this tree at upstream 3e573d2
+/// (before the shared looks came in f299fba) ran the opening, and the same
+/// with only f299fba's translator changes lost the device. Why the card
+/// stops is not known. What is read is the same; what changes is the code
+/// the driver's compiler gets: one non-uniform view handle used in many
+/// blocks inside the walk loops, and a branch at every load. Upstream ran
+/// this on a GeForce RTX 4070 without a loss.
 pub fn memory_near() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
+    memory_near_mode() != 0
+}
+
+/// `VICTORY_MEMORY_NEAR=2`: as 1, but a load that takes an earlier look's
+/// copy reads it through a handle made in its own block, and the structure
+/// builder's programs read a node's second half as before. A test of
+/// whether the handle used in many blocks is what the Radeon stops at.
+pub fn memory_near_local() -> bool {
+    memory_near_mode() == 2
+}
+
+fn memory_near_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_MEMORY_NEAR").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Whether the structure builder's accesses through its root views stay near

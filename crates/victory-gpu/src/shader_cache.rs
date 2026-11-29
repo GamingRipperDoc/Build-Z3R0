@@ -77,6 +77,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            // (It was not here at first: a run with it set to 0 was served
+            // the translations cached with it on, and the test said nothing.)
+            "VICTORY_MEMORY_NEAR",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
