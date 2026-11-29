@@ -2809,6 +2809,7 @@ struct Flight {
 }
 
 /// One thing in the line of what waits for the card, in order.
+#[allow(clippy::large_enum_variant)]
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
@@ -3035,7 +3036,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -3591,7 +3592,7 @@ pub(crate) mod slot_stats {
         }
         let per = |n: u64| n as f64 / frames;
         let sizes: Vec<String> = made.iter().map(|c| format!("{:.0}/{:.0}", per(c[0]), per(c[1]))).collect();
-        let at_refusal = |i: usize| if refused[0] == 0 { 0 } else { refused[i] / refused[0] };
+        let at_refusal = |i: usize| refused[i].checked_div(refused[0]).unwrap_or(0);
         tracing::info!(
             "dynamic descriptor slots taken per frame: {:.0} in {:.0} tables ({:.0} for draws, {:.0} for dispatches) and {:.0} \
              for root views; tables/slots by size 1, 2-8, 9-16, 17-32, 33-64, 65-128, 129 and more: {}; the list had the \
@@ -4139,6 +4140,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+// Used by the diagnostics build only.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod font;
 mod menu;
@@ -8633,6 +8636,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[allow(dead_code)]
     Title,
     Nothing,
     /// Another part of the submission begins.

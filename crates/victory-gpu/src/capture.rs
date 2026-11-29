@@ -489,6 +489,7 @@ pub(crate) fn dump_bakes() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,

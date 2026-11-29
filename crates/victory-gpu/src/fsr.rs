@@ -261,7 +261,7 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
         return;
     }
     let seen = SEEN.fetch_add(1, Relaxed);
-    if seen >= 50 && seen % 1000 != 0 {
+    if seen >= 50 && !seen.is_multiple_of(1000) {
         return;
     }
     let mut len = 0;
