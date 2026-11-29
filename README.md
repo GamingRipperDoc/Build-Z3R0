@@ -6,7 +6,24 @@ none of its results include game pictures or text.
 
 It is a personal working copy, not a new project: almost all of the code is
 other people's work (see [Credits](#credits)). What is ours is the choice of
-changes that make it run on this PC, one fix, and the measurements below.
+changes that make it run on this PC, a few fixes, some diagnostic switches,
+and the measurements below.
+
+## Where it stands
+
+On 29 November 2026, on the PC below, at 2560x1440 with the shader cache
+filled:
+
+| | Ray tracing off | Ray tracing on (`-RayTracing`) |
+|---|---|---|
+| Opening, mostly indoors | about 28 frames a second | 28 to 35 frames a second indoors |
+| First outdoor scene | about 30 frames a second | 12 to 22 frames a second, different from run to run |
+| Crashes and card losses | none in the opening | none in 13 of 13 runs since the fix of 28 November |
+| Indoor light | an estimate; faces nearly black | as it should be |
+
+Not solved: the slow outdoor scene with ray tracing, wrong clothing and
+vehicle colours in some runs, and memory that is tight on 32 GB. The details
+are under [What we measured](#what-we-measured).
 
 ## The PC it is tested on
 
@@ -35,6 +52,15 @@ commit `2f3f399`, plus four changes that were open pull requests there on
 \#402 and #1213 did not merge cleanly onto that commit. The merges here were
 resolved by hand; any mistake in them is ours, not their authors'.
 
+On top of that are our own changes:
+
+| Change | What it does |
+|---|---|
+| Ray-tracing fix (`5af636f`) | Turns off one upstream shortcut in the ray programs, which lost the card on this Radeon in every run, and adds its switch to the shader cache key. See [Open problems](#open-problems) |
+| Black beaches (`a973ff0`) | A fix from ReVIctory, ported by hand |
+| `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
+| Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
+
 ## How to run it
 
 You need Windows 10 or 11 (x64), 32 GB of RAM, an SSD,
@@ -61,6 +87,12 @@ scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off
 - Our runs set `VICTORY_CACHE_DIR` to a folder outside the source tree; the
   layer refuses a cache folder inside it.
 - Logs go to `%LOCALAPPDATA%\victory\logs`.
+
+With ray tracing on:
+
+```powershell
+scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off -RayTracing
+```
 
 Other launcher options we have used: `-Res 1080to1440` (scene drawn at 1080p),
 `-Build diag` (the diagnostics build, slower), `-RayTracing` (the title's own
@@ -175,7 +207,12 @@ What these runs do not show:
   | `-RayTracing` (textures to 75 % of the card's budget, windows of title memory up to 2 GB on the card) | 45.0, 76.5, 67.7 and 60.0 ms |
   | The same with `VICTORY_MEMORY_NEAR=2` | 82.7 and 46.4 ms (52.6 ms with the cache not yet filled) |
   | The same with all ray memory in the PC's memory (`VICTORY_MEMORY_CARD_MB=0`) | 58.2 ms |
+  | Textures to 70 % and windows up to 4 GB on the card | 56.6 ms |
   | All ray memory forced onto the card (a test build, with two sets of the other memory settings) | 130 and 95 ms, the card over its budget |
+
+  `-RayTracing` uses the settings of the fastest run (45.0 ms). They are
+  not shown to be faster than the ordinary ones: runs with the same
+  settings differ by more than the settings do.
 
   So outdoors it runs at 12 to 22 frames a second. The card is the limit
   there: within one run it goes back and forth every few seconds between
@@ -229,7 +266,7 @@ full history is kept.
   above, which this build relies on.
 - The other projects and people named in the upstream Credits, which are kept
   in [docs/README-victory-fork.md](docs/README-victory-fork.md).
-- The measurements here and #1216 were made with
+- The measurements here, #1216 and the ray-tracing fix were made with
   [Claude Code](https://claude.com/claude-code).
 
 ## More to read
