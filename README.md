@@ -11,15 +11,20 @@ and the measurements below.
 
 ## Where it stands
 
-On 29 November 2026, on the PC below, at 2560x1440 with the shader cache
-filled:
+On 28 and 29 November 2026, on the PC below, at 2560x1440 with the shader
+cache filled:
 
 | | Ray tracing off | Ray tracing on (`-RayTracing`) |
 |---|---|---|
-| Opening, mostly indoors | about 28 frames a second | 28 to 35 frames a second indoors |
-| First outdoor scene | about 30 frames a second | 12 to 22 frames a second, different from run to run |
-| Crashes and card losses | none in the opening | none in 13 of 13 runs since the fix of 28 November |
+| Whole opening | about 30 frames a second; 32 to 33 with `-Fsr quality` | not measured as a whole |
+| Indoor scene | about 40 frames a second; 44 to 47 with `-Fsr quality` | 28 to 35 frames a second |
+| First outdoor scene | about 29 frames a second; 31 to 33 with `-Fsr quality` | 12 to 22 frames a second, different from run to run |
+| Crashes and card losses | none in the opening | none in 14 of 14 runs since the fix of 28 November |
 | Indoor light | an estimate; faces nearly black | as it should be |
+
+The frame rates are medians. The indoor scene is seconds 80 to 170 of the
+opening and the first outdoor scene seconds 205 to 330. The numbers without
+ray tracing are from 29 November: one run without FSR and two with it.
 
 AMD FSR 4 can take the title's upscaling (`-Fsr quality`). Without ray tracing
 it made the same scenes 2 to 4 ms a frame faster; see [AMD FSR](#amd-fsr).
