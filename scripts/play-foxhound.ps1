@@ -4,6 +4,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
+#   .\scripts\play-foxhound.ps1 -Exe ... -Fsr quality         AMD FSR in place of DLSS (FSR 4 on a Radeon it supports)
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing          the title's own ray tracing (slower outdoors; README)
@@ -48,7 +49,13 @@ param(
     #   series-x-rt   Series X with the title's own ray tracing: slower outdoors (README)
     #   series-s-rt   Series S with the title's own ray tracing
     # The F1 menu's CONSOLE and RAY TRACING lines change the same two while playing.
-    [Alias('Profile')][ValidateSet('series-x', 'series-s', 'series-x-rt', 'series-s-rt')][string]$PlayProfile
+    [Alias('Profile')][ValidateSet('series-x', 'series-s', 'series-x-rt', 'series-s-rt')][string]$PlayProfile,
+    # AMD FSR in place of the title's upscaling and of DLSS: FSR 4 on a Radeon it supports (RX 9000, 7000, 6000)
+    # with a current driver, FSR 3.1 on other cards (the log names the one that runs). native: the scene at the
+    # output's size, FSR as anti-aliasing; quality, balanced, performance: the scene smaller (2/3, 0.58, 1/2 of
+    # the output a side) and upscaled. Needs AMD's two files (Get-AMD-FSR.cmd in the repository's folder fetches
+    # them once). Other than off, it stands in for -Dlss.
+    [ValidateSet('off', 'native', 'quality', 'balanced', 'performance')][string]$Fsr = 'off'
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
@@ -70,6 +77,9 @@ if ($menu.Contains('VICTORY_MENU_RT')) { $RayTracing = $menu['VICTORY_MENU_RT'] 
 elseif ($menu.Contains('VICTORY_BVH_BUILDER')) { $RayTracing = $menu['VICTORY_BVH_BUILDER'] -eq '1' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+# (What this start was asked for, before the menu's choice: a restart from the menu is given it again.)
+$fsrAsked = $Fsr
+if ($menu['VICTORY_MENU_FSR'] -in 'off', 'native', 'quality', 'balanced', 'performance') { $Fsr = $menu['VICTORY_MENU_FSR'] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -120,6 +130,19 @@ if ($RayTracing) {
     # 68 and 60 ms in four runs against 78 ms in one without (README).
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = '75'; $settings.VICTORY_WINDOWS_LATE = '1'; $settings.VICTORY_CARD_WINDOWS_MB = '2048'
 }
+if ($Fsr -ne 'off') {
+    # AMD's files: where VICTORY_FSR_DIR says, else where Get-AMD-FSR.cmd puts them.
+    $ffx = if ($env:VICTORY_FSR_DIR) { $env:VICTORY_FSR_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\signedbin' }
+    if ((Test-Path -LiteralPath (Join-Path $ffx 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path -LiteralPath (Join-Path $ffx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        $settings.VICTORY_FSR = '1'; $settings.VICTORY_FSR_MODE = $Fsr; $settings.VICTORY_FSR_DIR = $ffx
+        # One upscaler at a time: FSR stands in for DLSS, and so for DLSS frame generation.
+        $Dlss = 'off'
+    } else {
+        Write-Host "No AMD FSR files in ${ffx}: running without FSR. Get-AMD-FSR.cmd in the repository folder"
+        Write-Host "fetches them from AMD once (about 55 MB); VICTORY_FSR_DIR names another folder."
+        $Fsr = 'off'
+    }
+}
 if ($Dlss -ne 'off') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
@@ -151,11 +174,12 @@ $settings.VICTORY_MENU_RT = if ($rayTracingOn) { 'on' } else { 'off' }
 $playing = "$console$(if ($rayTracingOn) { '-rt' })"
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_FSR = if ($settings.VICTORY_FSR -eq '1') { $Fsr } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -171,7 +195,7 @@ if (-not (Test-Path $victory)) {
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR'
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FSR_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 

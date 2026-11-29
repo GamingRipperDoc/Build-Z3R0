@@ -101,6 +101,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
+    "VICTORY_FSR_DIR",
     "VICTORY_LOG",
 ];
 
@@ -111,6 +112,7 @@ const RAY_TRACING: [&str; 4] =
     ["VICTORY_BVH_BUILDER", "VICTORY_DYNAMIC_WAIT", "VICTORY_WATER_LIGHT", "VICTORY_POOL_FULLEST"];
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const FSR_MODES: [&str; 5] = ["off", "native", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -134,6 +136,11 @@ pub(crate) struct Play {
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
+    /// AMD FSR in place of the title's upscaling and of DLSS (needs AMD's
+    /// two files, which `scripts\get-amd-fsr.ps1` fetches): FSR 4 on a
+    /// Radeon it supports, FSR 3.1 elsewhere. native: no upscaling.
+    #[arg(long, default_value = "off", value_parser = FSR_MODES)]
+    fsr: String,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
@@ -174,6 +181,19 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
 }
 
+/// The folder with AMD's FSR files: the one `VICTORY_FSR_DIR` names,
+/// `%LOCALAPPDATA%\victory\amd-sdk\FidelityFX\signedbin` (where
+/// `scripts\get-amd-fsr.ps1 -To %LOCALAPPDATA%\victory\amd-sdk` puts them), or
+/// beside this program (a repository's `amd-sdk`, or the files themselves).
+/// The layer loads them only if AMD signed them (`victory_gpu::fsr`).
+fn fsr_dir(here: &Path) -> Option<PathBuf> {
+    use victory_hle::fsr::{DEFAULT_DIR, LOADER, UPSCALER};
+    let named = std::env::var_os("VICTORY_FSR_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let ours = home().ok().map(|d| d.join(DEFAULT_DIR));
+    let beside = [here.join(DEFAULT_DIR), here.to_path_buf()];
+    named.into_iter().chain(ours).chain(beside).find(|d| d.join(LOADER).is_file() && d.join(UPSCALER).is_file())
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -188,8 +208,23 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
+#[cfg(test)]
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+    settings_with(o, menu, streamline, None)
+}
+
+/// The settings of a start, with `amd`: the folder with AMD's FSR files, if
+/// there is one. AMD FSR asked for and there stands in for DLSS (one
+/// upscaler runs).
+fn settings_with(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    amd: Option<&Path>,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let fsr = saved("VICTORY_MENU_FSR").filter(|f| FSR_MODES.contains(f)).unwrap_or(&o.fsr);
+    let fsr = amd.filter(|_| fsr != "off").map(|dir| (fsr, dir));
     let profile = o.profile.as_deref();
     let series_s = saved("VICTORY_MENU_CONSOLE")
         .map_or(profile.map_or(o.series_s, |p| p.starts_with("series-s")), |c| c == "series-s");
@@ -201,6 +236,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or_else(|| profile.is_none_or(|p| p.ends_with("-rt")));
     let res =saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let dlss = if fsr.is_some() { "off" } else { dlss };
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
@@ -228,6 +264,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
+    }
+    if let Some((mode, dir)) = fsr {
+        set("VICTORY_FSR", "1");
+        set("VICTORY_FSR_MODE", mode);
+        set("VICTORY_FSR_DIR", &dir.to_string_lossy());
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
@@ -269,6 +310,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_RT", if ray_tracing { "on" } else { "off" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
+    set("VICTORY_MENU_FSR", fsr.map_or("off", |(mode, _)| mode));
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
@@ -401,7 +443,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let amd = fsr_dir(&here);
+    let wants_fsr =
+        menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_FSR").map_or(o.fsr.as_str(), |(_, v)| v.as_str()) != "off";
+    if wants_fsr && amd.is_none() {
+        println!("No AMD FSR files: running without FSR (`scripts\\get-amd-fsr.ps1` fetches them; VICTORY_FSR_DIR names their folder).");
+    }
+    let (mut s, series_s) = settings_with(o, &menu, streamline.as_deref(), amd.as_deref());
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -409,8 +457,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
         format!(
-            "play {}{}{}",
+            "play {}{}{}{}",
             quoted(&exe),
+            if o.fsr == "off" { String::new() } else { format!(" --fsr {}", o.fsr) },
             match &o.profile {
                 Some(profile) => format!(" --profile {profile}"),
                 None if o.series_s => " --series-s".to_owned(),
@@ -466,6 +515,7 @@ mod tests {
             profile: None,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
+            fsr: "off".to_owned(),
             framegen: None,
             no_framegen_ready: false,
             fps: 1000,
@@ -550,6 +600,32 @@ mod tests {
         assert_eq!(start(Some("series-x"), "VICTORY_BVH_BUILDER=1\r\n"), is(false, 4, "series-x", "on"));
         // and the line wins over it
         assert_eq!(start(None, "VICTORY_BVH_BUILDER=\r\nVICTORY_MENU_RT=on\r\n"), is(false, 4, "series-x", "on"));
+    }
+
+    #[test]
+    fn amd_fsr_stands_in_for_dlss() {
+        let (nvidia, amd) = (Path::new(r"C:\nvidia"), Path::new(r"C:\amd"));
+        let start = |fsr: &str, menu: &str, amd: Option<&Path>| {
+            let mut o = options();
+            o.fsr = fsr.to_owned();
+            let (s, _) = settings_with(&o, &parse_menu(menu), Some(nvidia), amd);
+            let get = |k: &str| s.get(k).cloned().unwrap_or_default();
+            [get("VICTORY_FSR"), get("VICTORY_FSR_MODE"), get("VICTORY_DLSS"), get("VICTORY_MENU_FSR"), get("VICTORY_MENU_DLSS")]
+        };
+        // off: DLSS as before
+        assert_eq!(start("off", "", Some(amd)), ["", "", "1", "off", "quality"]);
+        // asked for and there: FSR alone, no DLSS and no frame generation
+        assert_eq!(start("quality", "", Some(amd)), ["1", "quality", "", "quality", "off"]);
+        let mut o = options();
+        o.fsr = "balanced".to_owned();
+        let (s, _) = settings_with(&o, &[], Some(nvidia), Some(amd));
+        assert_eq!(s.get("VICTORY_FSR_DIR").map(String::as_str), Some(r"C:\amd"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        // asked for, AMD's files missing: DLSS as before
+        assert_eq!(start("quality", "", None), ["", "", "1", "off", "quality"]);
+        // the menu's line goes over the option, both ways
+        assert_eq!(start("off", "VICTORY_MENU_FSR=native\r\n", Some(amd)), ["1", "native", "", "native", "off"]);
+        assert_eq!(start("quality", "VICTORY_MENU_FSR=off\r\n", Some(amd)), ["", "", "1", "off", "quality"]);
     }
 
     #[test]

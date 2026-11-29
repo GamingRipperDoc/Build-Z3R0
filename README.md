@@ -21,6 +21,9 @@ filled:
 | Crashes and card losses | none in the opening | none in 13 of 13 runs since the fix of 28 November |
 | Indoor light | an estimate; faces nearly black | as it should be |
 
+AMD FSR 4 can take the title's upscaling (`-Fsr quality`). Without ray tracing
+it made the same scenes 2 to 4 ms a frame faster; see [AMD FSR](#amd-fsr).
+
 Not solved: the slow outdoor scene with ray tracing, wrong clothing and
 vehicle colours in some runs, and memory that is tight on 32 GB. The details
 are under [What we measured](#what-we-measured).
@@ -60,6 +63,7 @@ On top of that are our own changes:
 | Black beaches (`a973ff0`) | A fix from ReVIctory, ported by hand |
 | `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
 | `-Profile` launcher option and the F1 menu's RAY TRACING line | Switch between Series X and Series S, each with or without ray tracing, at the start or while playing. See [Profiles](#profiles) |
+| AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. See [AMD FSR](#amd-fsr) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
 
 ## How to run it
@@ -82,7 +86,8 @@ scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off
 - `cargo xtask agility` is needed once on Windows 10. It puts Microsoft's
   D3D12 Agility SDK runtime beside the program.
 - `-Dlss off` is needed on an AMD card. The launcher's default is DLSS, which
-  is NVIDIA's.
+  is NVIDIA's. `-Fsr quality` in its place runs AMD's FSR instead; see
+  [AMD FSR](#amd-fsr).
 - The first start builds the layer, which takes a few minutes. The first run
   also fills the shader cache and stutters more than later runs.
 - Our runs set `VICTORY_CACHE_DIR` to a folder outside the source tree; the
@@ -128,6 +133,56 @@ The launcher prints the profile it starts with and writes it into the first
 line of the log (`profile=series-x-rt`). The built-in `victory play` takes
 `--profile` with the same names; without it, it starts with ray tracing on,
 as upstream's does.
+
+### AMD FSR
+
+`-Fsr quality` hands the title's upscaling to AMD's own FSR library for
+Windows. The scene is then drawn at 1706x960 and upscaled to 2560x1440. On
+this card the library runs FSR 4.1.2; it also offers FSR 3.1.6 and 2.3.4,
+which is what cards without FSR 4 would get (not tested here).
+
+```powershell
+.\Get-AMD-FSR.cmd
+scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Fsr quality
+```
+
+- `Get-AMD-FSR.cmd` is needed once. It downloads AMD's two files (55 MB, FSR
+  SDK v2.4.0) from AMD's GitHub into `amd-sdk\`, with AMD's licence beside
+  them. They are AMD's and are not part of this repository. The layer loads
+  them only if they carry AMD's signature.
+- The modes are `native` (no upscaling, FSR as anti-aliasing), `quality`,
+  `balanced` and `performance`. Only `quality` has been run here.
+- `-Fsr` takes the place of `-Dlss`, so `-Dlss off` is not needed with it. One
+  upscaler runs at a time, and DLSS frame generation is off with FSR.
+- It works with `-RayTracing` and `-Profile`.
+- In the game, the F1 menu's AMD FSR line changes the mode; pick SAVE AND
+  RESTART NOW.
+- `-More @{VICTORY_FSR_VERSION='3.1'}` asks for another of the versions
+  offered, for a comparison. `-More @{VICTORY_FSR_DEBUG='1'}` makes the
+  library check what it is given and writes its messages to the log.
+- The log names the version that runs ("FSR: the upscaler is made ...
+  version=4.1.2") and counts the upscalings each second.
+
+Measured on 29 November 2026 on runs of the opening with the shader cache
+filled: one run for each row, two with `-Fsr quality`. "Indoors" is seconds 80 to 170 of the run, "outdoors" the boat
+scene at seconds 205 to 330; the numbers are the median frame time.
+
+| | Indoors | Outdoors | Card busy |
+|---|---|---|---|
+| FSR off | 24.8 ms (40.4 fps) | 34.3 ms (29.2 fps) | 77 % |
+| `-Fsr quality` | 22.8 and 21.4 ms (44.0 and 46.7 fps) | 31.9 and 30.6 ms (31.4 and 32.7 fps) | 63 % |
+| `-RayTracing -Fsr quality` | 29.0 ms (34.5 fps) | 54.4 ms (18.4 fps) | 78 % |
+
+- FSR recorded one upscaling a frame in every run, with none failed, and the
+  pictures looked right.
+- Without ray tracing the gain is 2 to 4 ms a frame. These scenes wait on
+  the processor more than on the card, so drawing fewer pixels helps little.
+- With the library checking what it is given (`VICTORY_FSR_DEBUG`), it
+  reported nothing in a whole run.
+- With ray tracing the outdoor scene stayed inside the 45 to 83 ms range
+  measured without FSR (see [What we measured](#what-we-measured)), so this
+  one run shows no gain there. A ray-tracing run without FSR on the same day
+  did not get past the title's first screen and gave no numbers.
 
 ### What does not apply on AMD
 

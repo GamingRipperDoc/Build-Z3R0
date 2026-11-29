@@ -89,6 +89,8 @@ mod shadow;
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
+pub mod fsr;
+#[cfg(windows)]
 pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]

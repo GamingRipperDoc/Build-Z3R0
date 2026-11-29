@@ -13,6 +13,11 @@
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
 //!
+//! With AMD FSR on instead (`victory_gpu::fsr`, `VICTORY_FSR=1`: AMD's PC
+//! FidelityFX library, which Streamline's features go before), the same
+//! imports are bound here and the upscale dispatches go to that library's
+//! own upscaler, made beside each one the title makes.
+//!
 //! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
 //! reads them (DexNom/VIctory, `crates/victory-hle/src/modules/fidelityfx.rs`,
 //! GPL-3.0-or-later), from which they are ported.
@@ -25,6 +30,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use victory_gpu::fsr;
 use victory_gpu::object::Object;
 use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -140,7 +146,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || fsr::upscaling()) {
             return found;
         }
         match (&found, symbol) {
@@ -164,7 +170,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
         ffxQuery as *const () as usize,
         ffxDispatch as *const () as usize,
     ][i];
-    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS, frame generation or FSR)");
     Some(ours)
 }
 
@@ -208,7 +214,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    // The same with AMD's PC FSR taking them.
+    let taken = streamline::upscaling() || fsr::upscaling();
+    let shipping = taken.then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -225,7 +233,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
             made_render = ?fitted.max_render,
             made_output = ?fitted.max_output,
             code,
-            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
+            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS or AMD's PC FSR upscales to the size asked"
         );
         code
     } else {
@@ -234,7 +242,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     if code != OK || context.is_null() {
         // Frame generation without DLSS leaves the upscaling to the title's
         // own FidelityFX, which is made for the Series S sizes only.
-        if code != OK && !streamline::upscaling() {
+        if code != OK && !taken {
             tracing::error!(
                 code,
                 max_render = ?asked.max_render,
@@ -255,6 +263,11 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         "FidelityFX: the title made its upscaler"
     );
     contexts(|c| c.insert(handle, created));
+    // AMD's PC library makes its own upscaler for this one, at the sizes the
+    // title asked for (its failure is in the log: no upscaling runs then).
+    if fsr::upscaling() {
+        fsr::upscaler_made(handle, asked.flags, asked.max_render, asked.max_output);
+    }
     code
 }
 
@@ -265,6 +278,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
         let handle = unsafe { *context } as usize;
         if contexts(|c| c.remove(&handle)).is_some() {
             streamline::upscaler_destroyed(handle);
+            fsr::upscaler_destroyed(handle);
         }
     }
     // SAFETY: the title's own function, with its arguments.
@@ -273,6 +287,19 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(configure) = original(2) else { return PARAMETER };
+    if !desc.is_null() {
+        // SAFETY: the title passes a description.
+        let kind = unsafe { (*desc).kind };
+        static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&kind) && seen.len() < 32 {
+            seen.push(kind);
+            tracing::info!(
+                kind = format_args!("{kind:#x}"),
+                "FidelityFX: the title configures its context with a description of this kind (its own DLL takes it; DLSS and AMD's PC FSR are not told)"
+            );
+        }
+    }
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
@@ -313,32 +340,45 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
-    match streamline::upscale(&up) {
-        Taken::Dlss => OK,
+    let by_fsr = fsr::upscaling();
+    match if by_fsr { fsr::upscale(&up) } else { streamline::upscale(&up) } {
+        Taken::Dlss | Taken::Fsr => OK,
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
             // output size asked would read past its tables: no upscaling
             // this frame (the output keeps the last one) rather than that.
-            refused(why);
-            once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            if by_fsr {
+                fsr::unserved();
+            }
+            refused(why, false);
+            once!(warn, "FidelityFX: neither DLSS nor AMD's PC FSR took an upscaling on a context made smaller than asked; none ran");
             OK
         }
         Taken::No(why) => {
-            streamline::forwarded();
-            refused(why);
+            if by_fsr {
+                fsr::forwarded();
+            } else {
+                streamline::forwarded();
+            }
+            refused(why, true);
             own()
         }
     }
 }
 
-/// Each reason the title's own upscaling ran instead, once.
-fn refused(why: &'static str) {
-    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Each reason an upscaling was not taken, once; `own_runs`: the title's own
+/// ran instead (on a context made smaller than asked, none did).
+fn refused(why: &'static str, own_runs: bool) {
+    static SEEN: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&why) {
-        seen.push(why);
-        tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+    if !seen.contains(&(why, own_runs)) {
+        seen.push((why, own_runs));
+        if own_runs {
+            tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+        } else {
+            tracing::warn!("FidelityFX: no upscaling runs: {why}");
+        }
     }
 }
 
@@ -387,6 +427,10 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         },
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
+        formats: d.resources.map(|r| r.description[1]),
+        sharpness: (d.enable_sharpening != 0).then_some(d.sharpness),
+        view_to_meters: d.view_space_to_meters_factor,
+        dispatch_flags: d.flags,
     }
 }
 
@@ -463,6 +507,8 @@ mod tests {
         assert_eq!(up.camera.flags, 0x29);
         assert!(up.camera.reset && up.camera.depth_inverted());
         assert_eq!((up.pre_exposure, up.frame_ms), (1.5, 33.3));
+        // What only FidelityFX itself reads: the formats named, no sharpening asked.
+        assert_eq!((up.formats[streamline::COLOUR], up.sharpness, up.view_to_meters, up.dispatch_flags), (10, None, 1.0, 0));
         let up = upscale(&dispatch([0, 0]), &Created { max_output: [1920, 1080], ..created }, 0);
         assert_eq!(up.camera.output, [1920, 1080]);
     }

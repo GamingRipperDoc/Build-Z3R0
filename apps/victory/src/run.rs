@@ -66,7 +66,26 @@ pub fn run(
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    // AMD FSR through AMD's PC FidelityFX library (`VICTORY_FSR`): it takes the
+    // same upscalings DLSS would, so it is only started when Streamline offers
+    // nothing; the scene's scale is then `VICTORY_FSR_MODE`'s.
+    let fsr_asked = victory_hle::fsr::Asked::from_env().map_err(anyhow::Error::msg)?;
+    let fsr = if fsr_asked.on && (available.dlss || available.framegen) {
+        println!("upscaling      AMD FSR is left out: DLSS or DLSS frame generation is on (one upscaler at a time)");
+        false
+    } else {
+        victory_hle::fsr::init(&fsr_asked)
+    };
+    if fsr_asked.on && !(available.dlss || available.framegen) {
+        let mode = victory_hle::fsr::mode_name(fsr_asked.mode);
+        if fsr {
+            println!("upscaling      AMD FSR on, scene at the {mode} scale ({})", fsr_asked.mode.scale());
+        } else {
+            println!("upscaling      AMD FSR asked, not available (the log says why; its files are looked for in {})", fsr_asked.dir.display());
+        }
+    }
+    let upscaler =
+        if fsr { Some(fsr_asked.mode) } else { (available.dlss || available.framegen || fsr_path).then_some(asked.mode) };
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }

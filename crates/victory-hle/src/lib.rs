@@ -27,6 +27,9 @@ pub use victory_gpu::console;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+/// AMD FSR through AMD's PC FidelityFX library (`VICTORY_FSR`).
+#[cfg(windows)]
+pub use victory_gpu::fsr;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

@@ -143,6 +143,13 @@ pub struct Upscale {
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    /// What only FidelityFX itself reads (`crate::fsr`): the surface format
+    /// the title names for each resource, the sharpening it asks for (if
+    /// any), its view-space-to-metres factor and the dispatch's flags.
+    pub formats: [u32; 7],
+    pub sharpness: Option<f32>,
+    pub view_to_meters: f32,
+    pub dispatch_flags: u32,
 }
 
 // SAFETY: pointers to title objects that live until the list has run (the
@@ -161,6 +168,8 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// AMD's PC FSR does it (`crate::fsr`): the title's own must not run.
+    Fsr,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -174,7 +183,7 @@ macro_rules! once {
     }};
 }
 
-struct Library(windows_sys::Win32::Foundation::HMODULE);
+pub(crate) struct Library(pub(crate) windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
     fn drop(&mut self) {
@@ -322,7 +331,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    verify_signature(&path, None)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
@@ -462,7 +471,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -480,9 +489,11 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     }
 }
 
-/// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
-/// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+/// The Authenticode signature of `path` (NVIDIA signs its DLLs, and AMD its
+/// FidelityFX ones, `crate::fsr`), checked without going online. `signer`:
+/// what the name on the signing certificate must contain as well, whatever
+/// the case of its letters (`None`: any valid signature will do).
+pub(crate) fn verify_signature(path: &Path, signer: Option<&str>) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -504,13 +515,66 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    // (Read while the verification's state is still open.)
+    let signed_by = if code == 0 && signer.is_some() { signer_name(data.hWVTStateData) } else { None };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+    if code != 0 {
+        return Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32));
+    }
+    match signer {
+        Some(wanted) if !signed_by.as_deref().is_some_and(|name| name.to_lowercase().contains(&wanted.to_lowercase())) => Err(format!(
+            "{} is signed by {}, not by {wanted}",
+            path.display(),
+            signed_by.as_deref().unwrap_or("a signer whose name could not be read")
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The name on the certificate that signed the file a `WinVerifyTrust` call
+/// has just verified, from that call's state (still open).
+fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+    use windows_sys::Win32::Security::WinTrust::{CRYPT_PROVIDER_SGNR, WTHelperGetProvCertFromChain};
+    // (The bindings name these two only with features this crate does not
+    // ask for; the provider data is passed on unread.)
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WTHelperProvDataFromStateData(state: windows_sys::Win32::Foundation::HANDLE) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(
+            provider: *mut c_void,
+            signer: u32,
+            counter_signer: i32,
+            counter_signer_index: u32,
+        ) -> *mut CRYPT_PROVIDER_SGNR;
+    }
+    // SAFETY: the state of a verification that has not been closed; each
+    // helper's result is checked before it is used, and the name is copied.
+    unsafe {
+        let provider = WTHelperProvDataFromStateData(state);
+        if provider.is_null() {
+            return None;
+        }
+        let signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+        if signer.is_null() {
+            return None;
+        }
+        let certificate = WTHelperGetProvCertFromChain(signer, 0);
+        if certificate.is_null() || (*certificate).pCert.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 256];
+        let len = CertGetNameStringW(
+            (*certificate).pCert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        );
+        (len > 1).then(|| String::from_utf16_lossy(&name[..len as usize - 1]))
     }
 }
 
@@ -796,7 +860,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return Taken::No("an empty render or output size");
     }
-    if dlss && let Err(why) = validate(up) {
+    if dlss && let Err(why) = validate(up, false) {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
@@ -823,10 +887,11 @@ pub fn forwarded() {
 
 /// What an upscaling's textures must be for DLSS, checked on the title's
 /// thread (the title's own runs if not): host textures, in states they can
-/// be in.
-fn validate(up: &Upscale) -> Result<(), &'static str> {
+/// be in. `transparency`: the transparency and composition mask too (DLSS is
+/// not given it).
+pub(crate) fn validate(up: &Upscale, transparency: bool) -> Result<(), &'static str> {
     for (i, &(resource, state)) in up.resources.iter().enumerate() {
-        if resource.is_null() || i == 5 {
+        if resource.is_null() || (i == 5 && !transparency) {
             continue;
         }
         if !crate::resource::is_resource(resource) {
