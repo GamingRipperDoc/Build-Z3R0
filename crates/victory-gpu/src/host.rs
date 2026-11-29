@@ -454,7 +454,9 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        crate::texback::trim_read_backs();
     }
+    uav_pool::sweep_uav_spare();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -517,6 +519,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1399,6 +1402,16 @@ impl Drop for HostList {
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+        let mut uavs = Vec::new();
+        if let Some(card) = self.card_budget.take().flatten() {
+            uavs.push((card, uav_pool::CARD_BUDGET_BYTES));
+        }
+        if let Some(ind) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            uavs.push(ind);
+        }
+        let batches = std::mem::take(&mut self.batch_args.get_mut().unwrap_or_else(|e| e.into_inner()).0);
+        uavs.extend(batches.into_iter().map(|b| (b, uav_pool::BATCH_ARGS_BYTES)));
+        uav_pool::retire_uavs(uavs);
     }
 }
 
@@ -2296,8 +2309,13 @@ impl<T> Spare<T> {
     /// all that time), to be freed. The first trim knows no window yet and
     /// takes nothing.
     fn trim(&mut self) -> Vec<(T, u64)> {
+        self.trim_above(0)
+    }
+
+    /// As [`Spare::trim`], keeping at least `floor` bytes warm.
+    fn trim_above(&mut self, floor: u64) -> Vec<(T, u64)> {
         let mut out = Vec::new();
-        let mut left = self.low;
+        let mut left = self.low.saturating_sub(floor);
         while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
             let (thing, size) = self.kept.remove(at);
             left -= size;
@@ -2305,6 +2323,18 @@ impl<T> Spare<T> {
             out.push((thing, size));
         }
         self.low = self.bytes;
+        out
+    }
+
+    /// Evicts oldest kept entries until `self.bytes <= max_bytes`.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        while self.bytes > max_bytes && !self.kept.is_empty() {
+            let (thing, size) = self.kept.remove(0);
+            self.bytes -= size;
+            out.push((thing, size));
+        }
+        self.low = self.low.min(self.bytes);
         out
     }
 
@@ -2406,6 +2436,7 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
+    uav_pool::trim_uav_spare_pressure();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
@@ -2730,7 +2761,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -2744,6 +2775,11 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
+    /// `HostList::close` returns them to `COMMON`.
+    between_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Device-local scratch buffers already in `COMMON`, recycled on drop.
+    retired_uavs: Vec<(ID3D12Resource, u64)>,
 }
 
 impl Deferred {
@@ -2768,6 +2804,9 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        let mut uavs = std::mem::take(&mut self.retired_uavs);
+        uavs.append(&mut self.between_uavs);
+        uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -3573,6 +3612,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4453,6 +4493,7 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
+mod uav_pool;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -4611,30 +4652,31 @@ fn read_backs(list: &HostList) {
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
+        let stride = row.next_multiple_of(256);
+        let needed = rows.saturating_sub(1) * stride + *row;
+        if needed > buffer.capacity() as usize {
+            continue;
+        }
+        let from = buffer.data();
+        // SAFETY: a persistently mapped read-back buffer of ours, written by
+        // the list that has run; the title's destination holds every row
+        // (checked when the copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
-                }
-                buffer.Unmap(0, None);
+            for line in 0..*rows {
+                std::ptr::copy_nonoverlapping(from.add(line * stride), (*at as *mut u8).add(line * pitch), *row);
+            }
+            // The walls trace: what the title is handed (one row of at
+            // most 24 values: its 5x1 and 1x1 float targets).
+            if walls_trace() && *rows == 1 && *row <= 96 {
+                let mut values = [0f32; 24];
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    to = format_args!("{:#x}", *at),
+                    bytes = *row,
+                    values = ?&values[..*row / 4],
+                    "walls trace: a read-back lands in title memory"
+                );
             }
         }
     }
@@ -7134,6 +7176,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.between_common();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -7248,6 +7291,25 @@ impl HostList {
         }
     }
 
+    /// Returns this list's read-back buffers straight to the pool. Call only
+    /// after every submission of the list has finished on the card (or if the
+    /// list was never submitted).
+    pub(crate) fn recycle_read_backs(&self) {
+        let (backs, texture_backs) = {
+            let mut deferred = self.deferred();
+            (
+                std::mem::take(&mut deferred.backs),
+                std::mem::take(&mut deferred.texture_backs),
+            )
+        };
+        for (buffer, _, _) in backs {
+            buffer.recycle();
+        }
+        for back in texture_backs {
+            back.recycle();
+        }
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -7263,7 +7325,9 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.recycle_read_backs();
+        drop(std::mem::take(&mut *self.deferred()));
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8027,8 +8091,13 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: crate::texback::ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn defer_texture_back(&self, back: crate::texback::Back) {
+        self.deferred().texture_backs.push(back);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -8153,7 +8222,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = uav_pool::take_uav(host()?, uav_pool::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -8223,7 +8292,7 @@ impl HostList {
     /// list. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
+        let needed = size.max(crate::ahead::SIZE);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -8231,18 +8300,15 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let alloc = uav_pool::uav_bucket_size(prev.saturating_mul(2).max(needed));
+        let buffer = uav_pool::take_uav(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
-        if let Some((old_buf, _)) = old {
+        if let Some((old_buf, old_cap)) = old {
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.deferred().retired_uavs.push((old_buf, old_cap));
         }
         Some(buffer)
     }
@@ -8256,8 +8322,8 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let size = uav_pool::BATCH_ARGS_BYTES;
+            let made = uav_pool::take_uav(host()?, size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -8266,6 +8332,23 @@ impl HostList {
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
         Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+    }
+
+    /// Before the list closes: the buffers of `HostList::between` go back to
+    /// the common state, so repeated submissions and pool reuse find them so.
+    fn between_common(&self) {
+        let between = std::mem::take(&mut self.deferred().between_uavs);
+        if between.is_empty() {
+            return;
+        }
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = between
+            .iter()
+            .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        // SAFETY: an open list and live buffers this recording left in
+        // `COPY_SOURCE`.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        self.deferred().retired_uavs.extend(between);
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -9233,15 +9316,20 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    fn timed_update(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> (u64, u64) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
+        (us, copied as u64)
+    }
+
+    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let (us, copied) = Self::timed_update(shadow, from, to);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
-        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(copied, Ordering::Relaxed);
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -9477,15 +9565,31 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // Most refreshes are unchanged. Claim and count short
+                // stretches of them together.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                let check = refreshes.len() > FEW;
+                let grain = if refreshes.len() < 64 { 1 } else { 8 };
+                crate::shadow::wide_ranges(refreshes.len(), grain, move |range| {
+                    let (mut us, mut bytes, mut unchanged) = (0, 0, 0);
+                    for (shadow, from, to) in &refreshes[range] {
+                        if check && shadow.nothing_new(*from, *to - *from) {
+                            unchanged += 1;
+                            continue;
+                        }
+                        let (took, copied) = Self::timed_update(shadow, *from, *to);
+                        us += took;
+                        bytes += copied;
                     }
-                    Self::update(shadow, *from, *to);
+                    if us != 0 {
+                        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                    }
+                    if bytes != 0 {
+                        PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
+                    }
+                    if unchanged != 0 {
+                        FLUSHES[2].fetch_add(unchanged, Ordering::Relaxed);
+                    }
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -9850,6 +9954,12 @@ impl Host {
         &self.queue
     }
 
+    /// A pooled, persistently mapped read-back buffer of at least `size`
+    /// bytes (`crate::texback::ReadBack`).
+    pub(crate) fn read_back(&self, size: u64) -> Option<crate::texback::ReadBack> {
+        crate::texback::take_read_back(self, size)
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
@@ -9987,6 +10097,13 @@ struct Presenter {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Diagnostics (remove at cleanup): the last present, and since the last frame line the longest time
+/// between presents (us), how many were 100 / 200 / 500 ms or more, their sum (us), their number, and the
+/// time in those of 100 ms or more (us).
+#[cfg(feature = "diagnostics")]
+static PACING_LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[cfg(feature = "diagnostics")]
+static PACING: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -10028,9 +10145,39 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        // Diagnostics (remove at cleanup): frame pacing, the time between presents, for hitches the
+        // frame line's mean hides (streaming while the camera moves).
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = std::time::Instant::now();
+            if let Some(last) = PACING_LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+                let us = now.duration_since(last).as_micros() as u64;
+                PACING[0].fetch_max(us, Ordering::Relaxed);
+                PACING[1].fetch_add(u64::from(us >= 100_000), Ordering::Relaxed);
+                PACING[2].fetch_add(u64::from(us >= 200_000), Ordering::Relaxed);
+                PACING[3].fetch_add(u64::from(us >= 500_000), Ordering::Relaxed);
+                PACING[4].fetch_add(us, Ordering::Relaxed);
+                PACING[5].fetch_add(1, Ordering::Relaxed);
+                // Time in frames of 100 ms or more: what the hitches cost.
+                PACING[6].fetch_add(if us >= 100_000 { us } else { 0 }, Ordering::Relaxed);
+            }
+        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let [longest, over100, over200, over500, all, count, in_long] =
+                PACING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            if count > 0 {
+                tracing::info!(
+                    "frame pacing since the last line: {count} frames, the longest {:.0} ms; {over100} of 100 ms or more \
+                     ({:.0}% of the time), {over200} of 200 ms or more, {over500} of 500 ms or more",
+                    longest as f64 / 1e3,
+                    in_long as f64 * 100.0 / all.max(1) as f64
+                );
+            }
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -11218,6 +11365,17 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        // (one made ahead, if title buffers already want card copies and one is in store)
+        if size == crate::ahead::SIZE
+            && let Some(made) = crate::ahead::card_if_ready()
+        {
+            return Some(made);
+        }
+        self.uav_buffer_now(size)
+    }
+
+    /// [`Host::uav_buffer`], made now.
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12373,6 +12531,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    /// Part `N` writing a texture readback (`deferred.texture_backs`) over
+    /// `[a, b)` cannot be joined with part `N+1` reading `[a, b)` on the CPU
+    /// (`Step::Fill`), while non-overlapping ranges still join.
+    #[test]
+    fn joinable_waits_for_texture_backs_and_joins_disjoint_parts() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let ahead = host.new_list().unwrap();
+        let (a, b) = (0x20_0000usize, 0x28_0000usize);
+        ahead.deferred().texture_backs.push(crate::texback::Back::test_range(a, b));
+
+        // Overlapping `Step::Fill` (> 64 KiB so `fill_is_titles` never masks it) is blocked.
+        let next_overlap = host.new_list().unwrap();
+        next_overlap.defer_fill(0x1000 as *mut u8, (a + 0x1_0000) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_overlap]));
+
+        // Single-byte overlap at the start boundary `[a - 0x2_0000 + 1, a + 1)` is also blocked.
+        let next_edge = host.new_list().unwrap();
+        next_edge.defer_fill(0x1000 as *mut u8, (a - 0x2_0000 + 1) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_edge]));
+
+        // Adjacent `[a - 0x2_0000, a)` and disjoint `[b, b + 0x2_0000)` ranges still join.
+        let next_before = host.new_list().unwrap();
+        next_before.defer_fill(0x1000 as *mut u8, (a - 0x2_0000) as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_before]));
+
+        let next_after = host.new_list().unwrap();
+        next_after.defer_fill(0x1000 as *mut u8, b as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_after]));
+
+        for list in [&ahead, &next_overlap, &next_edge, &next_before, &next_after] {
+            list.close();
+            list.reset();
+        }
     }
 }
 

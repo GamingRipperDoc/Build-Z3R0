@@ -303,8 +303,23 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// memory when the title writes them.
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this) && quarantine() > 0
+}
+
+/// `VICTORY_BVH_QUARANTINE`: 0 (unset) none, 1 all the builder's stores
+/// stay in the host's copies, 2 those too except its results in small title
+/// buffers (`crate::memory::Use::Builds`), which come back as without the
+/// quarantine: the structures' compacted sizes the title reads back and
+/// copies them by. On an RTX 5080, =1 turned blue paint and walls pink/red
+/// (the sizes never came back); =2 drew them right (run av-q2, 2026-11-26).
+#[cfg(windows)]
+pub(crate) fn quarantine() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_BVH_QUARANTINE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.

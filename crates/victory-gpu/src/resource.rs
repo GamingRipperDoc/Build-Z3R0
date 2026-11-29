@@ -270,8 +270,17 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    // R9G9B9E5 saturates at 65,408 on the console; 16-bit float turns
+    // anything past 65,504 into infinity, and the sun's disc is past it: the
+    // passes after it (bloom, exposure, tone mapping) then make NaN of it and
+    // the sun is drawn black. `VICTORY_E5_STAND_IN=32`: 32-bit float RGBA
+    // (2) stands in instead, which holds such values (twice the memory).
+    static E5: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let e5 = *E5.get_or_init(|| {
+        if std::env::var_os("VICTORY_E5_STAND_IN").is_some_and(|v| v == "32") { 2 } else { 10 }
+    });
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5)];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -279,7 +288,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -305,7 +314,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format

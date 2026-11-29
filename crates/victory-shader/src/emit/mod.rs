@@ -123,7 +123,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, nan_scrub, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -834,6 +834,19 @@ pub fn emit(
             Ok(shader)
         }
     };
+    // A program that still needs 64-lane waves on a 32-lane host: kept, so that
+    // when no retry below finds a 32-lane form it is emitted as before (the host
+    // then refuses its pipeline and its dispatches are dropped). Refused here
+    // instead, the title's pipeline creation saw the failure, stalled, and its
+    // watchdog ended it at +0x23cf683 (RTX 5080; runs cf-rt, dg-x, nv-rt).
+    let wave64 = match &original {
+        Ok((shader, Some(64))) if lower::host_max_wave() == 32 => Some(shader.clone()),
+        _ => None,
+    };
+    let keep = |r: Result<HostShader, ShaderError>| match (r, &wave64) {
+        (Err(ShaderError::Unsupported { .. }), Some(shader)) => Ok(shader.clone()),
+        (r, _) => r,
+    };
     let original = original.and_then(supported);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
@@ -842,13 +855,13 @@ pub fn emit(
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return keep(original);
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    keep(emit_program(c, native, &p, &st, &io, &res).and_then(supported))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
