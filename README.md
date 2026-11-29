@@ -113,7 +113,12 @@ What these runs do not show:
   about 12 runs). The cause is not found. An earlier version of this text
   blamed the step the title uses to compose textures at run time; saving
   that step's results (`VICTORY_DUMP_BAKES=1`, diagnostics build) showed it
-  draws tattoos onto skin, not clothing.
+  draws tattoos onto skin, not clothing. Missed writes into buffer copies
+  are not the cause either, as far as tested: with every refreshed range
+  of up to 1 MiB compared with title memory and copied again when stale
+  (`VICTORY_VERIFY_COPIES=1024`), one of eight runs on 28 November 2026
+  still had a character's cap and top in the wrong colours. The wrong
+  colours look like another valid colour variant, not like damaged data.
   A diagnostic (`VICTORY_LOOK_AUDIT=1`) shows the title rewriting textures
   in parts after the layer has uploaded them, and the layer's check for
   that reading too little of each texture to always notice. A wider check
