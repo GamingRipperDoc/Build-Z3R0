@@ -3634,7 +3634,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -3726,6 +3726,39 @@ impl HostHeap {
                 return;
             }
             std::mem::replace(&mut *slot, resource)
+        };
+        // A running submission may still read the old resource through
+        // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::keep`] for a resource the caller keeps itself: the slot's
+    /// own reference is taken only when the slot holds another one. A slot
+    /// made again with what it held (the same draws in the same order each
+    /// frame, the dynamic slots taken again) costs no AddRef and Release on
+    /// an object every list-translating thread shares: in the WPR trace
+    /// prof-own6 (2026-11-29) `AddRef` alone was 72 ms a second of each of
+    /// them, cloned here before [`HostHeap::keep`] found the same again.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        // With the title's page pool in place (`crate::port`, renderer port
+        // 2), [`HostHeap::keep`] also notes slots made on its windows: as
+        // before, through it.
+        if crate::port::pool() {
+            self.keep(index, resource.cloned());
+            return;
+        }
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3831,7 +3864,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3879,7 +3912,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3969,7 +4002,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
