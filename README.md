@@ -59,6 +59,7 @@ On top of that are our own changes:
 | Ray-tracing fix (`5af636f`) | Turns off one upstream shortcut in the ray programs, which lost the card on this Radeon in every run, and adds its switch to the shader cache key. See [Open problems](#open-problems) |
 | Black beaches (`a973ff0`) | A fix from ReVIctory, ported by hand |
 | `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
+| `-Profile` launcher option and the F1 menu's RAY TRACING line | Switch between Series X and Series S, each with or without ray tracing, at the start or while playing. See [Profiles](#profiles) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
 
 ## How to run it
@@ -100,6 +101,33 @@ ray tracing with the settings measured below; slower outdoors) and
 `-More @{NAME='value'}` to add a switch. The launcher clears other
 `VICTORY_*` environment variables, so extra switches have to go through
 `-More`.
+
+### Profiles
+
+A profile is one word for two choices: which console the title is shown, and
+whether its own ray tracing runs.
+
+| `-Profile` | Console | Light | Notes |
+|---|---|---|---|
+| `series-x` | Series X, 2560x1440 | an estimate | What the launcher starts without options |
+| `series-s` | Series S, 1280x720 inside | an estimate | Faster, softer picture |
+| `series-x-rt` | Series X, 2560x1440 | the title's ray tracing | The same as `-RayTracing`; slower outdoors |
+| `series-s-rt` | Series S, 1280x720 inside | the title's ray tracing | Frame rate not measured here |
+
+```powershell
+scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off -Profile series-s-rt
+```
+
+To change the profile while playing, press F1, set the CONSOLE and RAY TRACING
+lines, and pick SAVE AND RESTART NOW. The menu saves the choice to
+`victory-settings.txt` in the repository's folder, and from then on it goes over
+`-Profile` at every start. RESET ALL TO PLAY DEFAULTS in the menu, or
+deleting that file, gives the launcher's options back.
+
+The launcher prints the profile it starts with and writes it into the first
+line of the log (`profile=series-x-rt`). The built-in `victory play` takes
+`--profile` with the same names; without it, it starts with ray tracing on,
+as upstream's does.
 
 ### What does not apply on AMD
 

@@ -104,6 +104,11 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
+/// The profiles: the console the title is shown, and with `-rt` its own ray tracing.
+const PROFILES: [&str; 4] = ["series-x", "series-s", "series-x-rt", "series-s-rt"];
+/// The ray tracing's switches among `SETTINGS`: taken out of a start without it.
+const RAY_TRACING: [&str; 4] =
+    ["VICTORY_BVH_BUILDER", "VICTORY_DYNAMIC_WAIT", "VICTORY_WATER_LIGHT", "VICTORY_POOL_FULLEST"];
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
@@ -115,6 +120,13 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// The console and the light in one word, in place of `--series-s`:
+    /// series-x or series-s with the light estimate, series-x-rt or
+    /// series-s-rt with the title's own ray tracing (slower outdoors).
+    /// Without it: the title's ray tracing, as this command always started.
+    /// The F1 menu's CONSOLE and RAY TRACING lines change the same two.
+    #[arg(long, value_parser = PROFILES)]
+    profile: Option<String>,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
@@ -178,8 +190,16 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+    let profile = o.profile.as_deref();
+    let series_s = saved("VICTORY_MENU_CONSOLE")
+        .map_or(profile.map_or(o.series_s, |p| p.starts_with("series-s")), |c| c == "series-s");
+    // The menu's RAY TRACING line (a file from before it had one holds the builder's switch
+    // itself), else the profile; without either the title's ray tracing runs.
+    let ray_tracing = saved("VICTORY_MENU_RT")
+        .map(|v| v == "on")
+        .or_else(|| saved("VICTORY_BVH_BUILDER").map(|v| v == "1"))
+        .unwrap_or_else(|| profile.is_none_or(|p| p.ends_with("-rt")));
+    let res =saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
@@ -196,7 +216,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    if !ray_tracing {
+        for k in RAY_TRACING {
+            s.remove(k);
+        }
+    }
+    let mut set =|k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -227,7 +252,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
-    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_") && k != "VICTORY_BVH_BUILDER") {
         if v.is_empty() {
             s.remove(k);
         } else {
@@ -238,8 +263,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
     // For the menu: what it shows as the current choices.
+    let ray_tracing = s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
+    set("VICTORY_MENU_RT", if ray_tracing { "on" } else { "off" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
@@ -381,12 +408,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
+        format!(
+            "play {}{}{}",
+            quoted(&exe),
+            match &o.profile {
+                Some(profile) => format!(" --profile {profile}"),
+                None if o.series_s => " --series-s".to_owned(),
+                None => String::new(),
+            },
+            if o.no_framegen_ready { " --no-framegen-ready" } else { "" }
+        ),
     );
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n", line.join(" ")))
+    let light = if s.get("VICTORY_MENU_RT").is_some_and(|v| v == "on") { "-rt" } else { "" };
+    let head = format!("# console={console} build=release profile={console}{light} switches: {}\n", line.join(" "));
+    std::fs::write(&log, head)
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -425,6 +463,7 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            profile: None,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
@@ -481,6 +520,36 @@ mod tests {
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn a_profile_names_the_console_and_the_light() {
+        let start = |profile: Option<&str>, menu: &str| {
+            let mut o = options();
+            o.profile = profile.map(str::to_owned);
+            let (s, series_s) = settings(&o, &parse_menu(menu), None);
+            let get = |k: &str| s.get(k).cloned().unwrap_or_default();
+            let switches = RAY_TRACING.iter().filter(|k| s.contains_key(**k)).count();
+            (series_s, switches, get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_RT"))
+        };
+        let is = |series_s: bool, switches: usize, console: &str, rt: &str| {
+            (series_s, switches, console.to_owned(), rt.to_owned())
+        };
+        // without a profile: the title's ray tracing, as before
+        assert_eq!(start(None, ""), is(false, 4, "series-x", "on"));
+        assert_eq!(start(Some("series-x"), ""), is(false, 0, "series-x", "off"));
+        assert_eq!(start(Some("series-s"), ""), is(true, 0, "series-s", "off"));
+        assert_eq!(start(Some("series-x-rt"), ""), is(false, 4, "series-x", "on"));
+        assert_eq!(start(Some("series-s-rt"), ""), is(true, 4, "series-s", "on"));
+        // what the menu saved goes over the profile, each line for its own half
+        assert_eq!(start(Some("series-s-rt"), "VICTORY_MENU_RT=off\r\n"), is(true, 0, "series-s", "off"));
+        let both = "VICTORY_MENU_RT=on\r\nVICTORY_MENU_CONSOLE=series-s\r\n";
+        assert_eq!(start(Some("series-x"), both), is(true, 4, "series-s", "on"));
+        // a file from before the menu had the line: the builder's switch stands for it
+        assert_eq!(start(None, "VICTORY_BVH_BUILDER=\r\n"), is(false, 0, "series-x", "off"));
+        assert_eq!(start(Some("series-x"), "VICTORY_BVH_BUILDER=1\r\n"), is(false, 4, "series-x", "on"));
+        // and the line wins over it
+        assert_eq!(start(None, "VICTORY_BVH_BUILDER=\r\nVICTORY_MENU_RT=on\r\n"), is(false, 4, "series-x", "on"));
     }
 
     #[test]

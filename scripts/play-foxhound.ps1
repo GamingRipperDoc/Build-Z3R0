@@ -7,6 +7,8 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing          the title's own ray tracing (slower outdoors; README)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Profile series-s-rt both in one word: series-x, series-s, series-x-rt,
+#                                                             series-s-rt
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -38,7 +40,15 @@ param(
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # The console the title is shown and its light, in one word (it stands for -SeriesS and -RayTracing, and
+    # decides where it is given with them):
+    #   series-x      Series X, light by estimate: what a start without options is
+    #   series-s      Series S: 1280x720 inside, faster, softer
+    #   series-x-rt   Series X with the title's own ray tracing: slower outdoors (README)
+    #   series-s-rt   Series S with the title's own ray tracing
+    # The F1 menu's CONSOLE and RAY TRACING lines change the same two while playing.
+    [Alias('Profile')][ValidateSet('series-x', 'series-s', 'series-x-rt', 'series-s-rt')][string]$PlayProfile
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
@@ -51,7 +61,13 @@ if (Test-Path -LiteralPath $menuFile) {
     }
 }
 $fpsWanted = $Fps
+if ($PlayProfile) { $SeriesS = $PlayProfile -like 'series-s*'; $RayTracing = $PlayProfile -like '*-rt' }
+# The profile this start was asked for, before the menu's choices: a restart from the menu is given it again.
+$asked = "$(if ($SeriesS) { 'series-s' } else { 'series-x' })$(if ($RayTracing) { '-rt' })"
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
+# The menu's RAY TRACING line; a file from before it had one holds the builder's switch itself.
+if ($menu.Contains('VICTORY_MENU_RT')) { $RayTracing = $menu['VICTORY_MENU_RT'] -eq 'on' }
+elseif ($menu.Contains('VICTORY_BVH_BUILDER')) { $RayTracing = $menu['VICTORY_BVH_BUILDER'] -eq '1' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
 $timesWanted = $FrameGenX
@@ -122,7 +138,7 @@ if ($Dlss -ne 'off') {
 }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 foreach ($k in $menu.Keys) {
-    if ($k -like 'VICTORY_MENU_*') { continue }
+    if ($k -like 'VICTORY_MENU_*' -or $k -eq 'VICTORY_BVH_BUILDER') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -130,13 +146,16 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
 $settings.VICTORY_MENU_CONSOLE = $console
+$rayTracingOn = $settings.VICTORY_BVH_BUILDER -eq '1'
+$settings.VICTORY_MENU_RT = if ($rayTracingOn) { 'on' } else { 'off' }
+$playing = "$console$(if ($rayTracingOn) { '-rt' })"
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($RayTracing) { ' -RayTracing' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -159,7 +178,8 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$writer.WriteLine("# console=$console build=$Build profile=$playing switches: " +(($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+Write-Host "Profile: $playing"
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
