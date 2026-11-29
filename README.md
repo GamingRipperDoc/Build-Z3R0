@@ -106,11 +106,14 @@ What these runs do not show:
 
 ### Open problems
 
-- **Clothing textures come out wrong in some runs.** The title composes a
-  character's clothing at run time from several source textures, and does so
-  again many times during a scene. Seen so far, each in one run: a shirt
-  drawn as a mosaic of scrambled blocks, a printed shirt without its print,
-  and a white shirt drawn dark with black blotches. The cause is not found.
+- **Clothing and vehicle colours come out wrong in some runs.** Seen so far:
+  a shirt drawn as a mosaic of scrambled blocks, a printed shirt without its
+  print (once with solid purple sleeves), a white shirt drawn dark with
+  black blotches, and a white boat drawn flat black for a whole run (2 of
+  about 12 runs). The cause is not found. An earlier version of this text
+  blamed the step the title uses to compose textures at run time; saving
+  that step's results (`VICTORY_DUMP_BAKES=1`, diagnostics build) showed it
+  draws tattoos onto skin, not clothing.
   A diagnostic (`VICTORY_LOOK_AUDIT=1`) shows the title rewriting textures
   in parts after the layer has uploaded them, and the layer's check for
   that reading too little of each texture to always notice. A wider check

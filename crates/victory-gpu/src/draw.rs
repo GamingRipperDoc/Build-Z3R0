@@ -3180,6 +3180,8 @@ impl State {
                 if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
                     note_bake_sources(frame, n);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_bake(frame, &self.targets);
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
                     bake_list.close();

@@ -420,7 +420,72 @@ pub(crate) fn dump_targets(frame: u64) {
         }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        dump_one(host, texture, state, &format!("frame-{frame}"), frame, i, *resource as crate::object::This, &d);
+    }
+}
+
+/// With `VICTORY_DUMP_BAKES=1` and a capture folder: the targets of each
+/// draw of the title's decoration bake, saved a few presents after the draw
+/// was recorded (its list has run by then) as
+/// `bake-<n>-f<frame>-<i>-<resource>-<w>x<h>-f<format>.png`. A clothing
+/// fault is a bake that came out wrong once and stayed: the pictures say
+/// which bake, and the log's lines of that frame what its sources were.
+static BAKES: std::sync::Mutex<Vec<(u64, u64, u64, usize, std::sync::Arc<crate::resource::HostTexture>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn bakes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_BAKES"))
+}
+
+/// Notes the targets of a bake draw recorded in `frame`.
+pub(crate) fn note_bake(frame: u64, targets: &[usize]) {
+    static BAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !bakes_on() {
+        return;
+    }
+    let n = BAKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let at = crate::queue::presented();
+    let mut bakes = BAKES.lock().unwrap_or_else(|e| e.into_inner());
+    // A target baked again before its picture was taken: the later bake's.
+    bakes.retain(|b| !targets.contains(&b.3));
+    for &target in targets {
+        if let Some(copy) = crate::resource::host_copy(target as crate::object::This) {
+            bakes.push((n, frame, at, target, copy));
+        }
+    }
+    tracing::info!(bake = n, frame, targets = ?targets.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(), "bake dump: a bake draw's targets are noted");
+}
+
+/// Whether bake targets noted three presents ago or more wait to be saved.
+pub(crate) fn bakes_due() -> bool {
+    if !bakes_on() {
+        return false;
+    }
+    let now = crate::queue::presented();
+    BAKES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|b| now >= b.2 + 3)
+}
+
+/// Saves the bake targets that are due (after `before_sync`).
+pub(crate) fn dump_bakes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::queue::presented();
+    let due: Vec<_> = {
+        let mut bakes = BAKES.lock().unwrap_or_else(|e| e.into_inner());
+        let (due, later) = std::mem::take(&mut *bakes).into_iter().partition(|b| now >= b.2 + 3);
+        *bakes = later;
+        due
+    };
+    let Some(host) = crate::host::host() else { return };
+    for (i, (n, frame, _, resource, copy)) in due.iter().enumerate() {
+        let texture = &copy.texture;
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            continue;
+        }
+        let state = copy.state.load(Relaxed);
+        dump_one(host, texture, state, &format!("bake-{n:04}-f{frame}"), *frame, i, *resource as crate::object::This, &d);
     }
 }
 
@@ -428,6 +493,7 @@ fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,
     state: u32,
+    prefix: &str,
     frame: u64,
     i: usize,
     resource: crate::object::This,
@@ -522,7 +588,7 @@ fn dump_one(
         }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+                "{prefix}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
