@@ -63,9 +63,11 @@ scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off
 - Logs go to `%LOCALAPPDATA%\victory\logs`.
 
 Other launcher options we have used: `-Res 1080to1440` (scene drawn at 1080p),
-`-Build diag` (the diagnostics build, slower) and `-More @{NAME='value'}` to
-add a switch. The launcher clears other `VICTORY_*` environment variables, so
-extra switches have to go through `-More`.
+`-Build diag` (the diagnostics build, slower), `-RayTracing` (the title's own
+ray tracing with the settings measured below; slower outdoors) and
+`-More @{NAME='value'}` to add a switch. The launcher clears other
+`VICTORY_*` environment variables, so extra switches have to go through
+`-More`.
 
 ### What does not apply on AMD
 
@@ -130,30 +132,61 @@ What these runs do not show:
   about 12.3 GB against the layer's line of about 11.0 GB, also with the scene
   at 1080p. The log warns in every run that textures changed after their
   upload. Whether this is connected to the scrambled texture is not known.
+  On 28 November 2026 Windows gave the title a budget of 13.1 to 13.6 GB of
+  the card's 16 GB while other programs held about 2 GB of it. A lower
+  texture line (`VICTORY_TEXTURE_ROOM_PERCENT=85`) kept the card 1 GB under
+  that budget and did not change the frame time with ray tracing off
+  (33.7 ms in the first outdoor scene, as before).
 - **Memory is tight on 32 GB.** The process holds 28 to 29 GB and free RAM
   falls below 2 GB.
-- **Ray tracing does not survive the opening.** It is off unless
-  `VICTORY_BVH_BUILDER=1` is set, and the launcher does not set it; indoor
-  light then comes from the layer's ambient estimate. With it on
-  (28 November 2026, diagnostics build, two runs) the picture looked right
-  but neither run reached five minutes. One ended at about two minutes with
-  a crash in the title's own code. The other ended at just under five
-  minutes when the card was lost (`0x887A0005`), after frame times between
-  40 ms and 4 s. The process asked for about 32 GB against about 26 GB
-  without ray tracing, and free RAM fell under 0.5 GB. A browser was open
-  on the PC in both runs and held several GB, so how much of this is ray
-  tracing alone is not measured. Later the same day, with the browser
-  closed and the three switches upstream's built-in launcher sets beside
-  ray tracing (`VICTORY_DYNAMIC_WAIT=1`, `VICTORY_WATER_LIGHT=1`,
-  `VICTORY_POOL_FULLEST=0`), the indoor scenes of the opening ran lit as
-  they should be, at 30 to 34 frames a second on the release build; without
-  ray tracing the faces there are nearly black. Every run still lost the
-  card (`0x887A0006`), most at the cut to the first outdoor scene after
-  about 190 to 205 seconds, on the Series S profile as well. One
-  diagnostics run named a page fault on the card at an address no
-  allocation of the layer's owns. With `VICTORY_POOL_FULLEST=0` the
-  diagnostics build also reports textures placed in pieces of memory
-  smaller than their first level; whether that is the fault is not known.
+- **Ray tracing runs the opening now, and is slow outdoors.** It is off
+  unless the launcher is started with `-RayTracing`; indoor light then comes
+  from the layer's ambient estimate, and faces indoors are nearly black.
+  Until 28 November 2026 every run with it lost the card (`0x887A0006`, the
+  display driver's timeout) 13 to 35 seconds after the title's ray-tracing
+  programs started or at the first outdoor scene: 15 of 15 runs. The cause
+  is one of upstream's changes to how the ray programs read title memory
+  (commit `f299fba`, switch `VICTORY_MEMORY_NEAR`). It was found by
+  comparing trees: upstream's newer `main` (`368967f`), which went back to
+  the tree before its ray-tracing branch, ran the opening with ray tracing
+  on this PC; of the commits between that tree and ours, the tree at
+  `3e573d2` ran it, and the same tree with only that change's shader code
+  lost the card. The change is off by default here
+  (`VICTORY_MEMORY_NEAR=1` turns it on; upstream ran it on a GeForce RTX
+  4070 without a loss). With it off, 13 of 13 runs went through the opening
+  into the first playable scene with no loss and no crash, and the picture
+  was as it should be once the shader cache was filled. The reference tree
+  ended one of its two runs with a crash in the title's own code after 3.5
+  minutes; ours has not.
+
+  Why the Radeon stops with that change is not proven. The change reads the
+  same memory, but through one view handle used in many blocks of the
+  shader. A test mode that makes the handle again in each block that uses
+  it (`VICTORY_MEMORY_NEAR=2`) ran 3 of 3 times without a loss.
+
+  Frame rate with ray tracing, 2560x1440, release build, shader cache
+  filled: 28 to 35 frames a second indoors. The first outdoor scene is
+  where it is slow, and the same settings give very different runs. Median
+  frame time there, one line a run:
+
+  | Settings | Median frame time outdoors |
+  |---|---|
+  | Launcher's ordinary memory settings | 78.0 ms |
+  | `-RayTracing` (textures to 75 % of the card's budget, windows of title memory up to 2 GB on the card) | 45.0, 76.5, 67.7 and 60.0 ms |
+  | The same with `VICTORY_MEMORY_NEAR=2` | 82.7 and 46.4 ms (52.6 ms with the cache not yet filled) |
+  | The same with all ray memory in the PC's memory (`VICTORY_MEMORY_CARD_MB=0`) | 58.2 ms |
+  | All ray memory forced onto the card (a test build, with two sets of the other memory settings) | 130 and 95 ms, the card over its budget |
+
+  So outdoors it runs at 12 to 22 frames a second. The card is the limit
+  there: within one run it goes back and forth every few seconds between
+  nearly no wait and 45 to 75 ms of wait a frame, and which of the two a
+  run mostly shows is not explained. It does not follow how much of the
+  ray memory lies on the card, the texture line, or how much the title's
+  structure builder does. Forcing all ray memory onto the card put the
+  card 600 MB over its budget and was the slowest. A diagnostics run with
+  the layer's card timing (`VICTORY_GPU_TIMING=1`) gave times by
+  submission only, not by pass, so what the card's time goes to is not
+  measured yet.
 
 ### Findings from the earlier code line
 

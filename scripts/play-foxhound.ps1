@@ -6,6 +6,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing          the title's own ray tracing (slower outdoors; README)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -18,6 +19,9 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
+    # The title's own ray tracing (its structure builder and ray programs) in place of the light estimate, with
+    # the settings it was measured with on a Radeon RX 9070 XT (README of this repository).
+    [switch]$RayTracing,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
@@ -88,6 +92,18 @@ if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
+if ($RayTracing) {
+    # The title's ray tracing, and what upstream's own launcher sets beside it: a draw that finds no free
+    # descriptor slot waits without the submission lock, the water's own light runs, texture pieces go to the
+    # first block that fits.
+    $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_DYNAMIC_WAIT = '1'; $settings.VICTORY_WATER_LIGHT = '1'
+    $settings.VICTORY_POOL_FULLEST = '0'
+    # Room on the card for the rays' memory: textures stop at three quarters of the card's budget, and windows of
+    # title memory may take up to 2 GB of the rest. At the layer's own line the card went 300 MB over its budget
+    # in the first outdoor scene; with these it stays under. The frame time there is not shown to gain: 45, 77,
+    # 68 and 60 ms in four runs against 78 ms in one without (README).
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '75'; $settings.VICTORY_WINDOWS_LATE = '1'; $settings.VICTORY_CARD_WINDOWS_MB = '2048'
+}
 if ($Dlss -ne 'off') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
@@ -120,7 +136,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [str
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($RayTracing) { ' -RayTracing' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
