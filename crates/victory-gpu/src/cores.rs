@@ -69,6 +69,79 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// The CPU set ids of group 0 by last-level cache (one per chiplet on a Ryzen with two CCDs), in the order
+/// the caches first appear.
+fn sets_by_llc() -> &'static Vec<Vec<u32>> {
+    static BY: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
+    BY.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut bytes = 0u32;
+        // SAFETY: a size query, then the call into a buffer of that size.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+        // SAFETY: as above.
+        let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+        let mut order: Vec<u8> = Vec::new();
+        let mut by: Vec<Vec<u32>> = Vec::new();
+        let mut at = 0usize;
+        while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+            // SAFETY: a record inside the buffer; each says its own size.
+            let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+            if info.Size == 0 {
+                break;
+            }
+            // SAFETY: the record's type is CpuSet.
+            let set = unsafe { &info.Anonymous.CpuSet };
+            if set.Group == 0 {
+                let llc = set.LastLevelCacheIndex;
+                let i = order.iter().position(|&l| l == llc).unwrap_or_else(|| {
+                    order.push(llc);
+                    by.push(Vec::new());
+                    order.len() - 1
+                });
+                by[i].push(set.Id);
+            }
+            at += info.Size as usize;
+        }
+        tracing::info!(chiplets = by.len(), sets = ?by.iter().map(Vec::len).collect::<Vec<_>>(), "processors by last-level cache");
+        by
+    })
+}
+
+fn llc_switch(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// `VICTORY_CRITICAL_LLC=<n>`: the threads a frame waits for and their helpers (stages 1 and 2 of
+/// [`stage`]) run on the processors of the n-th last-level cache; `VICTORY_WORKER_LLC=<n>`: stage 3 (lists
+/// translated, the many landing threads) on those of the n-th; `VICTORY_OTHER_LLC=<n>`: every thread of the
+/// process that asks for nothing (the title's) prefers the n-th (the process's default CPU sets). Whether
+/// one of them applied (then the fast-core rule is not asked).
+fn chiplets(what: &str, from: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+    let by = sets_by_llc();
+    if by.len() < 2 {
+        return false;
+    }
+    static OTHER: std::sync::Once = std::sync::Once::new();
+    OTHER.call_once(|| {
+        if let Some(sets) = llc_switch("VICTORY_OTHER_LLC").and_then(|n| by.get(n)) {
+            // SAFETY: our own process and a list of the system's set ids.
+            let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), sets.as_ptr(), sets.len() as u32) } != 0;
+            tracing::info!(ok, sets = sets.len(), "the process's other threads prefer one chiplet (VICTORY_OTHER_LLC)");
+        }
+    });
+    let asked = if from <= 2 { llc_switch("VICTORY_CRITICAL_LLC") } else { llc_switch("VICTORY_WORKER_LLC") };
+    let Some(sets) = asked.and_then(|n| by.get(n)) else {
+        return false;
+    };
+    // SAFETY: our own thread and a list of the system's set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) } != 0;
+    tracing::info!(what, ok, sets = sets.len(), "the thread is kept on one chiplet (VICTORY_CRITICAL_LLC / WORKER_LLC)");
+    true
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
 /// from -2 to 2; not given: as made, normal, the submitting thread above
@@ -89,6 +162,11 @@ fn ask(what: &str, from: u32) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+    }
+    // Chiplets (2026-11-29, Ryzen 9 5950X: two CCDs of 8 cores, each with its own L3): a WPR trace had the
+    // submitting thread change chiplet 209 times a second (a median 2 ms on one), its helpers split over both.
+    if chiplets(what, from) {
+        return;
     }
     if stage() < from {
         return;

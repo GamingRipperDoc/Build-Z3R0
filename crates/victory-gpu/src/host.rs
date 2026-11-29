@@ -482,10 +482,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    retire_later(started, Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -498,7 +495,42 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retire_later(started, Retired::Resource(object));
+}
+
+/// Puts a retired object in [`RETIRED`]: by way of a batch of this thread's own (`VICTORY_RETIRE_BATCH`,
+/// on unless `0`). A WPR trace (2026-11-29, RTX 5080 + 5950X) had the eight list-translating threads spend
+/// ~200 ms a second each in `retire_resource` and on its one lock (every slot of a draw's table written
+/// anew retires what it showed). A batch goes in under one lock; an object retired later than it could be is
+/// only dropped later ([`bury`] takes the queue in order and stops at the first one not due).
+fn retire_later(started: u64, what: Retired) {
+    const BATCH: usize = 64;
+    struct Local(Vec<(u64, Retired)>);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.drain(..));
+            }
+        }
+    }
+    thread_local! { static LOCAL: std::cell::RefCell<Local> = const { std::cell::RefCell::new(Local(Vec::new())) }; }
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RETIRE_BATCH").is_none_or(|v| v != "0")) {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, what));
+        return;
+    }
+    let mut what = Some(what);
+    let kept = LOCAL.try_with(|local| {
+        let mut local = local.borrow_mut();
+        local.0.push((started, what.take().expect("once")));
+        if local.0.len() >= BATCH {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(local.0.drain(..));
+        }
+    });
+    // (The thread is ending: straight in.)
+    if kept.is_err() && let Some(what) = what {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, what));
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
