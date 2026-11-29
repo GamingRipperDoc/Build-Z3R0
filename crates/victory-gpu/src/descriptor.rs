@@ -1203,6 +1203,36 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// A hasher for [`Shape`]s: eight bytes at a time.
+#[derive(Default)]
+struct ShapeHasher(u64);
+
+impl std::hash::Hasher for ShapeHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's numbers of the shapes it has met ([`Views::shape`]).
+    /// Shapes are only ever added, and keep their number for the run, so a
+    /// number once known stays right. The title's job threads made views of
+    /// placed memory through the shared table's lock and a search of its
+    /// ordered map of 29-word keys every time: in the WPR trace prof-own6
+    /// (2026-11-29) 156 ms a second of their time was `descriptor::record`
+    /// (`views_read` 41, the map's search 36), while the title's main thread
+    /// waited for those jobs.
+    static SHAPE_NUMBERS: std::cell::RefCell<std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<ShapeHasher>>> =
+        std::cell::RefCell::new(std::collections::HashMap::default());
+}
+
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1320,18 +1350,6 @@ impl Views {
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1414,9 +1432,22 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    // Nearly every placed view has a shape seen before: this
+                    // thread's own numbers first ([`SHAPE_NUMBERS`]).
+                    let cached = SHAPE_NUMBERS.with(|c| c.borrow().get(&shape).copied());
+                    let shape = cached.or_else(|| {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            SHAPE_NUMBERS.with(|c| {
+                                let mut c = c.borrow_mut();
+                                if c.len() < SHAPES {
+                                    c.insert(shape, number);
+                                }
+                            });
+                        }
+                        number
+                    });
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1740,9 +1771,44 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_view(i, generation),
         _ => None,
     }
+}
+
+/// The view of placed memory [`placed_words`] named, with the shape from this thread's copy
+/// ([`SHAPES_SEEN`]), the shared table read only for a shape this thread has
+/// not met: shapes are only added and never change, and the list-translating
+/// threads asked the table's lock for every slot of every draw
+/// (`views_read` ~30 ms a second each, WPR prof-own6).
+fn placed_view(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let shape = SHAPES_SEEN.with(|s| s.borrow().get(number).copied().flatten()).or_else(|| {
+        let shape = views_read().shapes.get(number).copied()?;
+        SHAPES_SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if number < SHAPES {
+                if s.len() <= number {
+                    s.resize(number + 1, None);
+                }
+                s[number] = Some(shape);
+            }
+        });
+        Some(shape)
+    })?;
+    let (unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
+
+thread_local! {
+    /// This thread's copy of the shapes by number ([`placed_view`]).
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The words of the record at `handle`, if they are a view's.
@@ -1954,8 +2020,59 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+        mirror_range(dst, u64::from(count), step);
+    }
+}
+
+/// [`mirror`] for `count` slots `step` bytes apart from `first`: the heaps'
+/// lock taken, the heap found and its pending list asked once for all of
+/// them where they lie in one heap (else one by one, as before). The title's
+/// job threads copy descriptors many at a time: `copy_simple` was 74 ms a
+/// second of them in the WPR trace prof-own6, each slot taking both locks.
+#[cfg(windows)]
+fn mirror_range(first: u64, count: u64, step: u64) {
+    if count <= 1 {
+        if count == 1 {
+            mirror(first);
+        }
+        return;
+    }
+    let last = first + (count - 1) * step;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let found = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&first) && (start..end).contains(&last))
+        .copied();
+    let Some((_, _, at)) = found else {
+        drop(heaps);
+        // Not all in one heap: one by one, as before.
+        for i in 0..count {
+            mirror(first + i * step);
+        }
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => {
+            for i in 0..count {
+                if let Some(index) = heap.index(first + i * step) {
+                    pending.push(index);
+                }
+            }
+        }
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    let handle = first + i * step;
+                    if let Some(index) = heap.index(handle) {
+                        host.mirror(index, handle, false);
+                    }
+                }
+            }
         }
     }
 }
