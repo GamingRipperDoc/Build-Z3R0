@@ -4,10 +4,14 @@ A build of the VIctory layer for one all-AMD PC on Windows 10. VIctory runs an
 Xbox Series title on a Windows PC. This repository holds no game files, and
 none of its results include game pictures or text.
 
-It is a personal working copy, not a new project: almost all of the code is
-other people's work (see [Credits](#credits)). What is ours is the choice of
-changes that make it run on this PC, a few fixes, some diagnostic switches,
-and the measurements below.
+It began as a personal working copy and is not a new project: almost all of
+the code is other people's work (see [Credits](#credits)). What is ours is
+the choice of changes that make it run on this PC, a few fixes, AMD FSR, some
+diagnostic switches, and the measurements below.
+
+Since 29 November 2026 the repository is public. Fork it, try it on your own
+PC and send pull requests: see [Contributing](#contributing) for the rules
+and for where help is wanted most.
 
 ## Where it stands
 
@@ -20,18 +24,28 @@ cache filled:
 | Indoor scene | about 40 frames a second; 44 to 47 with `-Fsr quality` | 28 to 35 frames a second |
 | First outdoor scene | about 29 frames a second; 31 to 33 with `-Fsr quality` | 12 to 22 frames a second, different from run to run |
 | Crashes and card losses | none in the opening | none in 14 of 14 runs since the fix of 28 November |
+| A long session | not measured | 68 minutes into free play without a crash; from about 20 frames a second down to under 10 as memory filled |
 | Indoor light | an estimate; faces nearly black | as it should be |
 
 The frame rates are medians. The indoor scene is seconds 80 to 170 of the
 opening and the first outdoor scene seconds 205 to 330. The numbers without
-ray tracing are from 29 November: one run without FSR and two with it.
+ray tracing are from 29 November: one run without FSR and two with it. Those
+two scenes belong to a save that has since moved on; the later ray-tracing
+runs use another start, described under
+[Ray tracing: a long session and what it costs](#ray-tracing-a-long-session-and-what-it-costs).
 
-AMD FSR 4 can take the title's upscaling (`-Fsr quality`). Without ray tracing
-it made the same scenes 2 to 4 ms a frame faster; see [AMD FSR](#amd-fsr).
+AMD FSR 4 can take the title's upscaling (`-Fsr quality`), and AMD's frame
+generation can run with it (`-FrameGen`). Without ray tracing FSR made the
+same scenes 2 to 4 ms a frame faster; see [AMD FSR](#amd-fsr).
 
-Not solved: the slow outdoor scene with ray tracing, wrong clothing and
-vehicle colours in some runs, and memory that is tight on 32 GB. The details
-are under [What we measured](#what-we-measured).
+Settings can be changed in the game with F1; see [The F1 menu](#the-f1-menu).
+
+Not solved: ray tracing outdoors (12 to 13 frames a second in the heaviest
+stretch measured, against 27 without it), long sessions that slow down as
+memory fills, wrong clothing and vehicle colours in some runs, and memory
+that is tight on 32 GB. The details are under
+[What we measured](#what-we-measured), and
+[Where help is wanted](#where-help-is-wanted) lists them for contributors.
 
 ## The PC it is tested on
 
@@ -138,6 +152,68 @@ The launcher prints the profile it starts with and writes it into the first
 line of the log (`profile=series-x-rt`). The built-in `victory play` takes
 `--profile` with the same names; without it, it starts with ray tracing on,
 as upstream's does.
+
+### The F1 menu
+
+Press F1 while the game window is in front. A box of settings opens in the
+middle of the picture, and the game goes on behind it.
+
+| Key | What it does |
+|---|---|
+| F1 | Opens and closes the menu |
+| Up, Down | Move to another line |
+| Left, Right | Change the value of the line (Enter also steps to the next value) |
+| Enter | On one of the last four lines: does what the line says |
+| Esc | Closes the menu |
+| F3 | Shows and hides the stats panel, with the menu open or closed |
+
+While the menu is open the title gets no keyboard input, so the arrow keys
+move nothing in the game. A controller still reaches the game.
+
+Most settings are read once when the game starts, so a change does not show
+at once:
+
+- A line you changed is marked `*`. It applies at the next start.
+- A line marked `LIVE` applies as you change it. These are FPS AT THE TOP,
+  STATS PANEL, and FRAME GENERATION when the game was started with frame
+  generation ready.
+
+The last four lines of the menu:
+
+| Line | What Enter does |
+|---|---|
+| SAVE AND RESTART NOW | Saves the changes, ends the game at once and starts the launcher again with them. Anything the title has not saved itself is lost |
+| SAVE FOR NEXT START | Saves the changes; they apply the next time you start the launcher |
+| RESET ALL TO PLAY DEFAULTS | Deletes the saved settings; the launcher's own options apply again at the next start |
+| CLOSE | Closes the menu |
+
+What the menu saves goes to `victory-settings.txt` in the repository's folder
+(git ignores it). The launcher applies that file at every start, over its own
+options: once the menu has saved RAY TRACING ON, `-Profile series-x` on the
+command line no longer turns it off. Delete the file, or pick RESET ALL TO
+PLAY DEFAULTS, to get the command line's options back. The menu can save only
+when the game was started with the launcher.
+
+The lines that matter most on an AMD card:
+
+| Line | Values | Notes |
+|---|---|---|
+| AMD FSR (IN PLACE OF DLSS) | OFF, QUALITY, BALANCED, PERFORMANCE, NATIVE | Needs `Get-AMD-FSR.cmd` once; see [AMD FSR](#amd-fsr) |
+| FRAME GENERATION | OFF, 2X to 6X | With AMD FSR every value from 2X up gives 2X; the higher ones are DLSS's |
+| FRAME RATE CAP | NONE, 120, 60, 30 | |
+| FPS AT THE TOP | ON, OFF | The frame-rate line at the top of the picture. Live |
+| STATS PANEL (F3) | OFF, ON | The run's numbers in the upper left corner. Live |
+| FULLSCREEN (NO BORDER) | OFF, ON | |
+| MOUSE CAPTURE | OFF, ON | |
+| CONSOLE | SERIES X, SERIES S (FASTER) | With RAY TRACING, the [profile](#profiles) |
+| RAY TRACING | OFF (LIGHT ESTIMATE), ON (SLOWER OUTDOORS) | |
+| SERIES X PICTURE | 2560X1440, 1080P TO 1440P, 3840X2160 | |
+
+The DLSS and DLSS MODEL lines are for NVIDIA cards. The lines further down,
+from LIGHT ESTIMATE to CONSTANTS HEAP IN PLACE, are the layer's own switches;
+the first value of each is what the launcher starts with. Leave them alone
+unless you are testing something. The menu shows 20 lines at a time and
+scrolls as you move.
 
 ### AMD FSR
 
@@ -266,6 +342,87 @@ What these runs do not show:
   measured.
 - Four runs are too few to say how often the drawing faults appear.
 
+### Ray tracing: a long session and what it costs
+
+Measured on 29 November 2026, release build, 2560x1440, shader cache filled.
+
+**A 68-minute session with `-RayTracing`** went from the opening into free
+play with no crash and no card loss. It got slower as it went: about 20
+frames a second at first, about 11 later, 2 to 8 at the end. The process's
+memory grew from 31.4 to 48.5 GB on this 32 GB PC, so late in the session
+Windows was paging. One drawing fault was seen: bright green rectangles on a
+vehicle's cab at night.
+
+**The comparison runs** start from a profile without progress, which plays
+the title's first opening. They use two stretches of it: a heavy outdoor one
+(about 3,300 draws a frame, 62 to 172 seconds after the scene starts) and a
+light one (about 1,650 draws, 182 to 252 seconds after). "Card busy" is the
+frame time less the time the card had nothing of ours queued.
+
+Heavy stretch, median frame time, one run a line unless it says otherwise:
+
+| Settings | Frame time | Frames a second | Card busy a frame |
+|---|---|---|---|
+| Series X, ray tracing off | 37.6 ms | 26.6 | 30.7 ms |
+| Series X, `-RayTracing` (3 runs) | 78.5 to 83.8 ms | 11.9 to 12.7 | 62 to 73 ms |
+| The same with `-Fsr performance` | 64.5 ms | 15.5 | 52.5 ms |
+| Series S, ray tracing on (`-Profile series-s-rt`; a compile ran beside it) | 53.2 ms | 18.8 | 40.4 ms |
+| `-RayTracing`, water light off (`VICTORY_WATER_LIGHT=0`) | 73.1 ms | 13.7 | 60.4 ms |
+| `-RayTracing`, probe rays off (`VICTORY_ACTIVATE_RAYS=0`; picture not judged) | 64.7 ms | 15.5 | 53.5 ms |
+| `-RayTracing`, textures to 60 % of the card's budget | 85.1 ms | 11.8 | 70.8 ms |
+| `-RayTracing`, room left on the card for most of the ray memory (1.9 of 2.7 GB on the card) | 81.3 ms | 12.3 | 68.2 ms |
+
+In the light stretch the frame took 25.7 ms (38.9 frames a second) without
+ray tracing and 31 to 37 ms with it.
+
+What the numbers say:
+
+- **The card is the limit with ray tracing.** It adds 32 to 42 ms of card
+  time a frame on Series X. Drawing fewer pixels takes off only part of it.
+- **Probe rays are 10 to 15 ms of that**, the water's light a few at most.
+  About 23 ms a frame is shared by the structure builder, the tree walks in
+  the ray programs and hit shading, and is not split yet.
+- **Card memory is not the cause.** Freeing it, or moving the ray memory
+  onto the card, did not cut the card's time.
+- **Waits of the submitting thread are not the cause either.** A test change
+  that took away up to four in ten of its round trips to the card left the
+  frame time about where it was (72.9 to 75.3 ms in 3 runs, inside what
+  runs differ by). It is not in this tree.
+- Once, with the texture line at 60 % and the windows of title memory raised
+  to 6 GB on the card, the card was lost after 60 seconds (`0x887A0020`).
+  The texture line alone ran clean.
+
+What `-RayTracing` turns on, for anyone who wants to look into the cost:
+
+| Part | Work a frame | Where |
+|---|---|---|
+| The title's structure builder (`VICTORY_BVH_BUILDER=1`) | 227 to 242 build dispatches (182 on Series S) | `crates/victory-gpu/src/pipeline.rs` |
+| Tree walks in the ray programs | 36 to 38 dispatches; each node read is a look-up in a 16 MB directory, done in the shader | `crates/victory-shader/src/emit/lower.rs`, `intersect.rs` |
+| Hit shading and probe rays | about 650 more dispatches, about 600 pipelines of their own, 13,500 more descriptor slots | `crates/victory-gpu/src/pipeline/make.rs` |
+| The water's tiled light (`VICTORY_WATER_LIGHT=1`) | a few ms at most | `crates/victory-gpu/src/pipeline/make.rs` |
+
+**Why neither the processor nor the card looks busy.** A frame is one chain
+of steps that wait on each other. The layer's one submitting thread prepares
+the frame for 35 to 45 ms and then waits 20 to 35 ms for the card, whenever
+the next piece reads memory the card is still writing. The card in turn
+stands idle 6 to 13 ms behind it. Over the long session the process used 36
+to 40 % of the 24 threads and no thread reached 100 %.
+
+**Where the memory goes.** Of about 31 GB at the start of a ray-tracing run:
+12 to 14 GB is card memory that AMD's driver charges to the process a second
+time (about 2 GB of it in RAM; this is inferred, not proven), about 10 GB is
+PC memory lent to the card, about 5 GB the title's own heaps, 1.5 GB the ray
+structures and 1.5 GB the layer's own. Over the session the memory lent to
+the card grew from 9.9 to 15.1 GB, which is Windows' ceiling for it on this
+PC, and pushed the memory the process keeps in RAM from 19.8 down to 8.9 GB.
+The ray structures reach the layer's cap of 3 GB after about 32 minutes.
+About 8 GB of the growth is not accounted for.
+
+**Texture loading falls behind with ray tracing on.** In a five-minute run
+at a later place in the game the layer uploaded 2.0 GB of textures and about
+9,000 stayed waiting to the end; without ray tracing 7.8 GB came in and
+about 2,500 were left.
+
 ### Open problems
 
 - **Clothing and vehicle colours come out wrong in some runs.** Seen so far:
@@ -298,7 +455,9 @@ What these runs do not show:
   that budget and did not change the frame time with ray tracing off
   (33.7 ms in the first outdoor scene, as before).
 - **Memory is tight on 32 GB.** The process holds 28 to 29 GB and free RAM
-  falls below 2 GB.
+  falls below 2 GB. With ray tracing it starts at about 31 GB and keeps
+  growing; see
+  [Ray tracing: a long session and what it costs](#ray-tracing-a-long-session-and-what-it-costs).
 - **Ray tracing runs the opening now, and is slow outdoors.** It is off
   unless the launcher is started with `-RayTracing`; indoor light then comes
   from the layer's ambient estimate, and faces indoors are nearly black.
@@ -371,6 +530,83 @@ These were measured on upstream's code before its change of base (commit
 - **Windows 10 needs #402 for the test suite too.** Without the Agility
   runtime, 34 of the shader tests that run on the card fail on this PC, on
   plain upstream as well.
+
+## Contributing
+
+Pull requests and issues are welcome. This is one person's build, tested on
+one PC, so every result from another PC is new.
+
+The rules:
+
+- **Nothing from the game, anywhere.** No game files, screenshots, video,
+  sound, game text or names of game files in commits, pull requests, issues
+  or comments; see [docs/asset-policy.md](docs/asset-policy.md). Describe a
+  drawing fault in words. Numbers from the layer's log are fine; take the
+  game's file names out of any log lines you quote.
+- **Say what you ran.** The processor, card, memory, Windows version and
+  driver version; the launcher line; how many runs. With ray tracing the
+  same settings differ a lot from run to run, so give three runs or more.
+- **A new switch is off by default** unless you measured that it helps; say
+  what you measured.
+- **Check before you send.** The automatic checks are switched off on this
+  repository for now. Run them yourself:
+
+  ```powershell
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  cargo test --workspace --locked
+  ```
+
+- The licence is GPL-3.0-or-later, and your changes come under it.
+
+### Where help is wanted
+
+- **Ray tracing outdoors.** 12 to 13 frames a second in the heavy stretch,
+  and the card's time is the limit. About 23 ms a frame of it is not split
+  between the structure builder, the tree walks and hit shading; the
+  diagnostics build's card timing (`VICTORY_GPU_TIMING=1`) gives times by
+  submission only.
+- **The one submitting thread.** It prepares each frame for 35 to 45 ms by
+  itself (`Host::submit` in `crates/victory-gpu/src/host.rs`, the planning
+  in `crates/victory-gpu/src/host/card_steps.rs`).
+- **Memory over a long session.** The memory lent to the card grows to
+  Windows' ceiling and the ray structures to the layer's cap
+  (`crates/victory-gpu/src/memory.rs`); about 8 GB of the growth is not
+  accounted for.
+- **Texture loading with ray tracing on** falls far behind.
+- **Wrong clothing and vehicle colours** in some runs; cause not found.
+- **AMD frame generation.** Whether the jitter of the frame-rate line and of
+  flat 2D pictures is gone has to be judged by eye. What it costs in
+  rendered frames is not measured, and it has not been tried with ray
+  tracing.
+- **Other PCs.** Other Radeon cards, Windows 11 (where AMD's library offers
+  FSR 4 frame generation), cards with less than 16 GB, PCs with more or
+  less than 32 GB.
+
+All of these are described under [What we measured](#what-we-measured).
+
+### Test runs that repeat
+
+- **Keep tests away from your own save.** The title's save decides which
+  scene a start shows, and a test run moves it. Set `VICTORY_DATA_DIR` to a
+  folder of its own before you start the launcher; it passes that on. A
+  brand-new folder plays about three minutes of first-start material before
+  the opening.
+- **The title's first screen waits for a button.** For a run nobody sits at,
+  `-More @{VICTORY_KEYS='10:Enter,15:Enter,20:Enter'}` presses it: each entry
+  is `<seconds after the start>:<key>` (held 0.2 seconds), or
+  `<from>-<to>:<key>` to hold a key. Enter stands in for the pad's A button.
+  It works without the game window in front.
+- **The menu's saved settings go over the launcher's options.** Move
+  `victory-settings.txt` out of the way for a comparison, and put it back
+  afterwards.
+- **The shader cache.** Any edit under `crates/victory-shader/src` empties
+  it, so the next run is slow and draws faults of its own: do one warm-up
+  run first. A switch read by the shader translator only takes effect if its
+  name is in the key list in `crates/victory-gpu/src/shader_cache.rs`.
+- **Check the draws a frame** in the log's frame-rate line before you
+  compare two runs: if they differ much, the runs did not show the same
+  scene.
 
 ## Credits
 
