@@ -548,8 +548,12 @@ The rules:
   same settings differ a lot from run to run, so give three runs or more.
 - **A new switch is off by default** unless you measured that it helps; say
   what you measured.
-- **Check before you send.** The automatic checks are switched off on this
-  repository for now. Run them yourself:
+- **Changes reach `main` through pull requests.** The branch is protected:
+  a pull request needs one approval, and `main` cannot be force-pushed or
+  deleted.
+- **Check before you send.** Every pull request is built and tested
+  automatically; the first one from a new contributor starts once the owner
+  allows it. Run the same checks yourself first:
 
   ```powershell
   cargo clippy --workspace --all-targets --locked -- -D warnings
