@@ -55,6 +55,8 @@ mod host;
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
+pub mod hwrt;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

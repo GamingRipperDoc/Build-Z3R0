@@ -33,6 +33,8 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -73,6 +75,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    #[cfg(windows)]
+    if victory_gpu::hwrt::on() {
+        all.push(xboxbvh::module());
+    }
     #[cfg(windows)]
     all.push(xsystem::module());
     all

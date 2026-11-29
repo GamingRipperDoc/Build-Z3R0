@@ -256,6 +256,15 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Records a hardware RT acceleration-structure operation onto title list
+/// `this`: work of ours ([`external`]) at this place of the list, so with
+/// `VICTORY_THIN=1` it runs in the list's order; what it set on the host list
+/// is set again after it.
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its

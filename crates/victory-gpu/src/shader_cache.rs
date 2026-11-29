@@ -7,7 +7,10 @@
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! are ignored anyway). An entry with ray-tracing structure bindings
+//! ([`HostShader::tlas_srvs`]) is marked [`MAGIC_RT`] and has them at its
+//! end; every other entry is as it was ([`MAGIC`]), so the translations
+//! cached before them are still served.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -100,6 +103,15 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // So is hardware ray tracing (`VICTORY_HW_RT=1`, the title's ray
+        // queries lifted to DXR `RayQuery`), only while it is on: asked for
+        // and the device can do it (`hwrt::device_made` decided before
+        // `probe_view_limit` above returned), so a card without DXR 1.1 is
+        // served the translations of a run without the switch.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1");
             bytes.push(0);
         }
         // So is the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on.
@@ -205,6 +217,9 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+/// [`MAGIC`] of an entry that ends with its TLAS bindings: a build that
+/// knows no such bindings does not read one.
+const MAGIC_RT: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -242,7 +257,7 @@ fn root_type(code: u32) -> RootType {
 
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let mut out = if s.tlas_srvs.is_empty() { MAGIC } else { MAGIC_RT }.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -295,6 +310,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    if !s.tlas_srvs.is_empty() {
+        word(&mut out, s.tlas_srvs.len() as u32);
+    }
+    for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
+        word(&mut out, u32::from(tlas_slot));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -315,9 +338,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
+    let rt = match r.take(4)? {
+        m if m == MAGIC => false,
+        m if m == MAGIC_RT => true,
+        _ => return None,
+    };
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -363,6 +388,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = if rt { r.word()? as usize } else { 0 };
+    if rt && n == 0 {
+        return None;
+    }
+    let mut tlas_srvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        tlas_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -373,7 +410,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
-        tlas_srvs: Vec::new(),
+        tlas_srvs,
     })
 }
 
@@ -464,5 +501,16 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+        // With TLAS bindings: the other mark, the bindings at the end.
+        let rt = HostShader {
+            tlas_srvs: vec![(240, 1, 16), (241, 2, 0)],
+            ..shader()
+        };
+        let bytes = encode(&rt);
+        assert_eq!(&bytes[..4], MAGIC_RT);
+        assert_eq!(decode(&bytes), Some(rt));
+        assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
+        // An entry without them is as before this field.
+        assert_eq!(&encode(&shader())[..4], MAGIC);
     }
 }

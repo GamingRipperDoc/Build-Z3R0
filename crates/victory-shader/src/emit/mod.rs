@@ -127,7 +127,7 @@ pub use lower::{host_settings, nan_scrub, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -214,6 +214,23 @@ pub fn hw_rt() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+        && HW_RT_HOST.load(std::sync::atomic::Ordering::Relaxed) != HW_RT_UNSUPPORTED
+}
+
+/// What the host found of hardware ray tracing ([`set_hw_rt_supported`]):
+/// 0 not told (a translation with no device, `victory translate`: as the
+/// switch says), 1 supported, [`HW_RT_UNSUPPORTED`].
+static HW_RT_HOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const HW_RT_UNSUPPORTED: u8 = 2;
+
+/// Tells the translator whether the host's device can run what [`hw_rt`]
+/// lifts (DXR 1.1 and the host's ray-tracing manager made). The host calls
+/// it once it has its device, before any translation, as it does
+/// [`set_host_max_wave`]: unsupported, [`hw_rt`] is off whatever
+/// `VICTORY_HW_RT` says, and so is its part of the cache keys.
+pub fn set_hw_rt_supported(supported: bool) {
+    let value = if supported { 1 } else { HW_RT_UNSUPPORTED };
+    HW_RT_HOST.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Switches named in the translator's source that are not part of every

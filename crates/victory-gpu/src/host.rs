@@ -1027,6 +1027,8 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Hardware ray tracing on or not (`VICTORY_HW_RT`), before any translation.
+        crate::hwrt::device_made(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -7601,6 +7603,10 @@ impl Host {
 }
 
 impl HostList {
+    /// GPU breadcrumbs, which `hwrt.rs` calls in diagnostics builds: none kept.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn gpu_breadcrumb(&self, _kind: &'static str, _pipeline: &str, _args: [u32; 3]) {}
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
