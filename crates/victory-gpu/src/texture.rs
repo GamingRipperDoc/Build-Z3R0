@@ -1095,8 +1095,10 @@ fn record_upload(
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
                     pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    // SAFETY: a borrowed pointer the barrier never releases.
-                    pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
+                    // (2026-11-29: naming no resource, as Windows' runtime refuses an aliasing barrier on
+                    // a committed resource, which a texture the pool did not place is; it orders every
+                    // placed one. dakisback2's fork failed so on Windows.)
+                    pResourceAfter: std::mem::ManuallyDrop::new(None),
                 }),
             },
         };
