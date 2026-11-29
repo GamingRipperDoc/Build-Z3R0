@@ -5979,6 +5979,7 @@ impl Host {
             let id = run.take_upscale();
             if id != 0 {
                 crate::streamline::submitted(id);
+                crate::fsr::framegen::submitted(id);
             }
             let id = run.take_hudless();
             if id != 0 {
@@ -10218,6 +10219,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
+            crate::fsr::framegen::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -10229,6 +10231,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::fsr::framegen::resized([width, height], format);
                     tracing::info!(
                         width,
                         height,
@@ -10239,6 +10242,7 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
+                    crate::fsr::framegen::resized([p.width, p.height], p.format);
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
                     return None;
                 }
@@ -10447,7 +10451,20 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            // AMD's frame generation: whether this present gets a generated
+            // frame in front of it.
+            // (What it returns holds its lock until the Present is back.)
+            // With it, the picture as it was in front of the title's
+            // interface: what is drawn over that (the interface, our own
+            // lines) is then kept still in the generated frame.
+            let without_interface = if crate::fsr::framegen::hudless_wanted() && overlay.filter(|_| composed).is_none() {
+                crate::streamline::hudless_for(texture)
+            } else {
+                None
+            };
+            let generating = crate::fsr::framegen::present_begins(without_interface.as_ref());
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::fsr::framegen::present_ends(generating);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -10467,7 +10484,11 @@ impl Host {
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // AMD's frame generation lets go of the swap chain before its last
+        // reference, ours, does.
+        crate::fsr::framegen::swap_chain_going();
+        *presenter = None;
     }
 
     fn presenter(
@@ -10519,11 +10540,16 @@ impl Host {
                     crate::streamline::swap_chain_made(false, Some(&e));
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
                 }
+                // With AMD's frame generation: the swap chain its library
+                // makes for the window, which shows the generated frames.
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
+                None => match crate::fsr::framegen::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                    Some(swap_chain) => swap_chain,
+                    None => crate::streamline::present_hooked(
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    ),
+                },
             };
             let copy = self.new_list()?;
             copy.close();

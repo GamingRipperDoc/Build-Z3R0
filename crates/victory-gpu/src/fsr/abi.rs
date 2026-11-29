@@ -34,6 +34,33 @@ pub const CREATE_UPSCALE: u64 = 0x1_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x1_0001;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x1_0008;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x1_000b;
+// Frame generation (`framegeneration/include/ffx_framegeneration.h`) and its
+// swap chain (`framegeneration/include/dx12/ffx_api_framegeneration_dx12.h`).
+pub const CREATE_FRAMEGEN: u64 = 0x2_0001;
+pub const CONFIGURE_FRAMEGEN: u64 = 0x2_0002;
+pub const DISPATCH_FRAMEGEN_PREPARE: u64 = 0x2_0004;
+pub const DISPATCH_FRAMEGEN_PREPARE_V2: u64 = 0x2_000c;
+pub const CREATE_FRAMEGEN_VERSION: u64 = 0x2_000e;
+pub const CREATE_SWAPCHAIN_FOR_HWND: u64 = 0x3_0006;
+pub const DISPATCH_SWAPCHAIN_WAIT_FOR_PRESENTS: u64 = 0x3_0007;
+pub const CREATE_SWAPCHAIN_VERSION: u64 = 0x3_000b;
+
+/// `FFX_FRAMEGENERATION_VERSION` (4.0.2) and
+/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0) of those headers.
+pub const FRAMEGEN_VERSION: u32 = (4 << 22) | 2;
+pub const SWAPCHAIN_VERSION: u32 = 4 << 22;
+/// The upscaler's creation flags that mean the same to frame generation, at
+/// the same bits: display-resolution motion vectors, jitter cancellation,
+/// inverted and infinite depth. (Not high dynamic range: that one is about
+/// the picture presented, which is not.)
+pub const FRAMEGEN_FLAGS_PASSED: u32 = 0x1e;
+/// The picture presented is high dynamic range.
+pub const FRAMEGEN_ENABLE_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+pub const FRAMEGEN_ENABLE_DEBUG_CHECKING: u32 = 1 << 6;
+
+// Return codes a caller acts on.
+pub const UNKNOWN_DESCRIPTION: u32 = 2;
+pub const NEWER_DESCRIPTION: u32 = 7;
 
 /// `FFX_UPSCALER_VERSION` of the headers this is written from (4.1.2): what a
 /// context is told its caller was built against.
@@ -54,6 +81,7 @@ pub const STATE_COMMON: u32 = 1 << 0;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_READ: u32 = 1 << 3;
+pub const STATE_COPY_DEST: u32 = 1 << 5;
 pub const STATE_RENDER_TARGET: u32 = 1 << 8;
 pub const STATE_DEPTH_ATTACHMENT: u32 = 1 << 9;
 
@@ -272,6 +300,88 @@ pub struct DispatchUpscale {
     pub flags: u32,
 }
 
+/// A description of the version its caller was built against
+/// (`ffxCreateContextDescFrameGenerationVersion`,
+/// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`).
+#[repr(C)]
+pub struct CreateVersion {
+    pub header: Header,
+    pub version: u32,
+}
+
+/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
+#[repr(C)]
+pub struct CreateSwapChainForHwnd {
+    pub header: Header,
+    /// Where the swap chain made is put (an `IDXGISwapChain4`).
+    pub swap_chain: *mut *mut c_void,
+    pub hwnd: *mut c_void,
+    /// A `DXGI_SWAP_CHAIN_DESC1`.
+    pub desc: *const c_void,
+    /// A `DXGI_SWAP_CHAIN_FULLSCREEN_DESC`, or null for a window.
+    pub fullscreen: *const c_void,
+    pub factory: *mut c_void,
+    pub queue: *mut c_void,
+}
+
+/// `ffxCreateContextDescFrameGeneration`.
+#[repr(C)]
+pub struct CreateFrameGeneration {
+    pub header: Header,
+    pub flags: u32,
+    pub display: [u32; 2],
+    pub max_render: [u32; 2],
+    pub back_buffer_format: u32,
+}
+
+/// `FfxApiFrameGenerationDispatchFunc` and `FfxApiPresentCallbackFunc`: the
+/// swap chain's filled description and the context given with the function.
+pub type Callback = unsafe extern "C" fn(*mut Header, *mut c_void) -> u32;
+
+/// `ffxConfigureDescFrameGeneration`. (The C `bool`s are bytes.)
+#[repr(C)]
+pub struct ConfigureFrameGeneration {
+    pub header: Header,
+    pub swap_chain: *mut c_void,
+    pub present_callback: Option<Callback>,
+    pub present_context: *mut c_void,
+    pub generate: Option<Callback>,
+    pub generate_context: *mut c_void,
+    pub enabled: u8,
+    pub allow_async: u8,
+    pub hudless: Resource,
+    pub flags: u32,
+    pub only_generated: u8,
+    /// Left, top, width, height.
+    pub rect: [i32; 4],
+    pub frame_id: u64,
+}
+
+/// `ffxDispatchDescFrameGenerationPrepareV2`; up to the motion vectors it is
+/// the older `ffxDispatchDescFrameGenerationPrepare`.
+#[repr(C)]
+pub struct Prepare {
+    pub header: Header,
+    pub frame_id: u64,
+    pub flags: u32,
+    pub list: *mut c_void,
+    pub render_size: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub frame_time_delta: f32,
+    pub reset: u8,
+    pub camera_near: f32,
+    pub camera_far: f32,
+    pub camera_fov_angle_vertical: f32,
+    pub view_space_to_meters_factor: f32,
+    pub depth: Resource,
+    pub motion: Resource,
+    pub camera_position: [f32; 3],
+    pub camera_up: [f32; 3],
+    pub camera_right: [f32; 3],
+    pub camera_forward: [f32; 3],
+}
+
 pub type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 pub type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 pub type Query = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
@@ -310,6 +420,38 @@ mod tests {
         assert_eq!(offset_of!(DispatchUpscale, reset), 0x198);
         assert_eq!(offset_of!(DispatchUpscale, camera_near), 0x19c);
         assert_eq!(offset_of!(DispatchUpscale, flags), 0x1ac);
+    }
+
+    #[test]
+    fn frame_generation_descriptions_lay_out_as_the_headers() {
+        assert_eq!(size_of::<CreateVersion>(), 0x18);
+        assert_eq!(size_of::<CreateSwapChainForHwnd>(), 0x40);
+        assert_eq!(offset_of!(CreateSwapChainForHwnd, queue), 0x38);
+        assert_eq!(size_of::<CreateFrameGeneration>(), 0x28);
+        assert_eq!(offset_of!(CreateFrameGeneration, display), 0x14);
+        assert_eq!(offset_of!(CreateFrameGeneration, back_buffer_format), 0x24);
+        assert_eq!(size_of::<ConfigureFrameGeneration>(), 0x90);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, generate), 0x28);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, enabled), 0x38);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, allow_async), 0x39);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, hudless), 0x40);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, flags), 0x70);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, only_generated), 0x74);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, rect), 0x78);
+        assert_eq!(offset_of!(ConfigureFrameGeneration, frame_id), 0x88);
+        assert_eq!(size_of::<Prepare>(), 0xe8);
+        assert_eq!(offset_of!(Prepare, flags), 0x18);
+        assert_eq!(offset_of!(Prepare, list), 0x20);
+        assert_eq!(offset_of!(Prepare, render_size), 0x28);
+        assert_eq!(offset_of!(Prepare, frame_time_delta), 0x40);
+        assert_eq!(offset_of!(Prepare, reset), 0x44);
+        assert_eq!(offset_of!(Prepare, camera_near), 0x48);
+        assert_eq!(offset_of!(Prepare, depth), 0x58);
+        assert_eq!(offset_of!(Prepare, motion), 0x88);
+        // (Where the older description ends.)
+        assert_eq!(offset_of!(Prepare, camera_position), 0xb8);
+        assert_eq!(offset_of!(Prepare, camera_forward), 0xdc);
+        assert_eq!((FRAMEGEN_VERSION, SWAPCHAIN_VERSION), (16_777_218, 16_777_216));
     }
 
     #[test]

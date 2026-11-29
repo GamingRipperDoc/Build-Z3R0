@@ -270,6 +270,12 @@ fn settings_with(
         set("VICTORY_FSR_MODE", mode);
         set("VICTORY_FSR_DIR", &dir.to_string_lossy());
     }
+    // AMD's own frame generation with FSR, where its file is in that folder too
+    // (always two frames shown for each one rendered).
+    let fsr_framegen = framegen && fsr.is_some_and(|(_, dir)| dir.join(victory_hle::fsr::FRAMEGEN).is_file());
+    if fsr_framegen {
+        set("VICTORY_FSR_FRAMEGEN", "1");
+    }
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
         && let Some(dir) = streamline
@@ -311,7 +317,7 @@ fn settings_with(
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
     set("VICTORY_MENU_FSR", fsr.map_or("off", |(mode, _)| mode));
-    set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
+    set("VICTORY_MENU_FRAMEGEN", &if fsr_framegen { 2 } else { framegen_x.unwrap_or(0) }.to_string());
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
 }
@@ -626,6 +632,26 @@ mod tests {
         // the menu's line goes over the option, both ways
         assert_eq!(start("off", "VICTORY_MENU_FSR=native\r\n", Some(amd)), ["1", "native", "", "native", "off"]);
         assert_eq!(start("quality", "VICTORY_MENU_FSR=off\r\n", Some(amd)), ["", "", "1", "off", "quality"]);
+    }
+
+    #[test]
+    fn frame_generation_with_fsr_is_amds() {
+        // ... and only where AMD's file for it is in the folder.
+        let nvidia = Path::new("C:/nvidia");
+        let there = std::env::temp_dir().join(format!("victory-play-test-{}", std::process::id()));
+        std::fs::create_dir_all(&there).unwrap();
+        let mut o = options();
+        (o.fsr, o.framegen) = ("quality".to_owned(), Some(4));
+        let (s, _) = settings_with(&o, &[], Some(nvidia), Some(&there));
+        assert_eq!((s.get("VICTORY_FSR_FRAMEGEN"), s["VICTORY_MENU_FRAMEGEN"].as_str()), (None, "0"));
+        std::fs::write(there.join(victory_hle::fsr::FRAMEGEN), b"").unwrap();
+        let (s, _) = settings_with(&o, &[], Some(nvidia), Some(&there));
+        assert_eq!((s["VICTORY_FSR_FRAMEGEN"].as_str(), s["VICTORY_MENU_FRAMEGEN"].as_str()), ("1", "2"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
+        o.framegen = None;
+        let (s, _) = settings_with(&o, &[], Some(nvidia), Some(&there));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        std::fs::remove_dir_all(&there).unwrap();
     }
 
     #[test]

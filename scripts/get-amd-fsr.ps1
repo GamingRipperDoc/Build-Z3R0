@@ -1,4 +1,4 @@
-# Fetches the two AMD files FSR upscaling needs (about 55 MB) from AMD's own GitHub into
+# Fetches the three AMD files FSR upscaling and FSR frame generation need (about 85 MB) from AMD's own GitHub into
 # amd-sdk\FidelityFX\signedbin here (git-ignored), where scripts\play-foxhound.ps1 looks for them with -Fsr.
 # They are AMD's, under AMD's licence (saved beside them: read it); this repository does not carry them, so
 # each person gets them from AMD directly. Get-AMD-FSR.cmd in the repository's folder runs this.
@@ -16,8 +16,9 @@ $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot 
 $ffx = Join-Path $sdk 'FidelityFX'
 $bin = Join-Path $ffx 'signedbin'
 $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$Tag"
-# What is loaded when the game runs: the loader the layer calls, and the upscaler it loads.
-$dlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll'
+# What is loaded when the game runs: the loader the layer calls, and the upscaler and the frame generation
+# it loads (the last only with frame generation asked for).
+$dlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll'
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {
@@ -38,7 +39,7 @@ function Test-SignedByAmd([string]$Path) {
     $signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'Advanced Micro Devices'
 }
 
-Write-Host "AMD FSR SDK $Tag (FSR upscaling), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 55 MB):"
+Write-Host "AMD FSR SDK $Tag (FSR upscaling and frame generation), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 85 MB):"
 foreach ($dll in $dlls) {
     $to = Join-Path $bin $dll
     # (With -Tag given they are fetched again: the files there may be another release's.)
@@ -54,4 +55,4 @@ $licence = Join-Path $ffx 'license.md'
 try { Get-File "$base/docs/license.md" $licence; Write-Host "  licence: $licence (AMD's: read it)" }
 catch { Write-Host "  The licence text did not arrive; it is at $base/docs/license.md" }
 Write-Host ''
-Write-Host 'Done. Start the game with -Fsr quality (scripts\play-foxhound.ps1) to use them.'
+Write-Host 'Done. Start the game with -Fsr quality (scripts\play-foxhound.ps1) to use them; add -FrameGen for frame generation.'

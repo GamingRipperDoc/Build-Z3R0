@@ -1188,7 +1188,7 @@ const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) || crate::fsr::framegen::hudless_wanted()
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -1377,7 +1377,7 @@ pub(crate) fn hudless_submitted(id: u64) {
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
@@ -1670,19 +1670,24 @@ fn framegen_wanted() -> u32 {
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+    (FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)) || crate::fsr::framegen::live()
 }
 
 /// Asks frame generation off (0) or for `times` frames shown for each one rendered (2..6),
 /// from the next present on.
 pub(crate) fn set_framegen(times: u32) {
+    // (AMD's, where that is the one made ready.)
+    crate::fsr::framegen::set(times);
+    if crate::fsr::framegen::live() {
+        return;
+    }
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
     tracing::info!(times, "DLSS Frame Generation: asked from the settings menu");
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    FG_PER.load(Relaxed).max(1)
+    FG_PER.load(Relaxed).max(crate::fsr::framegen::shown_per_frame())
 }
 
 /// After our swap chain's Present: the frame's last marker, the next

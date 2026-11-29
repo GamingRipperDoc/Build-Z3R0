@@ -19,6 +19,9 @@
 //!   library offers than its own choice, for a comparison.
 //! - `VICTORY_FSR_DEBUG=1`: the library checks what it is given and its
 //!   messages go to the log.
+//! - `VICTORY_FSR_FRAMEGEN` (1 on, 0 ready but off): AMD's frame generation
+//!   beside the upscaling ([`framegen`]); it needs a third file of AMD's,
+//!   `amd_fidelityfx_framegeneration_dx12.dll`, in the same folder.
 //!
 //! A missing folder or file, or one not signed by AMD, leaves the title's own
 //! upscaling as it was, with a warning in the log. Once the library is loaded
@@ -32,6 +35,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+pub(crate) mod framegen;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -51,6 +55,8 @@ pub const DEFAULT_DIR: &str = r"amd-sdk\FidelityFX\signedbin";
 /// upscaler.
 pub const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
 pub const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+/// The one it loads for frame generation (`VICTORY_FSR_FRAMEGEN`).
+pub const FRAMEGEN: &str = framegen::LIBRARY;
 /// What the name on the certificate that signed them must contain.
 const SIGNER: &str = "Advanced Micro Devices";
 
@@ -63,6 +69,9 @@ pub struct Asked {
     /// `VICTORY_FSR_VERSION`: the start of a version's number.
     pub version: Option<String>,
     pub debug: bool,
+    /// `VICTORY_FSR_FRAMEGEN`: frame generation made ready, and whether it
+    /// is on from the start.
+    pub framegen: Option<bool>,
 }
 
 impl Asked {
@@ -87,6 +96,7 @@ impl Asked {
             dir: var("VICTORY_FSR_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
             version: var("VICTORY_FSR_VERSION"),
             debug: on("VICTORY_FSR_DEBUG"),
+            framegen: var("VICTORY_FSR_FRAMEGEN").map(|v| v == "1"),
         })
     }
 }
@@ -99,11 +109,14 @@ pub fn mode_name(mode: Mode) -> &'static str {
 /// The library's exported functions.
 struct Lib {
     _upscaler: streamline::Library,
+    /// The frame generation library, when it was asked for and is there.
+    _framegen: Option<streamline::Library>,
     _loader: streamline::Library,
     create: abi::Create,
     destroy: abi::Destroy,
     query: abi::Query,
     dispatch: abi::Dispatch,
+    configure: abi::Dispatch,
 }
 
 static LIB: OnceLock<Lib> = OnceLock::new();
@@ -148,14 +161,23 @@ pub fn init(asked: &Asked) -> bool {
     if !asked.on {
         return false;
     }
-    match load(&asked.dir) {
+    match load(&asked.dir, asked.framegen.is_some()) {
         Ok(lib) => {
+            let framegen = lib._framegen.is_some();
             let _ = LIB.set(lib);
+            if let Some(on) = asked.framegen.filter(|_| framegen) {
+                framegen::planned(on);
+            }
             let _ = PLAN.set(asked.clone());
             tracing::info!(
                 folder = %asked.dir.display(),
                 mode = mode_name(asked.mode),
                 version = asked.version.as_deref().unwrap_or("the library's choice"),
+                frame_generation = match asked.framegen.filter(|_| framegen) {
+                    Some(true) => "on",
+                    Some(false) => "ready, off",
+                    None => "not asked or not there",
+                },
                 "FSR: AMD's FidelityFX library is loaded; it takes the title's upscalings"
             );
             true
@@ -167,7 +189,7 @@ pub fn init(asked: &Asked) -> bool {
     }
 }
 
-fn load(dir: &Path) -> Result<Lib, String> {
+fn load(dir: &Path, framegen: bool) -> Result<Lib, String> {
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
@@ -191,6 +213,14 @@ fn load(dir: &Path) -> Result<Lib, String> {
     // The upscaler first: the loader looks for it among the modules already
     // loaded, then beside the program, then (2.4.0 on) beside itself.
     let upscaler = open(UPSCALER)?;
+    // Frame generation's, if asked; without it the upscaling still runs.
+    let framegen = if framegen {
+        open(framegen::LIBRARY)
+            .inspect_err(|why| tracing::warn!("FSR frame generation: {why}; it stays off (Get-AMD-FSR.cmd fetches that file too)"))
+            .ok()
+    } else {
+        None
+    };
     let loader = open(LOADER)?;
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
@@ -209,7 +239,9 @@ fn load(dir: &Path) -> Result<Lib, String> {
         destroy: get!(c"ffxDestroyContext", abi::Destroy),
         query: get!(c"ffxQuery", abi::Query),
         dispatch: get!(c"ffxDispatch", abi::Dispatch),
+        configure: get!(c"ffxConfigure", abi::Dispatch),
         _upscaler: upscaler,
+        _framegen: framegen,
         _loader: loader,
     })
 }
@@ -247,13 +279,13 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
     }
 }
 
-/// The upscaler versions the library offers for `device`, as it orders them:
-/// ids and names.
-fn versions(lib: &Lib, device: *mut c_void) -> Vec<(u64, String)> {
+/// The versions the library offers for `device` of what description `kind`
+/// creates (an upscaler, frame generation), as it orders them: ids and names.
+fn versions(lib: &Lib, device: *mut c_void, kind: u64) -> Vec<(u64, String)> {
     let mut count: u64 = 0;
     let mut query = abi::QueryGetVersions {
         header: abi::Header::new(abi::QUERY_GET_VERSIONS),
-        create_desc_type: abi::CREATE_UPSCALE,
+        create_desc_type: kind,
         device,
         output_count: &raw mut count,
         version_ids: std::ptr::null_mut(),
@@ -334,7 +366,7 @@ pub fn upscaler_made(title: usize, flags: u32, max_render: [u32; 2], max_output:
         return false;
     };
     let device = host.device.as_raw();
-    let offered = versions(lib, device);
+    let offered = versions(lib, device, abi::CREATE_UPSCALE);
     let wanted = asked.version.as_deref().and_then(|wanted| {
         let id = pick_version(&offered, wanted);
         if id.is_none() {
@@ -395,6 +427,7 @@ pub fn upscaler_made(title: usize, flags: u32, max_render: [u32; 2], max_output:
         "FSR: the upscaler is made in place of the title's own"
     );
     contexts().push(Context { title, serial: SERIALS.fetch_add(1, Relaxed) + 1, raw, version: running });
+    framegen::upscaler_made(title, flags, max_render);
     true
 }
 
@@ -407,6 +440,8 @@ pub fn upscaler_destroyed(title: usize) {
     }
     // (Not under the lock: work that is sent now may dispatch on it.)
     crate::external::finish_submitted();
+    // (Frame generation was fed from this upscaler's inputs.)
+    framegen::upscaler_destroyed(title);
     let gone = {
         let mut contexts = contexts();
         let at = contexts.iter().position(|c| c.title == title);
@@ -537,6 +572,14 @@ fn dispatch(host: &crate::host::HostList, up: &Upscale, serial: u64) -> bool {
         return true;
     }
     crate::external::output_written(up.resources[OUTPUT].0);
+    // Frame generation reads the same depth and motion vectors, right here.
+    framegen::prepare(
+        host,
+        up,
+        resources[streamline::DEPTH],
+        resources[streamline::MOTION],
+        PLAN.get().is_some_and(|asked| asked.debug),
+    );
     DONE.fetch_add(1, Relaxed);
     if DONE_ALL.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
@@ -678,6 +721,7 @@ pub(crate) fn line(frames: f64) {
         forwarded as f64 / frames,
         DONE_ALL.load(Relaxed)
     );
+    framegen::line(frames);
 }
 
 #[cfg(test)]

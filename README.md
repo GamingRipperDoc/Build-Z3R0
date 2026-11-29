@@ -68,7 +68,7 @@ On top of that are our own changes:
 | Black beaches (`a973ff0`) | A fix from ReVIctory, ported by hand |
 | `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
 | `-Profile` launcher option and the F1 menu's RAY TRACING line | Switch between Series X and Series S, each with or without ray tracing, at the start or while playing. See [Profiles](#profiles) |
-| AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. See [AMD FSR](#amd-fsr) |
+| AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. With `-FrameGen`, AMD's frame generation too (FSR 3.1.6 on Windows 10). See [AMD FSR](#amd-fsr) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
 
 ## How to run it
@@ -151,14 +151,15 @@ which is what cards without FSR 4 would get (not tested here).
 scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Fsr quality
 ```
 
-- `Get-AMD-FSR.cmd` is needed once. It downloads AMD's two files (55 MB, FSR
-  SDK v2.4.0) from AMD's GitHub into `amd-sdk\`, with AMD's licence beside
+- `Get-AMD-FSR.cmd` is needed once. It downloads AMD's three files (85 MB,
+  FSR SDK v2.4.0; the third is for frame generation) from AMD's GitHub into `amd-sdk\`, with AMD's licence beside
   them. They are AMD's and are not part of this repository. The layer loads
   them only if they carry AMD's signature.
 - The modes are `native` (no upscaling, FSR as anti-aliasing), `quality`,
   `balanced` and `performance`. Only `quality` has been run here.
 - `-Fsr` takes the place of `-Dlss`, so `-Dlss off` is not needed with it. One
-  upscaler runs at a time, and DLSS frame generation is off with FSR.
+  upscaler runs at a time, and DLSS frame generation is off with FSR; AMD's
+  own is `-FrameGen` (below).
 - It works with `-RayTracing` and `-Profile`.
 - In the game, the F1 menu's AMD FSR line changes the mode; pick SAVE AND
   RESTART NOW.
@@ -188,6 +189,45 @@ scene at seconds 205 to 330; the numbers are the median frame time.
   measured without FSR (see [What we measured](#what-we-measured)), so this
   one run shows no gain there. A ray-tracing run without FSR on the same day
   did not get past the title's first screen and gave no numbers.
+
+#### AMD FSR frame generation
+
+`-Fsr quality -FrameGen` adds AMD's frame generation: the library shows one
+generated frame between every two the title renders.
+
+```powershell
+scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Fsr quality -FrameGen
+```
+
+- It needs FSR upscaling on (`-Fsr`) and AMD's third file,
+  `amd_fidelityfx_framegeneration_dx12.dll`. If you fetched AMD's files
+  before 29 November 2026, run `Get-AMD-FSR.cmd` once more.
+- On this PC (Windows 10) the library runs FSR 3.1.6 frame generation, the
+  only version it offers here. AMD's FSR 4 frame generation needs Windows 11
+  and a Radeon RX 9000; the log names the version ("FSR frame generation: its
+  context is made version=...").
+- Always two frames shown for one rendered; there is no 3X or 4X.
+- In the game, the F1 menu's FRAME GENERATION line switches it. Started with
+  it on, the switch takes effect at once; started without, it restarts the
+  game.
+- The frame-rate line shows both rates ("FPS: 23.3 FG: 46.6"). The second is
+  the rendered rate times two, not a count of frames on the screen.
+- Checked on 29 November 2026 in three runs of the opening (3 to 4 minutes
+  each, ray tracing off): one generated frame for every frame presented,
+  no upscaling failed, no error. Not measured: what it costs in rendered
+  frames a second. Not tried: with ray tracing, a change of window size, the
+  menu's switch while playing.
+- The game's text and markers, and the layer's own frame-rate line, are
+  drawn into the same picture as the scene. Given only that picture, AMD's
+  library moved them with the scene: the frame-rate line and flat 2D
+  pictures jittered at scene changes. It is now also given the picture from
+  just before the game draws its interface, so that it can leave what lies
+  on top where it is. The log's line counts the presents that got one
+  ("given the picture without the interface": every one in the last run).
+  Whether the jitter is gone has to be judged by eye and has not been yet.
+  `-More @{VICTORY_FRAMEGEN_HUDLESS='0'}` turns this off for a comparison.
+- Generated frames make motion look smoother. They do not make the game
+  respond faster: at 20 rendered frames a second it still reacts like 20.
 
 ### What does not apply on AMD
 

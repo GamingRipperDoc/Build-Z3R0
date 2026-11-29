@@ -5,6 +5,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
 #   .\scripts\play-foxhound.ps1 -Exe ... -Fsr quality         AMD FSR in place of DLSS (FSR 4 on a Radeon it supports)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Fsr quality -FrameGen   with AMD's frame generation (2 frames shown for 1)
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing          the title's own ray tracing (slower outdoors; README)
@@ -30,7 +31,8 @@ param(
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
-    # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
+    # Frame generation. With DLSS: DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling
+    # on). With -Fsr: AMD's FSR frame generation (any card FSR runs on; always 2 frames shown for 1).
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
     # driver how many this card does and gives no more).
@@ -137,6 +139,12 @@ if ($Fsr -ne 'off') {
         $settings.VICTORY_FSR = '1'; $settings.VICTORY_FSR_MODE = $Fsr; $settings.VICTORY_FSR_DIR = $ffx
         # One upscaler at a time: FSR stands in for DLSS, and so for DLSS frame generation.
         $Dlss = 'off'
+        # AMD's own frame generation with it (-FrameGen, or the F1 menu's FRAME GENERATION line): one generated
+        # frame between every two rendered. It needs a third file of AMD's, which Get-AMD-FSR.cmd fetches too.
+        if ($FrameGen) {
+            if (Test-Path -LiteralPath (Join-Path $ffx 'amd_fidelityfx_framegeneration_dx12.dll')) { $settings.VICTORY_FSR_FRAMEGEN = '1' }
+            else { Write-Host "No amd_fidelityfx_framegeneration_dx12.dll in ${ffx}: FSR without frame generation. Run Get-AMD-FSR.cmd again to fetch it." }
+        }
     } else {
         Write-Host "No AMD FSR files in ${ffx}: running without FSR. Get-AMD-FSR.cmd in the repository folder"
         Write-Host "fetches them from AMD once (about 55 MB); VICTORY_FSR_DIR names another folder."
@@ -175,7 +183,7 @@ $playing = "$console$(if ($rayTracingOn) { '-rt' })"
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
 $settings.VICTORY_MENU_FSR = if ($settings.VICTORY_FSR -eq '1') { $Fsr } else { 'off' }
-$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } elseif ($settings.VICTORY_FSR_FRAMEGEN -eq '1') { '2' } else { '0' }
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
