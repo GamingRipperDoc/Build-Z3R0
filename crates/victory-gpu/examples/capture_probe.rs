@@ -16,6 +16,10 @@
 #![allow(dead_code)]
 #[path = "../src/replay/wire.rs"]
 mod wire;
+// The D3D12 runtime exports `build.rs` asks the linker for.
+#[cfg(windows)]
+#[path = "../src/agility.rs"]
+mod agility;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};

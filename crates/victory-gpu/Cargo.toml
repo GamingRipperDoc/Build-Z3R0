@@ -26,6 +26,16 @@ tempfile.workspace = true
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 
+# Both are empty without the feature, and an empty program has nothing to
+# give the linker for the D3D12 runtime exports `build.rs` asks for.
+[[test]]
+name = "replay"
+required-features = ["diagnostics"]
+
+[[test]]
+name = "replay_big"
+required-features = ["diagnostics"]
+
 [lints]
 workspace = true
 

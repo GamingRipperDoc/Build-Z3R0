@@ -8,6 +8,10 @@
 //! `VICTORY_TEST_D3D_DEBUG=1` runs it under the debug layer.
 #![cfg(all(windows, feature = "diagnostics"))]
 
+// The D3D12 runtime exports `build.rs` asks the linker for.
+#[path = "../src/agility.rs"]
+mod agility;
+
 use std::mem::ManuallyDrop;
 
 use victory_gpu::replay::play::{self, Buffers, Options, Player};

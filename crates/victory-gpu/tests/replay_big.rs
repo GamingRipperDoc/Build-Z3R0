@@ -7,6 +7,10 @@
 //! memory) and `BIG_FOLDER` (a temporary one) change it.
 #![cfg(all(windows, feature = "diagnostics"))]
 
+// The D3D12 runtime exports `build.rs` asks the linker for.
+#[path = "../src/agility.rs"]
+mod agility;
+
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 

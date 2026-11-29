@@ -25,6 +25,11 @@
 //! loaded from a library in a process that made other static samplers first
 //! (`SM66=1 LIB66_STORE=a.lib`, then `SM66=1 SHIFT=10 LIB66_LOAD=a.lib`): every
 //! sample is a table entry. See `pipeline::library::with_static_samplers`.
+
+// The D3D12 runtime exports `build.rs` asks the linker for.
+#[path = "../src/agility.rs"]
+mod agility;
+
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
