@@ -83,6 +83,7 @@ On top of that are our own changes:
 | `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
 | `-Profile` launcher option and the F1 menu's RAY TRACING line | Switch between Series X and Series S, each with or without ray tracing, at the start or while playing. See [Profiles](#profiles) |
 | AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. With `-FrameGen`, AMD's frame generation too (FSR 3.1.6 on Windows 10). See [AMD FSR](#amd-fsr) |
+| Launcher window (`VIctory-Launcher.cmd`) | Looks at the PC and at what a start needs, with buttons to build, to fetch AMD's or NVIDIA's files, to preload the shaders and to play. See [The launcher window](#the-launcher-window) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
 
 ## How to run it
@@ -91,6 +92,10 @@ You need Windows 10 or 11 (x64), 32 GB of RAM, an SSD,
 [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio Build
 Tools with "Desktop development with C++", and your own dump of the title's
 Xbox Series build v1.0.2.1.
+
+The short way is [the launcher window](#the-launcher-window): get the
+repository, double-click `VIctory-Launcher.cmd`, and press its buttons from
+top to bottom. By hand it is:
 
 ```powershell
 git clone https://github.com/GamingRipperDoc/Project-VC
@@ -127,6 +132,48 @@ ray tracing with the settings measured below; slower outdoors) and
 `-More @{NAME='value'}` to add a switch. The launcher clears other
 `VICTORY_*` environment variables, so extra switches have to go through
 `-More`.
+
+### The launcher window
+
+Double-click `VIctory-Launcher.cmd` in the repository's folder. A window
+opens that looks at your PC, finds what a start needs, and has a button for
+each thing that is missing.
+
+| Line | What it shows | Its button |
+|---|---|---|
+| This PC | Windows, processor, memory and graphics card, with a note when something does not fit (under 32 GB, started as administrator, a PC other than the one tested) | none |
+| Your copy of the title | The folder, found by itself beside the repository, from `victory.toml` or from last time | **Browse** picks the folder; **Search** looks through your disks, four folders deep |
+| The program | Whether it is built, and when | **Build**; without Rust or the C++ build tools, the button opens the page to get them |
+| Direct3D runtime | Whether Microsoft's runtime is beside the program (Windows 10 needs it) | **Get it** fetches it and builds again |
+| AMD FSR files, NVIDIA DLSS files | Whether they are there | **Download** fetches them from AMD or NVIDIA, as `Get-AMD-FSR.cmd` and `Get-NVIDIA-DLSS.cmd` do |
+| Shader cache | Empty, partly filled by playing, or preloaded and when | the large button below |
+
+Under those are the choices (console, picture size, upscaling, frame
+generation, frame rate, ray tracing, unified memory) and two large buttons:
+
+- **PRELOAD SHADERS** fills the shader caches for the choices made, without
+  starting the game. It is `-Precache`, described in the next section.
+- **PLAY** starts the game with them.
+
+What to know about it:
+
+- **Each button works in a console window of its own**, where you see what
+  it does and what went wrong. The launcher waits until you close it.
+- **It starts `scripts\play-foxhound.ps1`** with the choices as options, so
+  everything this README says about that script holds.
+- **The window and the F1 menu show the same choices.** The window opens
+  with what the menu saved. Before a start it takes the lines for its own
+  choices out of `victory-settings.txt`; the menu's other switches stay.
+- **It remembers** your folder and choices in
+  `%LOCALAPPDATA%\victory\launcher.json`, outside the repository.
+- **`VIctory-Launcher.cmd check`** prints what it found as text, without any
+  path, to paste into a bug report.
+- **It installs nothing.** It is a script for the Windows PowerShell that
+  comes with Windows 10 and 11. The build still needs Rust and the C++ build
+  tools; an installer that brings a built program is planned.
+- **Tested on the PC above only.** What it does on an NVIDIA or Intel card,
+  on a laptop with two cards and on Windows 11 is written from
+  documentation and has not been run there.
 
 ### Filling the shader caches before you play
 

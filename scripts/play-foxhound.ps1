@@ -229,10 +229,14 @@ if ($Precache) {
     try {
         Write-Host "Translating every shader under $folder into the shader cache (some minutes, every core) ..."
         & $victory shaders $folder
+        $translated = $LASTEXITCODE
         Write-Host ''
         Write-Host 'Making the pipelines earlier runs wrote down (none before your first run). It may take long; it can be'
         Write-Host 'stopped with Ctrl+C and goes on from there the next time ...'
         & $victory warm
+        # (For the launcher window, which notes a preload as done: the first step's failure is not hidden by
+        # the second's success.)
+        if ($translated -ne 0) { $global:LASTEXITCODE = $translated }
     } finally { Pop-Location }
     return
 }
