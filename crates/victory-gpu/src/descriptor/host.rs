@@ -6149,7 +6149,17 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // 8 bytes into a page is on a 456-byte element of the copy that holds
+        // it in some pages (18 of a 4 MiB window's 1024), and such a view is
+        // rightly made on that copy. The views are put a page on there.
+        let on_element = |at: u64| {
+            crate::shadow::find(at, 4 * 456).is_some_and(|copy| copy.offset(at).is_multiple_of(456))
+        };
+        let first = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let start = (first..first + 4 * 4096)
+            .step_by(4096)
+            .find(|&s| !on_element(s + 8))
+            .expect("a page off its copy's elements");
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
