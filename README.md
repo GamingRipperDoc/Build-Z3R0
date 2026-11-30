@@ -108,7 +108,9 @@ scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off
   is NVIDIA's. `-Fsr quality` in its place runs AMD's FSR instead; see
   [AMD FSR](#amd-fsr).
 - The first start builds the layer, which takes a few minutes. The first run
-  also fills the shader cache and stutters more than later runs.
+  also fills the shader cache and stutters more than later runs, unless you
+  fill it first: see
+  [Filling the shader caches before you play](#filling-the-shader-caches-before-you-play).
 - Our runs set `VICTORY_CACHE_DIR` to a folder outside the source tree; the
   layer refuses a cache folder inside it.
 - Logs go to `%LOCALAPPDATA%\victory\logs`.
@@ -125,6 +127,37 @@ ray tracing with the settings measured below; slower outdoors) and
 `-More @{NAME='value'}` to add a switch. The launcher clears other
 `VICTORY_*` environment variables, so extra switches have to go through
 `-More`.
+
+### Filling the shader caches before you play
+
+A first start is slow and stutters because two caches are empty: the layer's
+translations of the title's shaders, and the driver's compiled pipelines.
+`-Precache` fills both and does not start the game:
+
+```powershell
+scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off -Precache
+```
+
+- **Give it the options you play with** (`-Profile`, `-Fsr`, `-More`). The
+  translations depend on some of the launcher's switches and on the card,
+  and a run only uses those that were made with the same ones.
+- **First it translates every shader in your copy.** On the PC above that
+  was 25,782 shaders in about 2 minutes, on every core; 203 do not translate
+  and are not used. The run after it took 3,954 shaders from the cache and
+  translated none.
+- **Then it makes the pipelines that earlier runs wrote down**, so that the
+  driver's own cache has them: 88,841 in about 5 minutes here. On a new
+  install that list is empty and this part does nothing. Run `-Precache`
+  again after your first session.
+- **Some pipelines crash the driver's compiler** (85 here). Each is made in
+  a process of its own, so a crash costs that one pipeline; its name goes
+  to `warm-bad.txt` in the cache folder and it is not tried again.
+- **It can be stopped** with Ctrl+C and goes on from there the next time.
+- **When to do it again:** after pulling a change under
+  `crates/victory-shader` (the translations start over), and after a driver
+  update (the driver's cache starts over).
+- **The caches stay on your PC.** They hold the title's own code in another
+  form: do not post or share them.
 
 ### Profiles
 
@@ -423,6 +456,63 @@ at a later place in the game the layer uploaded 2.0 GB of textures and about
 9,000 stayed waiting to the end; without ray tracing 7.8 GB came in and
 about 2,500 were left.
 
+### Unified memory: what a PC can do of it
+
+On the console the processor and the graphics chip share one memory: the
+title writes its buffers and the chip reads the same bytes. On a PC with a
+card of its own the layer keeps copies of that memory for the card and keeps
+them in step. Measured on 29 November 2026 on the PC above (Windows 10
+22H2), with upstream's own probe (`VICTORY_INPLACE_PROBE=2`) and test runs
+of the opening:
+
+- **The card can read and write title memory where it is.** The probe opens
+  a part of the title's memory as a Direct3D heap
+  (`OpenExistingHeapFromAddress1`) and the Radeon reads it, sees what the
+  processor writes afterwards with no call in between, and writes it back.
+  Reading 64 MB that way took 1.4 ms, against 1.3 ms out of one of today's
+  copies.
+- **Memory on the card that the processor writes directly** (Direct3D's
+  GPU upload heaps) needs Windows 11, by Microsoft's documentation. Not
+  tried here.
+- **Textures cannot be shared.** The console stores them in a layout PC
+  cards do not read, so each is rewritten into a texture of the card's.
+- **Most of the rest cannot be opened as it is.** At 150 seconds the layer
+  held 3.4 GB of title memory in 4 MB windows for the card. 380 MB of that
+  lies in memory that can be opened. Most of the rest is the title's page
+  pool, which it maps one 64 KiB page at a time (118,308 views), in a
+  section made in a way Direct3D refuses.
+
+What the three existing switches did, in runs of about five and a half
+minutes on a profile without progress, frame times in ms (medians):
+
+| Run | Heavy stretch | Light stretch |
+|---|---|---|
+| Ray tracing off | 38.9, 38.8 | 26.9, 27.3 |
+| Ray tracing off, `-UnifiedMemory` | 32.1, 32.0 | 24.3, 24.1 |
+| Ray tracing off, `VICTORY_INPLACE=1` | 37.9 | 27.7 |
+| Ray tracing off, `VICTORY_INPLACE=2` | 38.2 | 25.2 |
+| Ray tracing on | 74.1, 70.8 | 33.5, 38.9 |
+| Ray tracing on, `-UnifiedMemory` | 69.8, 62.0, and earlier 58.2, 60.9 | 29.0, 28.6, and earlier 31.8, 28.7 |
+
+- **`-UnifiedMemory`** (`VICTORY_PORT_CONSTANTS=1`) opens the title's 32-bit
+  graphics heap, 185 MB where it keeps its constants, as the card's own
+  memory: no copy, nothing sent up or fetched back. It is the one that
+  gains: about 7 ms a frame in the heavy stretch without ray tracing, the
+  same in both runs. With ray tracing the runs differ more from each other
+  than that, and all four with it were faster than both without. No card
+  was lost in six runs, and the pictures looked right where we looked.
+  The two earlier ray-tracing runs were made while the cache's list of slow
+  pipelines was too long (see Open problems).
+- **`VICTORY_INPLACE=1` and `2`** put about 380 MB of windows in place and
+  changed neither frame time nor memory by more than runs differ. Level 2
+  placed no title buffer: with the launcher's settings each has a copy on
+  the card already.
+- **None of them saves memory.** The process held about 30 GB in all of
+  these runs.
+- **It is off by default.** Upstream found the same switch slower on a
+  12 GB card, and here it has run for minutes at a time, not for a long
+  session.
+
 ### Open problems
 
 - **Clothing and vehicle colours come out wrong in some runs.** Seen so far:
@@ -454,6 +544,20 @@ about 2,500 were left.
   texture line (`VICTORY_TEXTURE_ROOM_PERCENT=85`) kept the card 1 GB under
   that budget and did not change the frame time with ray tracing off
   (33.7 ms in the first outdoor scene, as before).
+- **A long list of slow pipelines loses the card when ray tracing starts.**
+  The layer keeps the pipelines that took over a second to make in
+  `slow-pipelines.txt` in the cache folder, and makes those ahead on a
+  quarter of its workers only. The pipeline warm-up used to add its own
+  times to that list, taken among 16 processes at idle priority: one
+  warm-up took it from about 200 keys to 1,239. With that list the
+  ray-traced opening lost the card at its start in 3 runs of 4
+  (`0x887A0020`, an internal driver error, about a second after a burst of
+  compute pipelines was loaded). Without the list, with it ignored
+  (`VICTORY_PIPELINE_SLOW=0`) or on a new cache folder, 0 of 8; two runs with the list and
+  `-UnifiedMemory` also went through. The warm-up
+  no longer writes to the list. Why a long list ends that way is not known,
+  and runs without ray tracing were not affected (6 of 6). If it happens to
+  you, rename that file.
 - **Memory is tight on 32 GB.** The process holds 28 to 29 GB and free RAM
   falls below 2 GB. With ray tracing it starts at about 31 GB and keeps
   growing; see
@@ -585,6 +689,14 @@ The rules:
   (`crates/victory-gpu/src/memory.rs`); about 8 GB of the growth is not
   accounted for.
 - **Texture loading with ray tracing on** falls far behind.
+- **The title's page pool in place.** The card reads title memory where it
+  is, but the pool is a section made reserved, which Direct3D refuses, and
+  its pages are mapped in another order than their addresses
+  (`crates/victory-hle/src/modules/xmem.rs`, `crates/victory-gpu/src/port.rs`
+  and `inplace.rs`). Made committed and kept in address order, most of the
+  3.4 GB of windows would need no copy. See
+  [Unified memory](#unified-memory-what-a-pc-can-do-of-it).
+- **`-UnifiedMemory` over a long session**, and on other cards.
 - **Wrong clothing and vehicle colours** in some runs; cause not found.
 - **AMD frame generation.** Whether the jitter of the frame-rate line and of
   flat 2D pictures is gone has to be judged by eye. What it costs in
@@ -612,8 +724,8 @@ All of these are described under [What we measured](#what-we-measured).
   `victory-settings.txt` out of the way for a comparison, and put it back
   afterwards.
 - **The shader cache.** Any edit under `crates/victory-shader/src` empties
-  it, so the next run is slow and draws faults of its own: do one warm-up
-  run first. A switch read by the shader translator only takes effect if its
+  it, so the next run is slow and draws faults of its own: run the launcher
+  with `-Precache` first, or do one warm-up run. A switch read by the shader translator only takes effect if its
   name is in the key list in `crates/victory-gpu/src/shader_cache.rs`.
 - **Check the draws a frame** in the log's frame-rate line before you
   compare two runs: if they differ much, the runs did not show the same

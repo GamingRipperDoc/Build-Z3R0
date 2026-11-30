@@ -12,6 +12,9 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Profile series-s-rt both in one word: series-x, series-s, series-x-rt,
 #                                                             series-s-rt
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-foxhound.ps1 -Exe ... -Precache            fill the shader caches now and do not start the game
+#                                                             (give it the options you play with; README)
+#   .\scripts\play-foxhound.ps1 -Exe ... -UnifiedMemory       the title's graphics heap read by the card in place
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
 # victory-settings.txt in the repository's folder and is applied here at every start, over the options above;
@@ -57,7 +60,18 @@ param(
     # output's size, FSR as anti-aliasing; quality, balanced, performance: the scene smaller (2/3, 0.58, 1/2 of
     # the output a side) and upscaled. Needs AMD's two files (Get-AMD-FSR.cmd in the repository's folder fetches
     # them once). Other than off, it stands in for -Dlss.
-    [ValidateSet('off', 'native', 'quality', 'balanced', 'performance')][string]$Fsr = 'off'
+    [ValidateSet('off', 'native', 'quality', 'balanced', 'performance')][string]$Fsr = 'off',
+    # The game is not started. Every shader in your copy is translated into the shader cache, and the pipelines
+    # earlier runs wrote down are made, so that the driver's cache has them: what a run otherwise does while you
+    # play, with stutter. The translations depend on the switches below and on the card, so give this the options
+    # you play with. Once per change of the layer's shader translator (and, for the pipelines, of the driver).
+    [switch]$Precache,
+    # The console's one memory, as far as a PC with a card of its own has it: the title's 32-bit graphics heap
+    # (185 MB, where it keeps its constants) is not copied for the card but opened as the card's own memory, read
+    # and written by the card where the title has it. On a Radeon RX 9070 XT: 32 ms a frame for 39 in the
+    # opening's heavy stretch, and 62 to 70 for 71 to 74 with ray tracing (README). Off by default: upstream
+    # found it slower on a 12 GB card, and it has run for minutes here, not for hours.
+    [switch]$UnifiedMemory
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
@@ -168,6 +182,7 @@ if ($Dlss -ne 'off') {
     }
 }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
+if ($UnifiedMemory) { $settings.VICTORY_PORT_CONSTANTS = '1' }
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*' -or $k -eq 'VICTORY_BVH_BUILDER') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
@@ -187,7 +202,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [str
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -206,6 +221,21 @@ if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FSR_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+
+if ($Precache) {
+    $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
+    Write-Host "Profile: $playing"
+    Push-Location $repo   # victory.toml is read from here
+    try {
+        Write-Host "Translating every shader under $folder into the shader cache (some minutes, every core) ..."
+        & $victory shaders $folder
+        Write-Host ''
+        Write-Host 'Making the pipelines earlier runs wrote down (none before your first run). It may take long; it can be'
+        Write-Host 'stopped with Ctrl+C and goes on from there the next time ...'
+        & $victory warm
+    } finally { Pop-Location }
+    return
+}
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
