@@ -183,6 +183,10 @@ pub(crate) struct HostHeap {
     /// Slots made on such a window a moment after it was let go: made again
     /// at the next look.
     pool_due: Mutex<Vec<u32>>,
+    /// Each slot's resource as a raw pointer (0: none), written under the
+    /// slot's lock with it: [`HostHeap::keep_ref`] finds a slot made again
+    /// with what it holds without taking the lock.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2128,6 +2132,7 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             pooled: Mutex::default(),
             pool_due: Mutex::default(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3725,6 +3730,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+            if let Some(hint) = self.kept_raw.get(index as usize) {
+                hint.store(raw, std::sync::atomic::Ordering::Release);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3741,6 +3750,15 @@ impl HostHeap {
     /// an object every list-translating thread shares: in the WPR trace
     /// prof-own6 (2026-11-29) `AddRef` alone was 72 ms a second of each of
     /// them, cloned here before [`HostHeap::keep`] found the same again.
+    ///
+    /// The slot's raw pointer ([`HostHeap::kept_raw`]) is looked at first,
+    /// without the lock: equal, the last write that finished made the slot
+    /// this resource, which the slot itself keeps alive (its address cannot
+    /// have been reused); a write going on beside this one orders after it,
+    /// as with the lock. A Mutex per slot in an array as big as the heap was
+    /// the list threads' largest single cost after this change (keep_ref 97
+    /// ms a second each, WPR prof-hx, 2026-11-30: a cache miss and a lock
+    /// for every slot of every draw's table).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         // With the title's page pool in place (`crate::port`, renderer port
         // 2), [`HostHeap::keep`] also notes slots made on its windows: as
@@ -3749,15 +3767,23 @@ impl HostHeap {
             self.keep(index, resource.cloned());
             return;
         }
+        use windows::core::Interface;
+        let raw = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        let Some(hint) = self.kept_raw.get(index as usize) else {
+            return;
+        };
+        if hint.load(std::sync::atomic::Ordering::Acquire) == raw {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
+            hint.store(raw, std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
