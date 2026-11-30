@@ -415,6 +415,58 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// Slots made again since the start because the window of the title's page
+/// pool their view was made on was let go ([`pool_slots_remade`]).
+#[cfg(windows)]
+pub(crate) static POOL_REMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Makes again the slots whose buffer view was made on a window of the
+/// title's page pool in place that has been let go since (`crate::port`,
+/// renderer port 2; `crate::shadow::pool_gone`): the title shows other pages
+/// at those addresses now, and a slot keeps the buffer it was made on. With
+/// a copy there was nothing to do: the copy is found by its address and
+/// brought up to date. Called before a submission's lists are sent, and
+/// before a draw reads a slot through a table: nothing to do, nearly
+/// always, and then one look at two flags.
+#[cfg(windows)]
+pub(crate) fn pool_slots_remade() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    /// One thread makes them; another that comes meanwhile waits for it, so
+    /// that the slot it is about to read is made when it does.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static MAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::port::pool() || (!host::pool_slots_due() && !MAKING.load(Acquire)) {
+        return;
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !host::pool_slots_due() {
+        return;
+    }
+    /// (Down again however the making ends.)
+    struct Making;
+    impl Drop for Making {
+        fn drop(&mut self) {
+            MAKING.store(false, Release);
+        }
+    }
+    MAKING.store(true, Release);
+    let _making = Making;
+    host::pool_slots_taken();
+    let gone = crate::shadow::pool_gone();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut remade = 0;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        let count = heap.desc.count.min(host.count());
+        remade += host.pool_gone(&gone, |index| (index < count).then(|| start + u64::from(index) * u64::from(step)));
+    }
+    POOL_REMADE.fetch_add(remade, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -427,6 +479,7 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
+    pool_slots_remade();
     if !sync_on() {
         return;
     }

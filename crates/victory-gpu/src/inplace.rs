@@ -175,6 +175,12 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// Windows of title memory in place now, and their bytes ([`counted`],
+/// [`gone`]).
+pub(crate) fn windows_now() -> (u64, u64) {
+    (STATS[0].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed))
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
@@ -191,7 +197,10 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    // (Not with the page pool in place, `crate::port`: a draw may be making
+    // a window of what was shown here a moment ago and not have counted it
+    // yet; the look below waits for it.)
+    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 && !crate::port::pool() {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
@@ -322,6 +331,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // (shortcut: a heap of the page pool in place, `crate::port`, that a
+    // list not yet run still holds keeps the view below from being unmapped;
+    // the view then stays, a section's size of address space.)
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -331,7 +343,14 @@ pub fn title_memory_section_gone(section: usize) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+        let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+        if unmapped == 0 {
+            tracing::warn!(
+                section = format_args!("{section:#x}"),
+                error = %std::io::Error::last_os_error(),
+                "our view of a section the title let go stays mapped (a heap opened on it is still held)"
+            );
+        }
     }
 }
 
@@ -592,21 +611,43 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
-            base
-        }
-    };
+    let base = whole_in(&mut v, section)?;
     (base != 0).then(|| base + offset as usize)
+}
+
+/// Our view of the whole of `section`, made if there is none yet and kept
+/// (0: the host gave none); `None` if the runtime told of no such section.
+fn whole_in(v: &mut Views, section: usize) -> Option<usize> {
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return Some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made; a view the title
+    // sees is of it, so its handle is open.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    Some(base)
+}
+
+/// Our own view of the whole of `section` ([`beside`]'s, made if there is
+/// none yet) and the section's bytes; `None` if the runtime told of no such
+/// section or the host gave no view. The view is never guarded nor changed,
+/// and stands until the runtime lets the section go.
+pub(crate) fn whole_view(section: usize) -> Option<(usize, u64)> {
+    {
+        let v = views();
+        let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+            return (w.1 != 0).then_some((w.1, bytes));
+        }
+    }
+    let mut v = views_mut();
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    let base = whole_in(&mut v, section)?;
+    (base != 0).then_some((base, bytes))
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
@@ -1199,6 +1240,38 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
     lines
 }
 
+/// The census lines for what was asked for in each window outside buffers
+/// (`asks`: the lowest address, the highest end, how many asks gave no
+/// length): a window is its whole 4 MiB cell, and what is read in it may be
+/// one run of a section where the cell is not. An ask without a length (a
+/// root view) reads on from its address, how far is not known here.
+fn census_asks(asks: &[(u64, u64, u64)]) -> Vec<String> {
+    let mut known = Vec::new();
+    // By kind, then by whether an ask without a length was among them:
+    // windows and the bytes from the lowest address to the highest end.
+    let mut tally = [[(0u64, 0u64); 2]; 6];
+    for &(lo, hi, unsized_asks) in asks {
+        let kind = kind_of(lo as usize, (hi - lo) as usize, &mut known);
+        let t = &mut tally[kind][usize::from(unsized_asks > 0)];
+        t.0 += 1;
+        t.1 += hi - lo;
+    }
+    let all = tally.iter().flatten().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let mut lines = vec![format!("census, what was asked for in the windows, from the lowest address to the highest end: {} windows, {} MB", all.0, all.1 >> 20)];
+    for (kind, t) in KINDS.iter().zip(&tally) {
+        if t[0].0 + t[1].0 > 0 {
+            lines.push(format!(
+                "census,   {kind}: {} windows asked with lengths alone ({} MB), {} with asks without a length among them ({} MB)",
+                t[0].0,
+                t[0].1 >> 20,
+                t[1].0,
+                t[1].1 >> 20
+            ));
+        }
+    }
+    lines
+}
+
 /// With [`probe_level`] 2: one part of the title's own private memory
 /// (the start of the biggest such title buffer, 4 MiB at most) is opened
 /// for a moment, a buffer placed, 64 KiB read by the GPU and compared
@@ -1298,6 +1371,9 @@ pub(crate) fn tick() {
         std::thread::spawn(move || {
             let spans = crate::shadow::spans();
             for line in census_of(&spans) {
+                tracing::info!("in place {line}");
+            }
+            for line in census_asks(&crate::shadow::window_asks()) {
                 tracing::info!("in place {line}");
             }
             if which == 0 && probe_level() >= 2 {

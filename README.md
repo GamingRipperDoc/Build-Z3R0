@@ -513,6 +513,47 @@ minutes on a profile without progress, frame times in ms (medians):
   12 GB card, and here it has run for minutes at a time, not for a long
   session.
 
+#### The page pool in place: built, and not a gain yet
+
+`VICTORY_PORT_POOL=1` (through `-More`, off by default) goes after the rest:
+the windows of title memory that lie in the title's page pool. Where a
+request for such memory lies in pages that follow one another in the pool's
+section, the layer opens exactly those pages as a heap, through its own view
+of the whole section, and places a buffer over them; no copy is made. When
+the title shows other pages at that address the window is let go, and the
+descriptor slots that were made on it are made again before the next draw
+reads them.
+
+What the runs showed (ray tracing off, the same opening):
+
+| Run | Heavy stretch | Light stretch | Process memory |
+|---|---|---|---|
+| Without it, same build | 36.7 ms | 27.1 ms | 30.1 GB |
+| `VICTORY_PORT_POOL=1` | 44.3 ms | 29.1 ms | 29.7 GB |
+| `VICTORY_WINDOW_KB=1024` (the copies on a finer grid) | 36.7 ms | 23.5 ms | 30.7 GB |
+
+- **It runs, and it costs.** One full run without a fault: 6,115 windows
+  were placed and 21,578 slots made again. It was 7 ms a frame slower in
+  the heavy stretch and saved no memory that the samples show.
+- **Why it does not gain.** Of 2,422 windows that descriptor views asked
+  for first, 1,650 lay in one run of the section and 772 did not. One
+  request that cannot be placed gives its whole 4 MB cell a copy, and every
+  later request in that cell then takes the copy, so that a shader's writes
+  through it are not missed. As the scene loads, most cells get one: 291
+  windows were in place at the end.
+- **What there is to gain is smaller than the counts suggest.** The windows
+  alive at 150 seconds held 3.3 GB. The 10 GB in the log's window line is
+  every window made since the start.
+- **Two faults on the way, both fixed.** A slot was taken for one on a
+  window let go because its buffer had the address of one (addresses are
+  given out again): 300 million slots were made again and the run stood
+  still. And heaps opened 32 MB at a time put 7.5 GB of the pool into the
+  memory shared with the card for 311 MB of windows; that reached Windows'
+  ceiling of 15.1 GB and the card was lost.
+- **What is left by design.** A list recorded before the title shows other
+  pages somewhere and sent after it reads the old pages. With copies it
+  would read the new ones.
+
 ### Open problems
 
 - **Clothing and vehicle colours come out wrong in some runs.** Seen so far:
@@ -689,12 +730,13 @@ The rules:
   (`crates/victory-gpu/src/memory.rs`); about 8 GB of the growth is not
   accounted for.
 - **Texture loading with ray tracing on** falls far behind.
-- **The title's page pool in place.** The card reads title memory where it
-  is, but the pool is a section made reserved, which Direct3D refuses, and
-  its pages are mapped in another order than their addresses
-  (`crates/victory-hle/src/modules/xmem.rs`, `crates/victory-gpu/src/port.rs`
-  and `inplace.rs`). Made committed and kept in address order, most of the
-  3.4 GB of windows would need no copy. See
+- **The title's page pool in place.** `VICTORY_PORT_POOL=1` works and is
+  slower than the copies it replaces
+  (`crates/victory-gpu/src/port.rs`, `shadow.rs` `loose`, and
+  `descriptor/host.rs` `pool_gone`). What it needs next: a copy that covers
+  only the request that could not be placed, not its whole 4 MB cell, so
+  that the windows beside it stay in place; and fewer windows made and let
+  go (6,115 in five minutes). See
   [Unified memory](#unified-memory-what-a-pc-can-do-of-it).
 - **`-UnifiedMemory` over a long session**, and on other cards.
 - **Wrong clothing and vehicle colours** in some runs; cause not found.

@@ -173,6 +173,16 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// The slots whose view was made on each window of the title's page pool
+    /// in place, by the address of the window's host buffer
+    /// (`crate::shadow::pool_buffer`): when the title shows other pages
+    /// there the window is let go, and these slots are made again from
+    /// their records ([`HostHeap::pool_gone`]); they would go on showing the
+    /// old pages.
+    pooled: Mutex<std::collections::HashMap<usize, Vec<u32>>>,
+    /// Slots made on such a window a moment after it was let go: made again
+    /// at the next look.
+    pool_due: Mutex<Vec<u32>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2095,6 +2105,8 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            pooled: Mutex::default(),
+            pool_due: Mutex::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3611,6 +3623,28 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        // On a window of the title's page pool in place (`crate::port`,
+        // renderer port 2): noted, so that the slot is made again when the
+        // window goes. Noted first and asked again after: a window let go in
+        // between is found gone here, or finds the slot noted.
+        if crate::port::pool()
+            && let Some(resource) = &resource
+        {
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            if crate::shadow::pool_buffer(raw).is_some() {
+                {
+                    let mut pooled = self.pooled.lock().unwrap_or_else(|e| e.into_inner());
+                    let slots = pooled.entry(raw).or_default();
+                    if !slots.contains(&index) {
+                        slots.push(index);
+                    }
+                }
+                if crate::shadow::pool_buffer(raw) != Some(true) {
+                    self.pool_due.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                    POOL_DUE.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3630,6 +3664,66 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The windows of the title's page pool whose host buffers are `gone`
+    /// (their addresses) were let go: the slots made on them, and those made
+    /// on one a moment after it went, are made again from the records the
+    /// title has for them now (`handle`: where the record of a slot of the
+    /// title's is; `None` for a dynamic slot, which its list made and the
+    /// next list makes anew). How many were.
+    pub(crate) fn pool_gone(&self, gone: &std::collections::HashSet<usize>, handle: impl Fn(u32) -> Option<u64>) -> u64 {
+        let mut slots = std::mem::take(&mut *self.pool_due.lock().unwrap_or_else(|e| e.into_inner()));
+        if !gone.is_empty() {
+            let mut pooled = self.pooled.lock().unwrap_or_else(|e| e.into_inner());
+            if !pooled.is_empty() {
+                for raw in gone {
+                    slots.extend(pooled.remove(raw).unwrap_or_default());
+                }
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut remade = 0;
+        for index in slots {
+            // Still on a window that went: a slot written since shows
+            // something else.
+            let Some(raw) = self.kept_in(index).map(|kept| windows::core::Interface::as_raw(&kept) as usize) else {
+                continue;
+            };
+            if !gone.contains(&raw) && crate::shadow::pool_buffer(raw) != Some(false) {
+                continue;
+            }
+            let Some(handle) = handle(index) else {
+                continue;
+            };
+            self.remake(index, handle);
+            remade += 1;
+        }
+        remade
+    }
+
+    /// Makes slot `index` again from the record at `handle`, though the
+    /// record has not changed: what its view was made on is no longer what
+    /// the title shows there.
+    fn remake(&self, index: u32, handle: u64) {
+        {
+            let _held = self.made.lock(index);
+            // Not made (it waits for a draw, which makes it): nothing shown.
+            if self.made.get(index).unwrap_or(0) == 0 {
+                return;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        // (Outside the lock: `mirror` takes it.)
+        if self.mirror(index, handle, true).is_none() {
+            // No view there any more: the slot reads nothing.
+            let _held = self.made.lock(index);
+            if self.made.get(index).unwrap_or(0) == 0 {
+                self.make_null(index);
+            }
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4397,6 +4491,24 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+/// Whether a heap has slots made on a window of the page pool a moment
+/// after it was let go ([`HostHeap::keep`]): a quick look for
+/// [`pool_slots_due`].
+static POOL_DUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether slots wait to be made again because the window of the title's
+/// page pool they were made on was let go (`super::pool_slots_remade` makes
+/// them).
+pub(crate) fn pool_slots_due() -> bool {
+    crate::shadow::pool_gone_any() || POOL_DUE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// [`pool_slots_due`] is being answered: what is noted from here on counts
+/// for the next time.
+pub(crate) fn pool_slots_taken() {
+    POOL_DUE.store(false, std::sync::atomic::Ordering::Release);
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:

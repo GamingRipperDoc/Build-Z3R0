@@ -3095,6 +3095,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let_go_idle_pooled();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -5323,6 +5324,18 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
+        // The page pool's windows there, and one that ends where the range
+        // begins: an ask without a length may have taken it for a window
+        // nothing is shown after.
+        let mut pool = POOLED.write().unwrap_or_else(|e| e.into_inner());
+        if !pool.is_empty() {
+            let keys: Vec<(u64, u64)> = pool.range((at.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(key, _)| key.0 + key.1 >= at).map(|(key, _)| *key).collect();
+            let before = gone.len();
+            gone.extend(keys.into_iter().filter_map(|key| pool.remove(&key)).map(|(shadow, _)| shadow));
+            gone[before..].iter().for_each(|shadow| pool_out(shadow));
+        }
+    }
+    {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
@@ -5348,11 +5361,27 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// For the in-place census (`crate::inplace`): of each window outside
+/// buffers that was asked for, the lowest address and the highest end ever
+/// asked in it, and how many of its asks gave no length.
+pub(crate) fn window_asks() -> Vec<(u64, u64, u64)> {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    loose
+        .values()
+        .filter_map(|s| {
+            let (lo, hi) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
+            (lo < hi).then(|| (lo, hi, s.unsized_asks.load(Ordering::Relaxed)))
+        })
+        .collect()
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    // (In the title's page pool it may be the pool's own memory in place,
+    // `crate::port`, renderer port 2: see `loose`.)
+    lookup(address, len, false, crate::port::pool())
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -5377,7 +5406,28 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, crate::port::pool())
+}
+
+/// As [`find_any`], for a draw's vertex and index data, which the card only
+/// reads and which the draw finds anew each time: outside buffer objects,
+/// in the title's page pool, it may be the pool's own memory in place and no
+/// copy (`crate::port`, `VICTORY_PORT_POOL=1`; without it exactly
+/// [`find_any`]). A cell that has a copy already gives the copy.
+pub(crate) fn find_drawn(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if !crate::port::pool() {
+        return find_any(address, len);
+    }
+    lookup(address, len, fine(), true)
+}
+
+/// [`find`] for a draw's root view: an ask without a length, which the draw
+/// finds anew each time. In the title's page pool it may be the pool's own
+/// memory in place (`crate::port`, `VICTORY_PORT_POOL=1`; without it exactly
+/// `find(address, 1)`): from the run of the section around the address,
+/// where nothing is shown after that run or its cell ends there.
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    lookup(address, 1, false, crate::port::pool())
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -5386,7 +5436,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, place: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5406,7 +5456,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, place);
             }
         }
     }
@@ -5419,7 +5469,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, place);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5734,8 +5784,162 @@ static BY_ADDRESS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
-    let (cell, _) = window_of(address, end, WINDOW);
+/// Windows of the title's page pool in place (`crate::port`, renderer port
+/// 2), by (start, bytes), apart from the copies: only a draw's own asks
+/// find them ([`find_drawn`], [`find_root`]), never a descriptor slot, which
+/// keeps the buffer it was made on and would show the old pages after the
+/// title shows others there. With each, whether an ask without a length may
+/// take it: it ends where its cell does, or nothing is shown after it.
+#[allow(clippy::type_complexity)]
+static POOLED: std::sync::RwLock<BTreeMap<(u64, u64), (Arc<Shadow>, bool)>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// The host buffers of the page pool's windows, known by their addresses
+/// (what a descriptor slot keeps is the buffer, not the window): a slot made
+/// on one is made again when the window is let go
+/// (`crate::descriptor::host`, [`pool_buffer`]).
+#[derive(Default)]
+struct PoolBuffers {
+    /// Those in [`POOLED`] now.
+    live: std::collections::HashSet<usize>,
+    /// Those taken out of [`POOLED`] that nobody has taken yet
+    /// ([`pool_gone`]).
+    gone: Vec<usize>,
+    /// The last taken out, held, with their addresses: a slot made on one a
+    /// moment after it went is still told so. Held, because an address is
+    /// given to the next buffer made once its buffer is released: a slot on
+    /// that buffer was taken for one on a window let go, made again, found
+    /// on the same buffer and made again, 300 million times in one run.
+    recent: std::collections::VecDeque<Held>,
+    recent_at: std::collections::HashSet<usize>,
+}
+
+/// A buffer held only so that its address stays its own.
+struct Held(#[allow(dead_code)] ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded; this one is only held and
+// released.
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
+static POOL_BUFFERS: std::sync::LazyLock<std::sync::RwLock<PoolBuffers>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether buffers of windows let go wait to be taken (a quick look).
+static POOL_GONE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn raw_of(buffer: &ID3D12Resource) -> usize {
+    windows::core::Interface::as_raw(buffer) as usize
+}
+
+/// A window goes into [`POOLED`], with [`POOLED`] held for writing.
+fn pool_in(shadow: &Shadow) {
+    POOL_BUFFERS.write().unwrap_or_else(|e| e.into_inner()).live.insert(raw_of(&shadow.buffer));
+}
+
+/// A window came out of [`POOLED`], with [`POOLED`] still held for writing:
+/// no longer alive before it is told gone, so that whoever makes a slot on
+/// it in between finds it gone ([`pool_buffer`]).
+fn pool_out(shadow: &Shadow) {
+    /// The last so many are remembered.
+    const RECENT: usize = 1 << 13;
+    let raw = raw_of(&shadow.buffer);
+    let mut buffers = POOL_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    buffers.live.remove(&raw);
+    buffers.gone.push(raw);
+    if buffers.recent.len() >= RECENT
+        && let Some(Held(old)) = buffers.recent.pop_front()
+    {
+        buffers.recent_at.remove(&raw_of(&old));
+    }
+    buffers.recent.push_back(Held(shadow.buffer.clone()));
+    buffers.recent_at.insert(raw);
+    POOL_GONE_ANY.store(true, Ordering::Release);
+}
+
+/// Whether the host buffer at `raw` is a window of the page pool in place:
+/// `Some(true)` one that stands, `Some(false)` one let go lately (what the
+/// title shows there has changed: a view made on it shows the old pages),
+/// `None` another buffer.
+pub(crate) fn pool_buffer(raw: usize) -> Option<bool> {
+    let buffers = POOL_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    if buffers.live.contains(&raw) {
+        return Some(true);
+    }
+    buffers.recent_at.contains(&raw).then_some(false)
+}
+
+/// Whether windows of the page pool were let go that [`pool_gone`] has not
+/// given out yet.
+pub(crate) fn pool_gone_any() -> bool {
+    POOL_GONE_ANY.load(Ordering::Acquire)
+}
+
+/// The host buffers of the windows of the page pool let go since this was
+/// last called.
+pub(crate) fn pool_gone() -> std::collections::HashSet<usize> {
+    let mut buffers = POOL_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    POOL_GONE_ANY.store(false, Ordering::Release);
+    buffers.gone.drain(..).collect()
+}
+
+/// Of the page pool's windows in place that begin in the 4 MiB cell at
+/// `cell` at or below `address`, one that holds `[address, end)`, and that
+/// an ask without a length may take if this is one.
+fn pool_window(pool: &BTreeMap<(u64, u64), (Arc<Shadow>, bool)>, cell: u64, address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+    pool.range((cell, 0)..=(address, u64::MAX)).find(|(key, (_, tail))| key.0 + key.1 >= end && (!unsized_ask || *tail)).map(|(_, (shadow, _))| shadow.clone())
+}
+
+/// As [`let_go_idle`], for the page pool's windows in place: they hold no
+/// memory of their own, but a host buffer each, and the world's streaming
+/// keeps asking for new ones.
+fn let_go_idle_pooled() {
+    const IDLE_FRAMES: u64 = 4;
+    // (A window made anew costs a buffer placed, no copy: no hurry.)
+    const IDLE_MS: u64 = 30_000;
+    if POOLED.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        // Held from the look to the removal, as `loose` holds it to hand one
+        // out.
+        let mut pool = POOLED.write().unwrap_or_else(|e| e.into_inner());
+        let idle: Vec<(u64, u64)> = pool
+            .iter()
+            .filter(|(_, (s, _))| Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Ordering::Relaxed), IDLE_MS, IDLE_FRAMES) && crate::host::references(&s.buffer) == 1)
+            .map(|(key, _)| *key)
+            .collect();
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| pool.remove(&key)).map(|(shadow, _)| shadow).collect();
+        gone.iter().for_each(|shadow| pool_out(shadow));
+        gone
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
+/// Copies of windows made since the start, by who asked first: a draw's own
+/// ask with a length, one without (a root view); another ask (a descriptor
+/// slot's view, a pass of ours) with a length, one without.
+static WINDOWS_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Of the copies another ask with a length made first (a descriptor slot's
+/// view): those whose ask lay in one run of a section when the copy was
+/// made (the page pool in place could show it), and the bytes of what of
+/// the cell that run holds; and those whose ask did not.
+static WINDOWS_RUN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`WINDOWS_BY`] and [`WINDOWS_RUN`], for `crate::port`'s line.
+pub(crate) fn windows_by() -> ([u64; 4], [u64; 3]) {
+    (std::array::from_fn(|i| WINDOWS_BY[i].load(Ordering::Relaxed)), std::array::from_fn(|i| WINDOWS_RUN[i].load(Ordering::Relaxed)))
+}
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, place: bool) -> Option<Arc<Shadow>> {
+    let by = 2 * usize::from(!place) + usize::from(unsized_ask);
+    let (cell, cells) = window_of(address, end, WINDOW);
+    // (A draw's own ask in one cell may be the page pool in place; on the
+    // whole grid alone, where the cell's copy is the one copy to give way
+    // to.)
+    let place = place && !fine() && cells == WINDOW;
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -5762,6 +5966,34 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
+    // A draw's data in the title's page pool (`crate::port`, renderer port
+    // 2): the cell has no copy (a copy is taken above: what a shader wrote
+    // through it is nowhere else yet), so what of the cell lies in the run
+    // of the section around the ask is put in place, if there is such a run.
+    if place {
+        let there = pool_window(&POOLED.read().unwrap_or_else(|e| e.into_inner()), cell, address, end, unsized_ask);
+        if let Some(shadow) = there {
+            note(&shadow);
+            return Some(shadow);
+        }
+        // Held from the look at what the title shows to the handing out:
+        // `in_place_let_go` waits for it, so a window made on what was shown
+        // a moment ago goes with the change.
+        let mut pool = POOLED.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = pool_window(&pool, cell, address, end, unsized_ask) {
+            note(&shadow);
+            return Some(shadow);
+        }
+        if let Some((key, tail)) = crate::port::window_for(address, end, unsized_ask, (cell, WINDOW)).filter(|(key, _)| !pool.contains_key(key))
+            && let Some(placed) = crate::port::place_window(key.0, key.1)
+        {
+            let shadow = Arc::new(Shadow::placed(placed, key.0, key.1, true));
+            note(&shadow);
+            pool_in(&shadow);
+            pool.insert(key, (shadow.clone(), tail));
+            return Some(shadow);
+        }
+    }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
@@ -5786,6 +6018,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
+    }
+    WINDOWS_BY[by].fetch_add(1, Ordering::Relaxed);
+    if by == 2 && crate::port::pool() {
+        match crate::port::run_in(address, end, (cell, WINDOW)) {
+            Some(bytes) => {
+                WINDOWS_RUN[0].fetch_add(1, Ordering::Relaxed);
+                WINDOWS_RUN[1].fetch_add(bytes, Ordering::Relaxed);
+            }
+            None => {
+                WINDOWS_RUN[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
