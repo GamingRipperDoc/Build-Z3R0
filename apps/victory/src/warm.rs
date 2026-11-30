@@ -18,9 +18,6 @@ const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
-/// As the runs count one that takes long.
-const SLOW_MS: f64 = 1000.0;
-
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -72,8 +69,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
-    // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    // (What took long here is not added to `slow-pipelines.txt`, which the
+    // runs read: a time taken among 16 processes at idle priority is not a
+    // run's, and the driver's cache then has the pipeline anyway. Added, a
+    // warm-up of 88,841 pipelines took the list from some 200 keys to 1,239,
+    // 641 of them pipelines the runs draw with, and the ray-traced opening
+    // lost the card at its start in 3 runs of 4; without them in 0 of 6
+    // (RX 9070 XT, 29 November 2026).)
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
@@ -82,9 +84,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                     let mut rest = chunk;
                     while !rest.is_empty() {
                         let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                            }
                             let mut state = lock(&state);
                             state.0.push(ms);
                             state.1 += usize::from(!there);
