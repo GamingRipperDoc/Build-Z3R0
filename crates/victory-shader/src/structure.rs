@@ -247,6 +247,68 @@ impl Bools {
         self.meet_within(all, MAX_MEET, seen)
     }
 
+    /// Exact O(|BDD|) ROBDD satisfiability check: returns `true` iff
+    /// `(root == want)` is satisfiable when every `(atom, val)` in `fixed` is
+    /// held to `val`.
+    ///
+    /// Unlike [`Self::meet_seen`] (which emulates an un-memoized tree search
+    /// and can exhaust `MAX_MEET` on deep BDDs with many upstream diamonds),
+    /// memoizing per BDD node visits each node at most once. Used only by
+    /// `RayQuery` lifting (`VICTORY_HW_RT=1`).
+    pub fn sat_under_atoms(&self, root: Bool, want: bool, fixed: &HashMap<Atom, bool>) -> bool {
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No remaining fixed variable appears below `b`; non-terminal ROBDD
+                // nodes reach both `FALSE` and `TRUE`.
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo) || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Canonical ROBDD: every non-terminal node is both satisfiable and falsifiable.
+            return true;
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
@@ -1886,5 +1948,35 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    /// `sat_under_atoms` decides a deep BDD exactly where `meet` gives up
+    /// (from dakisback2's 5485daf7; its `implies_atom` half is not ported).
+    #[test]
+    fn sat_under_atoms_handles_deep_diamonds() {
+        // A 22-layer parity diamond BDD whose un-memoized tree has 2^22 > MAX_MEET
+        // paths while its ROBDD DAG has ~60 nodes, conjoined with `!phi` at the bottom.
+        let mut b = Bools::new();
+        let mut parity = Bool::TRUE;
+        for i in 0..22u32 {
+            let x = b.atom(Atom::Lane(Value(i + 1)), i as usize);
+            let y = b.atom(Atom::Lane(Value(i + 100)), i as usize);
+            let eq = b.xor(x, y);
+            parity = b.and(parity, eq);
+        }
+        let phi_atom = Atom::Phi(Value(999));
+        let phi = b.atom(phi_atom, 50);
+        let not_phi = b.not(phi);
+        let deep = b.and(parity, not_phi);
+
+        // `meet` exhausts `MAX_MEET` on the 2^22 tree paths and conservatively returns `true`,
+        // while `sat_under_atoms` decides the ROBDD DAG exactly in O(|BDD|).
+        assert!(b.meet(&[(deep, true), (phi, true)]));
+        let fix_true = HashMap::from([(phi_atom, true)]);
+        let fix_false = HashMap::from([(phi_atom, false)]);
+        assert!(!b.sat_under_atoms(deep, true, &fix_true));
+        assert!(b.sat_under_atoms(deep, true, &fix_false));
+        assert!(b.sat_under_atoms(Bool::TRUE, true, &fix_true));
+        assert!(!b.sat_under_atoms(Bool::FALSE, true, &fix_true));
     }
 }

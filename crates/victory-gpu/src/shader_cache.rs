@@ -360,6 +360,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        tlas_srvs: Vec::new(),
     })
 }
 
@@ -394,6 +395,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            tlas_srvs: Vec::new(),
         }
     }
 
