@@ -97,8 +97,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
-    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    ("VICTORY_SLOT_EVICT", "1"),
+    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28).
+    // Slot eviction stays off here until it is measured on this tree: it lets go at 85 % of the
+    // card's budget down to 75 %, while this tree's own sweep keeps textures up to its room line
+    // (about 95 % on a 16 GB card), so the two would work against each other.
+    ("VICTORY_SLOT_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];

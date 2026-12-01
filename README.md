@@ -503,6 +503,40 @@ at a later place in the game the layer uploaded 2.0 GB of textures and about
 9,000 stayed waiting to the end; without ray tracing 7.8 GB came in and
 about 2,500 were left.
 
+### Brought over from the NVIDIA trees: built, not measured yet
+
+On 30 November 2026 the work of
+[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)
+and of the tree under it,
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+was ported onto this one. [PROVENANCE.md](PROVENANCE.md) says whose work
+each piece is. Those trees were measured on GeForce cards under Windows 11.
+**Here everything below compiles and passes the lints; none of it has been
+run on the Radeon yet**, so none of the numbers are ours.
+
+| What | How it is switched | State here |
+|---|---|---|
+| Hardware ray tracing: the title's ray-traced light through DXR 1.1 in place of its own loops over its structures | `VICTORY_HW_RT=1`, with `VICTORY_AMBIENT=0` | Off. Needs DXR 1.1, which the RX 9070 XT has; asked for on a card without it, it changes nothing and says so once |
+| Long sessions: command allocators trimmed, list budgets packed, list preludes pooled, a cap on view entries nobody releases | `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK` (the launcher sets these to 1), `VICTORY_PRELUDE_POOL`, `VICTORY_OWNERLESS_VIEWS` | On |
+| Texture copies let go under video-memory pressure | `VICTORY_SLOT_EVICT=1` | Off here: it lets go at 85 % of the card's budget, and this tree's own sweep keeps to about 95 %, so the two have to be measured together first |
+| Compute and mesh programs: every access to their shared memory bounds-checked, its first set-up always on thread 0 | `VICTORY_LDS_BOUNDS`, `VICTORY_LDS_FIRST_INIT` (`=0` turns each off) | On. These change translated shaders |
+| Ray tracing with the title's builder: its low memory reserved at the start | `VICTORY_LOW_EARLY_MB` | On with the builder |
+| Processor time of a frame: descriptor slots without a lock where nothing changes, pooled scratch buffers, retired resources in batches, write faults that ask about one page | `VICTORY_UAV_POOL`, `VICTORY_READBACK_POOL`, `VICTORY_RETIRE_BATCH`, `VICTORY_PAGE_ASK` (`=0` turns each off) | On |
+| The next submission prepared while the last is sent | `VICTORY_SUBMIT_SPLIT=1`, `VICTORY_OFF_LINE=1` | Off |
+| Guarded textures hashed every n-th frame | `VICTORY_TEXTURE_HASH_EVERY` (8; that tree's launcher sets 64) | 8 as before |
+| Threads on the processor die the title does not use (Ryzen 9 with two dies) | `VICTORY_OTHER_LLC=1`, `VICTORY_THIN_THREADS=6` | Off |
+| A build with Microsoft's mimalloc | `cargo build --release -p victory --features mimalloc` | Off |
+
+- **The shader translator is still this tree's.** That fork carries another
+  line of the translator, which lacks the fixes the Radeon driver needs.
+  Only its lifting of the title's ray-tracing loops was taken, on top of
+  ours and behind `VICTORY_HW_RT`.
+- **Shaders have to be preloaded again** after this change: the cache's key
+  follows the translator's source.
+- **Not taken:** that fork's loader hooks (they hold bytes of the title's
+  executable), its lowering for cards with 32-lane waves (a Radeon has 64),
+  its NaN guard and its early depth test for every program.
+
 ### Unified memory: what a PC can do of it
 
 On the console the processor and the graphics chip share one memory: the

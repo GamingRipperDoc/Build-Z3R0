@@ -87,6 +87,10 @@ fn build() -> [u8; 32] {
             "VICTORY_MEMORY_NEAR",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            // (Read by the translator like the two above, and missing here
+            // when they came: found by a review of the port.)
+            "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_LOOPS_WAVE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

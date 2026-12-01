@@ -130,7 +130,8 @@ $settings = @{
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'
+    # (slot eviction off until measured here: it lets go at 85 % of the card's budget, this tree's own sweep keeps to about 95 %)
+    VICTORY_SLOT_EVICT = '0'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
 }
