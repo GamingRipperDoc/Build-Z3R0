@@ -199,6 +199,29 @@ pub fn early_depth() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
+/// Whether hardware RT-core ray tracing is on (`VICTORY_HW_RT=1`; off by
+/// default): compute programs that walk the title's BVH in a software loop
+/// get the loop lifted into SM 6.6 DXIL `RayQuery` operations against DXR
+/// 1.1 acceleration structures the host builds ([`HostShader::tlas_srvs`]).
+/// Part of the translation: a shader cache must key on it while it is on
+/// ([`translation_fingerprint`] does; `victory-gpu`'s must as it does for
+/// [`early_depth`]), and only then, so translations cached without it stay
+/// valid. (From dakisback2's translator by way of Leslie-d-a's fork.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// Switches named in the translator's source that are not part of every
+/// translation's fingerprint ([`translation_fingerprint`]): `RayQuery`
+/// lifting's, keyed only while [`hw_rt`] is on, its diagnostics, and a
+/// test's input file.
+const OPT_IN_SWITCHES: [&str; 3] = ["VICTORY_HW_RT", "VICTORY_HW_RT_WHY", "VICTORY_KNOWN_SHADERS"];
+
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EarlyDepth {
@@ -409,12 +432,21 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("VICTORY_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty() && !OPT_IN_SWITCHES.contains(n))
+    {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
             out.extend_from_slice(value.as_encoded_bytes());
         }
+        out.push(0);
+    }
+    // `RayQuery` lifting only while it is on: without it the fingerprint is
+    // the one it was before the lifting came.
+    if hw_rt() {
+        out.extend_from_slice(b"VICTORY_HW_RT=1");
         out.push(0);
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
@@ -478,6 +510,15 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Root `RaytracingAccelerationStructure` SRVs bound by hardware-RT
+    /// `RayQuery` lifting (`VICTORY_HW_RT=1`, [`hw_rt`]; empty otherwise):
+    /// `(tlas_root_slot, table_root_slot, table_dword)`. Each
+    /// `tlas_root_slot` is in `SLOT_TLAS_BASE..=SLOT_TLAS_MAX`
+    /// ([`shader::SLOT_TLAS_BASE`], also listed in
+    /// [`HostShader::root_srvs`]) and the host binds the native DXR TLAS GPU
+    /// VA corresponding to the console TLAS address stored in the descriptor
+    /// table entry `(table_root_slot, table_dword)`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 impl HostShader {
@@ -1176,6 +1217,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        tlas_srvs: l.tlas_srvs,
     };
     Ok((shader, wave_size))
 }
@@ -2075,6 +2117,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2087,6 +2130,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                tlas_srvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2696,6 +2740,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2849,6 +2894,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                tlas_srvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3265,6 +3311,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
