@@ -4383,7 +4383,7 @@ impl HostHeap {
                 );
             }
             self.put(index);
-            self.keep(index, Some(kept.clone()));
+            self.keep_ref(index, Some(kept));
         }
     }
 
