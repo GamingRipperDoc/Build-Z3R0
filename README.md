@@ -560,6 +560,41 @@ minutes on a profile without progress, frame times in ms (medians):
   12 GB card, and here it has run for minutes at a time, not for a long
   session.
 
+#### The title's own allocations: write-watched now, not measured yet
+
+A status report from another branch of this code, made on an NVIDIA card
+with 12 GB, is kept in
+[docs/unified-memory-status-2026-11-29.md](docs/unified-memory-status-2026-11-29.md),
+with a note on top of what applies here. It names one buffer of 21 MB that
+went up to the card and came back whole every frame because its memory was
+not write-watched. A diagnostics run on this PC on 28 November 2026 showed
+the same buffer: copied whole twice a frame (42 MB, 2.0 to 3.0 ms of the
+processor), 21.05 MB sent up and 21.04 MB fetched back. That was nearly
+half of what all host copies sent over the bus in a frame (44.4 MB) and two
+thirds of what they fetched (30.8 MB). The next largest, 10.9 MB up, was the
+graphics heap that `-UnifiedMemory` puts in place.
+
+The layer learns what the title wrote from Windows' write watching, and a
+block of the ordinary heap has none. So a block of 1 MiB or more that the
+title takes from `XMemAllocDefault` is now a reservation of its own with
+write watching (`VICTORY_WATCH_XMEM_ALLOC`, on by default;
+`-More @{ VICTORY_WATCH_XMEM_ALLOC = '0' }` turns it off). A refresh then
+takes the pages the title wrote, as it does for the rest of the title's
+memory.
+
+- **Not measured yet.** It compiles and passes the lints; no run of the
+  title has been made with it, and its two unit tests have not been run. On
+  its own PC the other branch saw 0 MB of that buffer go up afterwards and
+  3 to 3.7 ms a frame less on the submitting thread.
+- **A run's log says whether it took.** `XMemAllocDefault: blocks from
+  1024 KiB are reservations of their own` counts the blocks made this way.
+  That the 21 MB buffer is one of them is concluded from its address, not
+  seen yet.
+- **Not taken over from that report:** keeping the buffer on the card alone
+  (`VICTORY_CARD_OWNED` there, about 10 % on that PC). It rests on the title
+  never reading the buffer back, which would have to be shown here first,
+  and the code for it is not in this repository.
+
 #### The page pool in place: built, and not a gain yet
 
 `VICTORY_PORT_POOL=1` (through `-More`, off by default) goes after the rest:

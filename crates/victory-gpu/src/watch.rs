@@ -1389,6 +1389,24 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
 }
 
+/// The runtime gave the title new write-watched memory at `[at, at + len)`,
+/// at an address where other memory of the title's may have been (a block
+/// freed, and its address handed out again). A host copy kept from before
+/// holds that memory's bytes, and the new memory's write watch says nothing
+/// was written: its pages count as written now, so such a copy takes them
+/// again, as it did every time while this memory was not watched.
+pub fn title_memory_fresh(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    title_memory_allocated(at, len);
+    let mut j = journal_mut();
+    let now = next_asking();
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        j.note(page, WHOLE, now);
+    }
+}
+
 /// Once a frame: a hundredth of the known holes are looked at, in case one
 /// was filled with nobody telling ([`title_memory_allocated`],
 /// [`title_memory_remapped`]), which no title we know does.

@@ -332,6 +332,104 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// The size from which a block of [`XMemAllocDefault`] is a reservation of
+/// its own with the host's write watching, instead of a block of the host
+/// heap (`VICTORY_WATCH_XMEM_ALLOC`: unset 1 MiB; `0` none, all from the heap
+/// as before; another number that many KiB, 64 at least).
+///
+/// The title keeps buffers its shaders read and write in this memory too. A
+/// host copy of memory that is not write-watched is copied whole by every
+/// refresh, and counts as changed under a flight's writes every time: the
+/// one of 21 MB was copied twice a frame (42 MB, 2.0 to 3.0 ms), went up
+/// whole and came back whole (21.05 MB in 322 pieces, 21.04 MB fetched) in a
+/// diagnostics run on the Radeon (28 November 2026). Watched, a refresh takes
+/// the pages the title wrote, as of all its other memory. The status of
+/// another branch (`docs/unified-memory-status-2026-11-29.md`, the first of
+/// its failure modes) has the same buffer on an NVIDIA card: 0.00 MB up
+/// afterwards, and 3 to 3.7 ms a frame off the submitting thread.
+///
+/// From about 1 MiB the host heap makes a reservation for each block as
+/// well, so with the size left as it is nothing is reserved more often than
+/// before (a smaller one gives each block from that size on a reservation,
+/// in whole 64 KiB, where the heap cut it from memory it held).
+fn watched_from() -> Option<usize> {
+    static FROM: LazyLock<Option<usize>> = LazyLock::new(|| {
+        watched_from_of(std::env::var("VICTORY_WATCH_XMEM_ALLOC").ok().as_deref())
+    });
+    *FROM
+}
+
+/// [`watched_from`] of the switch's value.
+fn watched_from_of(value: Option<&str>) -> Option<usize> {
+    match value.map(|v| v.trim().parse::<usize>()) {
+        Some(Ok(0)) => None,
+        Some(Ok(kib)) => Some(kib.max(PAGE >> 10).saturating_mul(1 << 10)),
+        _ => Some(MIB),
+    }
+}
+
+/// The watched blocks handed out ([`alloc_watched`]): address, and the bytes
+/// reserved there.
+static WATCHED_BLOCKS: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+
+/// `size` bytes in a reservation of their own, write-watched and zeroed, at
+/// an address that is a multiple of 64 KiB. Whole 64 KiB pages: the GPU side
+/// asks the kernel about those, and an asking that reaches past the
+/// reservation is refused. Null if the host has none (the caller then asks
+/// the heap, which says so).
+fn alloc_watched(size: usize) -> *mut c_void {
+    let Some(len) = size.checked_next_multiple_of(PAGE) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a reservation of our own, at an address of the host's choice.
+    let at = unsafe {
+        VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+    };
+    if at.is_null() {
+        return at;
+    }
+    let (n, bytes) = {
+        let mut blocks = WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        blocks.insert(at as usize, len);
+        static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        (MADE[0].fetch_add(1, Ordering::Relaxed) + 1, MADE[1].fetch_add(len as u64, Ordering::Relaxed) + len as u64)
+    };
+    if n.is_power_of_two() {
+        tracing::info!(
+            "XMemAllocDefault: blocks from {} KiB are reservations of their own, write-watched (VICTORY_WATCH_XMEM_ALLOC=0: \
+             of the host heap, copied whole by every refresh): {n} so far, {} MB, the last {len:#x} bytes",
+            watched_from().unwrap_or(0) >> 10,
+            bytes >> 20
+        );
+    }
+    // (The address may have been another block's a moment ago, with a host
+    // copy of that one still kept.)
+    victory_gpu::title_memory_fresh(at as usize, len);
+    at
+}
+
+/// Frees `address` if [`alloc_watched`] handed it out; whether it did.
+fn free_watched(address: *mut c_void) -> bool {
+    // (Its blocks lie at multiples of 64 KiB; nearly nothing of the heap's
+    // does, so nearly no free waits for the lock.)
+    if !(address as usize).is_multiple_of(PAGE) {
+        return false;
+    }
+    let Some(len) = WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) else {
+        return false;
+    };
+    // What the GPU side noted of the memory goes first, as for the title's
+    // own `VirtualFree`: the address may be other memory's the moment it is
+    // free.
+    victory_gpu::title_memory_freeing(address as usize, len);
+    victory_gpu::title_memory_freed(address as usize, len);
+    // SAFETY: our own reservation, whole.
+    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "XMemFreeDefault: a watched block was not released");
+    }
+    true
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -342,6 +440,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+    }
+    // (A reservation's address is a multiple of 64 KiB: a block that asks
+    // for more stays the heap's.)
+    if watched_from().is_some_and(|from| size >= from) && attributes >> ALIGNMENT_SHIFT & 0x1f <= PAGE.trailing_zeros() as u64 {
+        let at = alloc_watched(size);
+        if !at.is_null() {
+            return at;
+        }
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -377,6 +483,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if free_watched(address) {
             return;
         }
         let user = address.cast::<u8>();
@@ -2756,8 +2865,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // A watched block of `XMemAllocDefault` released this way is ours no
+    // more: its address may be a heap block's next. (Forgotten before the
+    // call, when the address can be nobody else's yet.)
+    let watched = if kind & MEM_RELEASE != 0 {
+        WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize))
+    } else {
+        None
+    };
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if let (0, Some(len)) = (freed, watched) {
+        WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(address as usize, len);
+    }
+    freed
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -2836,6 +2957,61 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    /// Whether the kernel keeps written pages of `[p, p + len)`.
+    fn write_watched(p: *mut c_void, len: usize) -> bool {
+        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+        // SAFETY: room for `count` addresses.
+        unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(0, p, len, found.as_mut_ptr().cast(), &mut count, &mut granularity) == 0
+        }
+    }
+
+    #[test]
+    fn large_blocks_are_write_watched() {
+        // (The switch is not set where tests run: from 1 MiB.)
+        let Some(from) = watched_from() else {
+            return;
+        };
+        let attributes = 0x10 << ALIGNMENT_SHIFT | 1 << 29; // 64 KiB, a graphics type
+        // A size that is no multiple of a page: the reservation is whole
+        // 64 KiB pages, so an asking about those is not refused.
+        let size = from + 0x2200;
+        let p = XMemAllocDefault(size, attributes);
+        assert!(!p.is_null());
+        assert_eq!(p as usize % PAGE, 0);
+        assert!(write_watched(p, size.next_multiple_of(PAGE)));
+        // SAFETY: `size` bytes were allocated.
+        unsafe {
+            assert_eq!(p.cast::<u8>().add(size - 1).read(), 0);
+            p.cast::<u8>().write_bytes(0xab, size);
+        }
+        assert!(WATCHED_BLOCKS.lock().unwrap().contains_key(&(p as usize)));
+        XMemFreeDefault(p, attributes);
+        assert!(!WATCHED_BLOCKS.lock().unwrap().contains_key(&(p as usize)));
+
+        // Smaller blocks, and blocks that ask for more than 64 KiB of
+        // alignment, are the heap's as before.
+        let small = XMemAllocDefault(from / 2, attributes);
+        assert!(!small.is_null() && !WATCHED_BLOCKS.lock().unwrap().contains_key(&(small as usize)));
+        XMemFreeDefault(small, attributes);
+        let wide = 0x15 << ALIGNMENT_SHIFT | 1 << 29; // 2 MiB
+        let p = XMemAllocDefault(from, wide);
+        assert!(!p.is_null());
+        assert_eq!(p as usize % (2 * MIB), 0);
+        assert!(!WATCHED_BLOCKS.lock().unwrap().contains_key(&(p as usize)));
+        XMemFreeDefault(p, wide);
+    }
+
+    #[test]
+    fn the_watch_switch_reads_as_documented() {
+        assert_eq!(watched_from_of(None), Some(MIB));
+        assert_eq!(watched_from_of(Some("0")), None);
+        assert_eq!(watched_from_of(Some(" 256 ")), Some(256 << 10));
+        // Under a 64 KiB page nothing is watched apart.
+        assert_eq!(watched_from_of(Some("4")), Some(PAGE));
+        assert_eq!(watched_from_of(Some("on")), Some(MIB));
     }
 
     #[test]
