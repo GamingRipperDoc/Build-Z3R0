@@ -7795,7 +7795,7 @@ mod tests {
     }
 
     #[test]
-    fn lift_cached_gta6_rt_shaders() {
+    fn lift_cached_title_rt_shaders() {
         let Some(path) = known_shaders_path() else { return };
         let Ok(mut f) = std::fs::File::open(&path) else {
             eprintln!("no cached known-shaders.bin at {path}; skipped");
@@ -7925,13 +7925,13 @@ mod tests {
         assert!(lifted_shaders > 0, "expected at least one lifted bvh64 shader");
     }
 
-    /// Compiles every lifted GTA 6 RT compute shader (both `bvh64` and `bvh32`)
+    /// Compiles every lifted RT compute shader of the title (both `bvh64` and `bvh32`)
     /// into a real D3D12 compute PSO on the host GPU (via vkd3d-proton + driver
     /// SPIR-V compiler), ensuring zero DXIL-to-SPIR-V or driver regressions
     /// before launching the title.
     #[cfg(windows)]
     #[test]
-    fn lifted_gta6_rt_shaders_compile_to_d3d12_psos() {
+    fn lifted_title_rt_shaders_compile_to_d3d12_psos() {
         use windows::Win32::Graphics::Direct3D12::*;
 
         let Some(path) = known_shaders_path() else { return };
@@ -8132,13 +8132,13 @@ mod tests {
         assert!(compiled > 0, "expected compiled lifted RT PSOs");
     }
 
-    /// Executes a real lifted GTA 6 Template B (`bvh32`) RT shader
+    /// Executes a real lifted Template B (`bvh32`) RT shader of the title
     /// (`CS_LaserLightShadowRaytracing`) end-to-end on the host GPU's RT cores
     /// against a real DXR 1.1 BLAS + TLAS, verifying hit distance (`t + 0.04`),
     /// miss (`FLT_MAX`), and inactive-lane preservation (`FLT_MAX`).
     #[cfg(windows)]
     #[test]
-    fn lifted_gta6_laser_shadow_executes_on_rt_cores() {
+    fn lifted_title_laser_shadow_executes_on_rt_cores() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::Interface;
