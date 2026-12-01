@@ -10,6 +10,11 @@
 //! about 0.8 MB of private memory; 20,000 recorded copies 1.8 MB more each, kept over
 //! resets; the driver keeps its write-combined pages after the lists go. Upload
 //! buffers: most of 1-8 MB ones given back on release, 64 KB ones kept (their chunks).
+
+// The D3D12 runtime exports `build.rs` asks the linker for.
+#[path = "../src/agility.rs"]
+mod agility;
+
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

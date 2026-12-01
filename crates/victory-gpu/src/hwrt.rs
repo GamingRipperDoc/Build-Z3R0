@@ -3403,6 +3403,11 @@ mod tests {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{GUID, HRESULT as WinHr, PCWSTR};
 
+    /// One of these tests at a time: they count build waves in `STATS`, which
+    /// the whole process shares, so one running beside the other sees its
+    /// waves too.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
         type Create = unsafe extern "system" fn(
             *const GUID,
@@ -3516,6 +3521,7 @@ mod tests {
 
     #[test]
     fn dxr11_hardware_probe_and_dump() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3702,6 +3708,7 @@ void main() {
 
     #[test]
     fn dxr11_blas_refit_and_concurrent_batch() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {
             return;
         };
