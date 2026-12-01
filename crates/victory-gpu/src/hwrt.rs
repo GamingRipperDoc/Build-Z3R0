@@ -8,6 +8,8 @@
 //! TLAS `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` addresses on
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
+// (The builder's entry points take the title's pointers, as the D3D12 ones do.)
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2640,7 +2642,7 @@ impl HwRtManager {
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    list4.ResourceBarrier(&[uav_barrier.clone()]);
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
