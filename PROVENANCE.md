@@ -58,5 +58,52 @@ sources in more detail than this one and is the reference for them.
   write watch on `XMemAllocDefault`, the budget code) were resolved keeping
   both; each ported commit's message says what was adapted.
 
-The port was done with Claude Code (Anthropic's AI coding assistant) on the
-repository owner's PC at their direction.
+## 1 December 2026: victory-memory-stack and VIctory-xmem
+
+Two more repositories were gone through for what applies to a Radeon under
+Windows. Neither shares git history with this one in a form that could be
+picked from (one is a series of patches against another base, the other a
+tree begun from one commit), so each piece was re-made here by reading it.
+The commits are therefore this repository's own, and this table is where
+the credit is kept.
+
+| What | Switch | From |
+|---|---|---|
+| Hang watch: every thread's stack when frames stop | `VICTORY_HANG_WATCH_S` | **skornuta**/[victory-memory-stack](https://github.com/skornuta/victory-memory-stack), patch 0008 |
+| Shaders note the textures they read from the view heap; slot eviction lets go of those unread for a minute, and parks their slots | `VICTORY_BINDLESS_FEEDBACK` | **skornuta**/victory-memory-stack, patches 0009 to 0012 |
+| A stale frame number does not reset the pipeline wait budget | | **coil111**, `046802d` in [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) |
+| Relocation targets past the RVA space are skipped | | **coil111**, `3be78bb` there |
+| Preload leaves out only pipelines the compiler crashed or hung on | | **TreXito**, `0c918f1` there |
+| Texture pool: tightest free range; resting pieces are not room | `VICTORY_POOL_LOWEST_FIT`, `VICTORY_TEXTURE_ROOM_RESTING` | **k-qno1**, `ce61ce3` there |
+| BC7 dictionary read 32 indices an entry | `VICTORY_BC7_DICTIONARY` | **psy**, `b73c5c5` there |
+| A check of documented switches against the code | `cargo xtask switches` | **lobomfz**/VIctory-xmem, `xtask/src/switches.rs` |
+| The Linux scripts, the vkd3d patch and the Wine patch in `linux/` | | **lobomfz**/VIctory-xmem and its contributors; `linux/README.md` says what was changed |
+
+What was changed on the way:
+
+- **From victory-memory-stack only what this tree lacked.** Its slot
+  eviction, allocator trims and budget packing were here already, by way
+  of trustno1-coder's tree. Its detiling on the card, its memory log and
+  its compare in pieces were not taken (the README says why).
+- **The feedback's switch changes nothing while it is off.** In the patches
+  the shader cache's key changes for everyone; here it changes only while
+  the switch is on, as for hardware ray tracing. The flag for unordered
+  access at every stage was not taken: this tree found earlier that the
+  validator refuses it for views taken only from the heap.
+- **VIctory-xmem's own way was not taken**: a patched RADV that maps the
+  title's memory into the card, and the Rust code that drives it. It
+  cannot work with AMD's Windows driver. Nor were its files that hold
+  hashes of the title's shaders, addresses in its executable or its
+  names.
+- **The texture pool's two changes are on**, with a switch each for the
+  way before. The BC7 reading is off: nothing here can tell which reading
+  is right without real textures.
+
+A note on licences: victory-memory-stack carries no licence file of its
+own (its author removed it on 27 November 2026). Its patches are changes
+to this GPL-3.0 code line and name the commits of the author's public fork
+they were taken from; what was re-made from them here is under GPL-3.0
+like the rest. VIctory-xmem is GPL-3.0-or-later.
+
+The ports were done with Claude Code (Anthropic's AI coding assistant) on
+the repository owner's PC at their direction.

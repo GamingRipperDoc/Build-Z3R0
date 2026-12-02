@@ -119,6 +119,10 @@ scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off
 - Our runs set `VICTORY_CACHE_DIR` to a folder outside the source tree; the
   layer refuses a cache folder inside it.
 - Logs go to `%LOCALAPPDATA%\victory\logs`.
+- Under Linux there is [linux/](linux/README.md): scripts adapted from
+  [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) that
+  build this tree and run it under Wine. We have not run them; everything
+  on this page was measured under Windows.
 
 With ray tracing on:
 
@@ -537,6 +541,46 @@ run on the Radeon yet**, so none of the numbers are ours.
   executable), its lowering for cards with 32-lane waves (a Radeon has 64),
   its NaN guard and its early depth test for every program.
 
+### Brought over from victory-memory-stack and VIctory-xmem: built, not measured yet
+
+On 1 December 2026 two more repositories were gone through for what applies
+to a Radeon under Windows:
+[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack),
+a series of patches that cut memory (measured on an RTX 5080), and
+[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), the tree
+for Linux with an AMD card. [PROVENANCE.md](PROVENANCE.md) says whose work
+each piece is. **Everything below compiles and passes the lints and the
+unit tests; none of it has been run with the title yet.**
+
+| What | How it is switched | State here |
+|---|---|---|
+| Hang watch: when the title begins no frame for so many seconds, every thread's stack goes to the log, and once more at twice that | `VICTORY_HANG_WATCH_S=<seconds>` | Off |
+| Shaders note which textures of the view heap they read, so that slot eviction can also let go of textures no shader has read for a minute | `VICTORY_BINDLESS_FEEDBACK=1`, with `VICTORY_SLOT_EVICT=1` | Off. With it on, shaders are translated differently and kept in a cache of their own, and pipelines in a library file of their own, so both are made again |
+| Texture pool: a piece takes the tightest free range that fits, and pieces still resting are not counted as room | `VICTORY_POOL_LOWEST_FIT=1` and `VICTORY_TEXTURE_ROOM_RESTING=1` give the way before | On |
+| Pipelines: a frame number older than the last one seen no longer gives the wait for a pipeline its whole budget back | | On |
+| Preload: only pipelines the compiler crashed or hung on are left out for good, not every one a worker failed at (a full disk did that) | | On |
+| Loader: relocation targets past the image are skipped, not wrapped around | | On |
+| BC7 textures: their dictionary read 32 indices an entry | `VICTORY_BC7_DICTIONARY=1` (`0`: as that tree read it before) | Off: read as this tree always has. The three readings differ, and it takes real textures to tell which is right |
+| `cargo xtask switches`: the switches the documents name that no source reads | | A report. It names 11 of 211, not yet looked at |
+| A way to build and run under Linux | [linux/](linux/README.md) | Not run by us |
+
+- **Most of the memory-stack series was here already.** Its slot eviction,
+  allocator and scratch trims and budget packing came with the NVIDIA
+  trees' work above, and this tree has a prelude pool of its own.
+- **Not taken from it: detiling textures on the card.** There it freed 9 to
+  12 GB of staging memory. This tree pools its staging buffers and lets
+  idle ones go; in the last diagnostics run its sweep released a few MB at
+  a time, so that memory is not there to win. Also not taken: its memory
+  log and its compare in pieces, which build on code this tree does not
+  have.
+- **VIctory-xmem's unified memory cannot come to Windows.** Its patched
+  RADV maps the title's memory into the card's address space, so nothing
+  is copied. That is done in the Linux driver, and AMD's Windows driver
+  has no such door. What this tree can do of it is under "Unified memory"
+  below. The [linux/](linux/README.md) folder here does not have that
+  path either: it runs this tree's ordinary one under Wine, and points to
+  that repository for the fast one.
+
 ### Unified memory: what a PC can do of it
 
 On the console the processor and the graphics chip share one memory: the
@@ -907,6 +951,16 @@ full history is kept.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis
   (zeex64): the fix for black beaches (its commit `f165475`), ported here
   by hand.
+- **[VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)**
+  by Leslie-d-a, with dakisback2's ray-query lifting: hardware ray tracing
+  and the frame-time work ported on 30 November 2026.
+- **[victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**
+  by skornuta: the hang watch and the texture-use feedback, and, by way of
+  VIctory-NVIDIA, the slot eviction and the trims.
+- **[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** by lobomfz and
+  its contributors, coil111, TreXito, k-qno1 and psy among them: five fixes
+  and the Linux scripts in [linux/](linux/README.md).
+- [PROVENANCE.md](PROVENANCE.md) lists every ported piece with whose it is.
 - **domints**, **mynzjerko** and **IxMxAMAR**: the three pull requests named
   above, which this build relies on.
 - The other projects and people named in the upstream Credits, which are kept

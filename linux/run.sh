@@ -37,10 +37,10 @@ if [ -d "$(dirname "$exe")/D3D12" ]; then
   exit 1
 fi
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*' || true); do unset "$k"; done
-mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
+mkdir -p "$derived/cache" "$derived/data" "$derived/run" "$derived/mesa-cache" "$derived/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 game_dir=$(dirname "$(readlink -f "$EXE")")
-export VICTORY_GAME_DIR=$(win "$game_dir") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
+export VICTORY_GAME_DIR=$(win "$game_dir") VICTORY_CACHE_DIR=$(win "$derived/cache") VICTORY_DATA_DIR=$(win "$derived/data")
 export VICTORY_DXIL=$(win "$deps/dxc/dxil.dll")
 # Writes down the pipelines a run makes, for `warm`.
 export VICTORY_PIPELINE_BOOK=1
@@ -61,8 +61,8 @@ if (( cap < 2048 )); then
   cap=2048
 fi
 if [ ! -f /proc/self/fd/1 ]; then
-  log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
-  ln -sfn "$log" "$state/run/last.log"
+  log=$derived/run/$mode-$(date +%Y%m%d-%H%M%S).log
+  ln -sfn "$log" "$derived/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"

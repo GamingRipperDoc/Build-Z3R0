@@ -8,12 +8,30 @@ if [ -f "$root/run.conf" ]; then
   # shellcheck disable=SC1091
   source "$root/run.conf"
 fi
+# Everything derived from the title (the layer's caches and saved data, run logs, and the driver shader caches,
+# which hold the title's shaders) lives OUTSIDE the repository: the layer refuses to write it inside
+# (ensure_outside_repo). Downloads, builds and the Wine prefix stay under linux/local/.
+derived=${VICTORY_LINUX_STATE:-${XDG_DATA_HOME:-${HOME:?HOME is not set}/.local/share}/victory-linux}
+derived=$(realpath -m -- "$derived")
+repo_real=$(realpath -m -- "$repo")
+inside=0
+case "$derived/" in "$repo_real"/*) inside=1;; esac
+probe=$derived
+while [ "$probe" != / ]; do
+  if [ -e "$probe/.victory-root" ]; then inside=1; fi
+  probe=$(dirname "$probe")
+done
+if [ "$inside" = 1 ]; then
+  echo "$derived is inside a VIctory source tree ($repo_real): the layer refuses to keep title-derived data there."
+  echo "Set VICTORY_LINUX_STATE=/some/folder/outside/the/repository in $root/run.conf."
+  exit 1
+fi
 export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
-export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
-export MESA_SHADER_CACHE_DIR=$state/mesa-cache
+export VKD3D_SHADER_CACHE_PATH=$derived/vkd3d-cache
+export MESA_SHADER_CACHE_DIR=$derived/mesa-cache
 
 # Proton is used when found (or when PROTON=/path/to/proton is set in run.conf), unless USE_SYSTEM_WINE=1.
 PROTON_DIR=""

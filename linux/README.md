@@ -67,6 +67,7 @@ CONSOLE=series-x                  # or series-s
 # MUTE=1                          # send the title's sound to a silent sink (needs pactl)
 # LAYER_EXE=/path/to/victory.exe  # run another build than the one setup.sh made
 # PROFILE=diag                    # build.sh: the diagnostics build instead of release
+# VICTORY_LINUX_STATE=/path       # where title-derived data is kept (default: see "Where things are kept")
 # VICTORY_...=...                 # any of this repository's own switches, written where the code reads them
 ```
 
@@ -76,7 +77,7 @@ re-applies `run.conf` and the `VAR=value` arguments over it:
 | Set by `run.sh` | Why |
 | --- | --- |
 | `VICTORY_GAME_DIR` | the folder of your executable (what `shaders` is given) |
-| `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR` | under `linux/local/` |
+| `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR` | `cache/` and `data/` of the derived-data folder, outside the repository |
 | `VICTORY_DXIL` | the `dxil.dll` that `setup.sh dlls` fetched (the translator's validator) |
 | `VICTORY_PIPELINE_BOOK=1` | play writes down the pipelines it makes, so that `warm` can make them |
 
@@ -109,9 +110,26 @@ deletes a `D3D12` folder if one is there, and `run.sh` refuses to start if one i
 | `setup.sh wine` | Wine's source for your Wine's version tag, only to build its `wineserver` | gitlab.winehq.org |
 | `setup.sh victory`, `build.sh` | the Rust toolchain named in `rust-toolchain.toml`, and the crates in `Cargo.lock` | rustup, crates.io |
 
-Everything lands under `linux/local/`, together with the Wine prefix, the shader and pipeline caches, the build
-output and the logs. `run.sh` and the title run with the network cut off (`unshare -rnm`), as in the source
-project.
+Downloads and builds land under `linux/local/` (see below). `run.sh` and the title run with the network cut off
+(`unshare -rnm`), as in the source project.
+
+## Where things are kept
+
+Two places, because this repository's rule is that nothing derived from the title may be inside the repository,
+and the layer enforces it (`ensure_outside_repo`: it refuses a cache or data folder below the source tree it was
+built from, or below any folder holding `.victory-root`; it compares the resolved absolute path, which under Wine
+is the `Z:\...` form of the Linux path, so a folder outside the repository passes and one inside does not).
+
+- **`linux/local/`** (inside the repository, git-ignored; nothing from the title): downloads and builds
+  (`deps/`), the Windows SDK, the build's `target/`, the Wine prefix.
+- **The derived-data folder**, outside the repository: `${VICTORY_LINUX_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/victory-linux}`,
+  with `cache/` (translated shaders, prepared images, pipeline book, crash dumps), `data/` (the title's saved data
+  and temporary files, `crashes.log`), `run/` (run logs; `last.log` links to the newest), and the driver shader
+  caches `vkd3d-cache/` and `mesa-cache/` (they hold the title's shaders). If this folder resolves to a path inside
+  the repository, every script stops with a message.
+
+The logs `setup.sh` writes are in `linux/local/deps/*.log`. If you turn on the optional dump switches the layer
+has (for example `VICTORY_EMIT_DUMP`), point them outside the repository as well.
 
 **Pinned:** xwin, DirectXShaderCompiler, DXVK and `d3dcompiler_47.dll` are checked against a SHA-256 in
 `setup.sh` and refused if it differs; vkd3d-proton is fetched by full commit hash; crates by `Cargo.lock`
@@ -153,9 +171,10 @@ re-generator) is not included.
 
 Whether `victory run` starts under Wine and vkd3d-proton, whether `warm` (which starts child processes) works
 there, whether the stock Mesa and the two patches are enough, and every download and build step. If you try it,
-the logs are in `linux/local/run/` and `linux/local/deps/*.log`.
+the run logs are in the derived-data folder's `run/` and the setup logs in `linux/local/deps/*.log`.
 
 ## Removing everything
 
-Delete `linux/local/` (downloads, builds, Wine prefix, caches, logs) and your `linux/run.conf`. To remove the Linux
-path itself, delete the `linux/` folder (and the two `linux/` lines in `.gitattributes`).
+Two folders: delete `linux/local/` (downloads, builds, Wine prefix) and the derived-data folder (by default
+`~/.local/share/victory-linux`: caches, saved data, run logs, driver shader caches), plus your `linux/run.conf`.
+To remove the Linux path itself, delete the `linux/` folder (and the two `linux/` lines in `.gitattributes`).
