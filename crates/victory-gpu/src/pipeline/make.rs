@@ -377,6 +377,12 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        // A thread that read an older frame number gets nothing, rather than
+        // resetting the newer frame's budget to spend again (coil111's, from
+        // lobomfz/VIctory-xmem). `u64::MAX` is the start value: no frame yet.
+        if spent.0 != u64::MAX && frame < spent.0 {
+            return;
+        }
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }

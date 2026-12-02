@@ -287,6 +287,13 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_POOL_LOWEST_FIT=1`: a piece takes the lowest free range that fits
+/// (the way before), not the tightest.
+fn lowest_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_LOWEST_FIT").is_some_and(|v| v == "1"))
+}
+
 /// The free ranges of a block: start and length, never two that touch.
 struct Ranges(BTreeMap<u64, u64>);
 
@@ -295,12 +302,31 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over, the lowest such on a tie; an exact fit
+    /// ends the look. The lowest place that fit cut small pieces from a
+    /// block's big ranges while its small holes stayed, so big textures found
+    /// no range and a block's holes seldom joined into a whole block to give
+    /// back. (k-qno1's, from lobomfz/VIctory-xmem. `VICTORY_POOL_LOWEST_FIT=1`
+    /// takes the lowest place that fits, as before.)
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let lowest = lowest_fit();
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            // Ascending starts: a strict less keeps the lowest on a tie.
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+            if lowest || left == 0 {
+                break;
+            }
+        }
+        let (_, start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -362,6 +388,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Bytes of those pieces: free in their blocks only once rested.
+    resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -377,7 +405,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -509,6 +537,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.resting_bytes += piece.len;
         self.resting.push_back((now + REST, piece));
     }
 
@@ -524,6 +553,7 @@ impl<B: Clone> Pool<B> {
             && ready <= now
         {
             self.resting.pop_front();
+            self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 block.room += piece.len;
@@ -570,10 +600,18 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the texture blocks no texture holds and no piece lies resting in:
+/// the card's memory in use by us that new textures take first. A resting piece
+/// is free only once it has rested ([`REST`]); counted as room, it let
+/// `resource::room` say yes for textures its hole could not take yet.
+/// (k-qno1's, from lobomfz/VIctory-xmem. `VICTORY_TEXTURE_ROOM_RESTING=1`
+/// counts resting pieces as room, as before.)
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    static COUNT_RESTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let count = *COUNT_RESTING.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_RESTING").is_some_and(|v| v == "1"));
+    let pool = lock(&TEXTURES);
+    let room = (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed));
+    if count { room } else { room.saturating_sub(pool.resting_bytes) }
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1002,6 +1040,48 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    /// A small piece takes the tightest hole, not the lowest range that fits:
+    /// the big ranges stay whole for big pieces (k-qno1's test).
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        if lowest_fit() {
+            return;
+        }
+        let mut r = Ranges::new(4096);
+        assert_eq!(r.take(2048, 1), Some(0));
+        assert_eq!(r.take(256, 1), Some(2048));
+        assert_eq!(r.take(1536, 1), Some(2304));
+        r.give(0, 2048);
+        // Free: the big [0, 2048) and the exact hole [3840, 4096).
+        assert_eq!(r.take(256, 1), Some(3840));
+        assert_eq!(r.take(2048, 1), Some(0));
+        // A tie goes to the lowest.
+        let mut t = Ranges::new(1024);
+        for _ in 0..3 {
+            t.take(256, 1);
+        }
+        t.give(0, 256);
+        t.give(512, 256);
+        assert_eq!(t.take(128, 1), Some(0));
+        // Free now: the hole [128, 256) and [512, 1024). Aligned to 256 the
+        // hole has no place for 128 bytes; the big range does.
+        assert_eq!(t.take(128, 256), Some(512));
+    }
+
+    /// Pieces resting are not room until they have rested.
+    #[test]
+    fn resting_bytes_count_until_the_pieces_have_rested() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        assert_eq!(pool.resting_bytes, 0);
+        pool.give(p, 0);
+        assert_eq!(pool.resting_bytes, BLOCK / 4);
+        pool.reclaim(REST - 1, SPARE, false);
+        assert_eq!(pool.resting_bytes, BLOCK / 4);
+        pool.reclaim(REST, SPARE, false);
+        assert_eq!(pool.resting_bytes, 0);
     }
 
     #[test]

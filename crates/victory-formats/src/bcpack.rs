@@ -77,6 +77,35 @@ struct Bc7Ix {
     ix: [[i16; 16]; 2],
 }
 
+/// How the BC7 dictionary entries' indices are read from the table file: after
+/// the two width bytes come 32 words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bc7Read {
+    /// This tree's own reading and the default: skip the first word, read 31
+    /// indices, for every entry (entry 0 too).
+    Ours,
+    /// `VICTORY_BC7_DICTIONARY=0`: as lobomfz/VIctory-xmem read before psy's
+    /// change: entry 0 reads all 32, the others skip the first word (the
+    /// widths again) and read 31.
+    Old,
+    /// `VICTORY_BC7_DICTIONARY=1`: all 32 words are the 32 indices, pixel 0
+    /// first, for every entry, as BCPack.dll reads them by psy's finding
+    /// (lobomfz/VIctory-xmem b73c5c5; their default). Not checked against
+    /// textures here, so it is not ours until someone does.
+    All,
+}
+
+/// `VICTORY_BC7_DICTIONARY`: unset is [`Bc7Read::Ours`], `0` [`Bc7Read::Old`],
+/// `1` [`Bc7Read::All`].
+fn bc7_dictionary() -> Bc7Read {
+    static ON: std::sync::OnceLock<Bc7Read> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_BC7_DICTIONARY").as_deref() {
+        Ok("0") => Bc7Read::Old,
+        Ok("1") => Bc7Read::All,
+        _ => Bc7Read::Ours,
+    })
+}
+
 /// The format's constant tables.
 pub struct Tables {
     freq: [[u32; BUCKETS]; MODELS],
@@ -132,6 +161,11 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, bc7_dictionary())
+    }
+
+    /// [`Tables::parse`] with the BC7 dictionary read as `read` says.
+    fn parse_with(bytes: &[u8], read: Bc7Read) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -210,7 +244,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|k| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,10 +256,17 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // How many words are indices: see [`Bc7Read`] (the `All`
+                // reading is psy's, from lobomfz/VIctory-xmem).
+                let n = if read == Bc7Read::All || (read == Bc7Read::Old && k == 0) {
+                    32
+                } else {
+                    // Unused: the widths again in all entries but the first.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    31
+                };
+                for v in &mut ix.ix.as_flattened_mut()[..n] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1697,6 +1738,49 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    /// What the three readings of [`Bc7Read`] do to the shipped table, as
+    /// relations only: the word the default skips is the widths again in
+    /// entries 1 and up (as the comment at the read says), `All` puts it at
+    /// pixel 0 and the rest one pixel later, `Old` differs from the default in
+    /// entry 0 alone, and endpoints and control words do not move. Which one
+    /// BCPack.dll means no test here can say: that needs its tables and
+    /// cases (`reference_chunks`).
+    #[test]
+    fn bc7_dictionary_readings_differ_as_described() {
+        let bytes = include_bytes!("bcpack-tables.bin");
+        let ours = Tables::parse_with(bytes, Bc7Read::Ours).unwrap();
+        let old = Tables::parse_with(bytes, Bc7Read::Old).unwrap();
+        let all = Tables::parse_with(bytes, Bc7Read::All).unwrap();
+        for k in 1..ours.bc7.len() {
+            assert_eq!(ours.bc7[k].1.ix, old.bc7[k].1.ix, "entry {k}: Old reads as ours");
+            let (a, o) = (&all.bc7[k].1, &ours.bc7[k].1);
+            let widths = i16::from(a.bits[0]) | i16::from(a.bits[1]) << 8;
+            assert_eq!(a.ix[0][0], widths, "entry {k}: the skipped word is the widths");
+            assert_eq!(a.ix[0][1..], o.ix[0][..15], "entry {k}: one pixel later");
+            assert_eq!(a.ix[1][0], o.ix[0][15], "entry {k}");
+            assert_eq!(a.ix[1][1..], o.ix[1][..15], "entry {k}");
+            assert_eq!(all.bc7[k].0.ctrl, ours.bc7[k].0.ctrl);
+            assert_eq!(all.bc7[k].0.rows, ours.bc7[k].0.rows);
+        }
+        // Entry 0: Old and All read the same 32 words; ours skips the first.
+        assert_eq!(old.bc7[0].1.ix, all.bc7[0].1.ix);
+        assert_eq!(old.bc7[0].1.ix[0][1..], ours.bc7[0].1.ix[0][..15]);
+        assert_eq!(all.ctrl7, ours.ctrl7);
+    }
+
+    /// The anchor check holds under every reading, so it does not tell them apart.
+    #[test]
+    fn bc7_dictionary_anchor_holds_in_every_reading() {
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for read in [Bc7Read::Ours, Bc7Read::Old, Bc7Read::All] {
+            let t = Tables::parse_with(bytes, read).unwrap();
+            for (k, (_, ix)) in t.bc7.iter().enumerate() {
+                let anchor = 0..1 << (ix.bits[0] - 1);
+                assert!(anchor.contains(&ix.ix[0][0]), "{read:?} entry {k}: {:?}", ix.ix[0]);
+            }
+        }
     }
 
     /// A dictionary entry stands in for a block the decoder made: a set with

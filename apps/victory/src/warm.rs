@@ -44,7 +44,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<&str> = bad.lines().filter_map(known::bad_line_key).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
@@ -99,7 +99,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                // Only a crash or a hang goes to `warm-bad.txt`, which
+                                // is left out for good: a worker that ended with an
+                                // ordinary exit code (a full disk) did not crash the
+                                // compiler. (TreXito's, from lobomfz/VIctory-xmem.)
+                                if known::ends_compiler(&why) {
+                                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                }
                                 lock(&state).2 += 1;
                                 rest = after;
                             }

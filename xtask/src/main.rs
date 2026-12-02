@@ -2,6 +2,7 @@
 
 mod agility;
 mod policy;
+mod switches;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +26,14 @@ enum Cmd {
         #[arg(long)]
         staged: bool,
     },
+    /// Report the `VICTORY_*` switches the documents name (Markdown files and
+    /// scripts) that no Rust source reads. Report only: it does not change
+    /// what `policy` checks.
+    Switches {
+        /// Exit with an error if there are any.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
     /// Fetch the D3D12 Agility SDK runtime (Microsoft's NuGet package,
@@ -42,6 +51,7 @@ fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Switches { strict } => switches::run(&root, strict),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
