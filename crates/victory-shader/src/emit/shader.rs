@@ -231,6 +231,44 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1`; off by default; ported from
+/// skornuta's victory-memory-stack): every texture a shader takes from the view heap stores 1
+/// into dword `index` of a raw buffer the host keeps at [`feedback_slot`], the slot below the
+/// null slot. The host reads it back and clears it every few frames (`victory-gpu`'s
+/// `feedback`), and so knows which slots shaders picked by index read: a texture only such
+/// slots show can be let go when none of them was read for a while. A plain store, not an
+/// atomic: every lane stores the same value, so there is nothing to read-modify-write, no
+/// contention and no branch.
+///
+/// The switch is read here once for the process, and the host asks this function, so the
+/// translator and the host never disagree. Off, no translation changes at all.
+pub fn bindless_feedback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BINDLESS_FEEDBACK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the feedback slot for translations on this thread (the globals stay alone, so
+    /// tests translating beside it are not changed).
+    pub(crate) static FEEDBACK_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The view heap slot of the feedback buffer ([`bindless_feedback`]), if shaders translated
+/// now store to one: the slot below the null slot ([`VIEW_LIMIT`]), which the host keeps out
+/// of its dynamic slots. `None` with the switch off, or before the host told the null slot.
+pub fn feedback_slot() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(slot) = FEEDBACK_TEST.get() {
+        return Some(slot);
+    }
+    if !bindless_feedback() {
+        return None;
+    }
+    let limit = view_heap_limit();
+    (limit > 1).then(|| limit - 1)
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever
@@ -307,6 +345,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The feedback buffer's handle ([`bindless_feedback`]), made in the entry block once.
+    feedback: Option<V>,
 }
 
 impl Shader {
@@ -362,7 +402,37 @@ impl Shader {
             lds: None,
             main,
             entry,
+            feedback: None,
         }
+    }
+
+    /// [`bindless_feedback`]: stores 1 into dword `index` of the feedback buffer at heap slot
+    /// `slot`. Its handle is made once, in the entry block. (No "UAVs at every stage" flag for
+    /// it outside pixel and compute programs: the validator counts the ranges a module
+    /// declares, not views it takes from the heap; see `finish`.)
+    fn feedback_store(&mut self, block: usize, index: V, slot: u32) {
+        let h = match self.feedback {
+            Some(h) => h,
+            None => {
+                let s = self.m.i32(slot);
+                let (no, uniform) = (self.m.bool(false), self.m.bool(false));
+                let entry = self.entry;
+                let h = self.op(entry, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[s, no, uniform]);
+                // A raw buffer, written (`11 | 0x1000`).
+                let h = self.annotate(entry, h, 11 | 0x1000, 0);
+                self.flags |= flags::RESOURCE_HEAP;
+                self.feedback = Some(h);
+                h
+            }
+        };
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, super::bitcode::Bin::Shl, index, two);
+        let one = self.m.i32(1);
+        let iu = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, one, iu, iu, iu, mask, align]);
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -752,6 +822,16 @@ impl Shader {
         } else {
             index
         };
+        // Bindless usage feedback: a texture of the view heap (resource kinds 1-9, read or
+        // written) is noted in the feedback buffer at its clamped index. Not samplers, and not
+        // the raw twins of buffer views (`bounded`), which are buffers.
+        if !sampler
+            && !bounded
+            && (1..=9).contains(&(props.0 & 0xff))
+            && let Some(slot) = feedback_slot()
+        {
+            self.feedback_store(block, index, slot);
+        }
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {

@@ -1322,6 +1322,10 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// Bindless usage feedback (`crate::feedback`): the frame (plus one)
+    /// [`slot_evict`] let it go while no shader read any of its slots; 0:
+    /// not, or made again since. Always 0 without the switch.
+    fb_evicted: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1822,6 +1826,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
+        // (Bindless usage feedback) Made again: no slot of it is parked by
+        // the texture pass from here on (before its slots are told, so a
+        // pass at work meanwhile does not park one of a texture just made).
+        r.host.fb_evicted.store(0, Relaxed);
         crate::descriptor::texture_made(this as usize);
         // Let go by `slot_evict` (`VICTORY_SLOT_EVICT=1`) and back: counted,
         // and not taken so again for a while (memory stack by skornuta,
@@ -1840,6 +1848,24 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.used.store(now, Relaxed);
     }
     made.clone()
+}
+
+/// Bindless usage feedback (`crate::feedback`): if title texture `this` was
+/// let go by [`slot_evict`] while no shader read any of its slots and has not
+/// been made since, the frame it went.
+#[cfg(windows)]
+pub(crate) fn unread_evicted(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    match r.host.fb_evicted.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        f => Some(f - 1),
+    }
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2705,16 +2731,28 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let cutoff = {
+    // Bindless usage feedback (`crate::feedback`, only with its switch): its
+    // idle time is its own, up to ten minutes, so the ring then reaches back
+    // twelve minutes.
+    let feedback = crate::feedback::on();
+    let (cutoff, fb_cutoff) = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
             ring.push_back((frame, now_ms));
         }
-        while ring.len() > 120 {
+        while ring.len() > if feedback { 720 } else { 120 } {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+        (
+            frame_at(&ring, now_ms.saturating_sub(idle_ms)),
+            // The frame the feedback's idle time back, if it has watched
+            // every frame since.
+            feedback
+                .then(|| frame_at(&ring, now_ms.saturating_sub(crate::feedback::idle_ms())))
+                .flatten()
+                .filter(|&c| crate::feedback::covers(c, frame)),
+        )
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
@@ -2732,6 +2770,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    // (Bindless usage feedback) The copies made, or last asked for, the
+    // feedback's whole idle time ago: only they may go by its way. One made
+    // since may not have been drawn yet (a world's textures stream in ahead
+    // of the frames that show them): never read is not idle then.
+    let mut fb_old = std::collections::HashSet::new();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -2751,13 +2794,17 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+            raws.insert(raw, at);
+            if fb_cutoff.is_some() && crate::host::long_ago(stamp, crate::feedback::idle_ms(), frames) {
+                fb_old.insert(raw);
+            }
         }
     }
     if copies.is_empty() {
         return;
     }
-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff, fb_cutoff, &fb_old);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -2779,6 +2826,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
                 r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                // (Bindless usage feedback) Let go while no shader read it:
+                // its other slots, when the texture queue comes to them, are
+                // parked too (`unread_evicted`).
+                if slots[&at].iter().any(|s| s.2) {
+                    r.host.fb_evicted.store(frame + 1, Relaxed);
+                }
                 made.take()
             } else {
                 None
@@ -3381,6 +3434,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            fb_evicted: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

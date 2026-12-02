@@ -1226,12 +1226,30 @@ pub(crate) struct TextureQueue {
     /// What `slots` holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
+    /// Bindless usage feedback (`crate::feedback`): slots whose texture the
+    /// slot eviction let go while no shader read them, each with the key of
+    /// the view it showed. Never due by themselves; made again only when a
+    /// shader is seen reading one ([`TextureQueue::unpark`]), a draw reads
+    /// it through a table, or the title writes another view into it. Always
+    /// empty without the switch.
+    parked: std::collections::BTreeMap<u32, u64>,
+}
+
+impl Drop for TextureQueue {
+    /// (Its parked slots leave the count of them, `crate::feedback::PARKED`.)
+    fn drop(&mut self) {
+        if !self.parked.is_empty() {
+            crate::feedback::PARKED.fetch_sub(self.parked.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl TextureQueue {
     /// An empty queue whose marks are `marks`.
     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
-        TextureQueue { marks, ..Default::default() }
+        let mut queue = TextureQueue::default();
+        queue.marks = marks;
+        queue
     }
 
     /// Slot `index` holds `waiting` now.
@@ -1254,6 +1272,12 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        // (Bindless usage feedback) The title wrote a view into a parked slot
+        // (`HostHeap::mirror` leaves a write of the very view it was parked
+        // with out of the queue): its own, wanted now.
+        if !seen {
+            self.not_parked(index);
+        }
         if seen && self.slots.contains_key(&index) {
             return;
         }
@@ -1262,8 +1286,49 @@ impl TextureQueue {
         self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
+    /// Slot `index` leaves the queue, and is no longer parked: what it
+    /// holds now is no texture for the queue.
     fn remove(&mut self, index: u32) {
         self.take_out(index);
+        self.not_parked(index);
+    }
+
+    /// Slot `index` lost its texture to the slot eviction while it showed
+    /// the view of key `key` and no shader read it (`crate::feedback`):
+    /// parked with that key.
+    fn park(&mut self, index: u32, key: u64) {
+        if self.parked.insert(index, key).is_none() {
+            crate::feedback::PARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Slot `index` is no longer parked; the key it was parked with.
+    fn not_parked(&mut self, index: u32) -> Option<u64> {
+        if self.parked.is_empty() {
+            return None;
+        }
+        let key = self.parked.remove(&index);
+        if key.is_some() {
+            crate::feedback::PARKED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        key
+    }
+
+    /// A shader read parked slot `index` (seen in `frame`): no longer
+    /// parked, and due now as one written now, so the queue makes its
+    /// texture again. Whether it was parked.
+    fn unpark(&mut self, index: u32, frame: u64) -> bool {
+        if self.not_parked(index).is_none() {
+            return false;
+        }
+        self.changed(index, frame, frame);
+        true
+    }
+
+    /// Every parked slot is due now ([`TextureQueue::unpark`]). How many.
+    fn unpark_all(&mut self, frame: u64) -> u64 {
+        let all: Vec<u32> = self.parked.keys().copied().collect();
+        all.into_iter().filter(|&i| self.unpark(i, frame)).count() as u64
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1292,7 +1357,9 @@ impl TextureQueue {
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
+        // (A parked slot is never due: `TextureQueue::parked`.)
+        let parked = &self.parked;
+        for (&index, w) in self.slots.iter().filter(|(i, _)| parked.is_empty() || !parked.contains_key(i)) {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
                 c[3] += 1;
@@ -2172,6 +2239,41 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // Bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1`,
+        // `crate::feedback`; `None` without it): the slot below the null
+        // slot holds the feedback buffer, written after the heap was made
+        // null. It is never a title slot (the title's slots and the dynamic
+        // ones end at the null slot, and there are always dynamic ones), but
+        // it may be the last dynamic slot: then it is taken for good, so no
+        // list's table is ever made over it.
+        if !sampler
+            && let Some(slot) = victory_shader::emit::feedback_slot()
+            && slot < size
+        {
+            if slot < h.count {
+                // (Not reached as heaps are made now. If it were, shaders
+                // would store through a title view, and that heap's reads
+                // would never be seen: nothing goes by the feedback then.)
+                crate::feedback::disable(&format!(
+                    "the feedback slot {slot} is a title slot of a view heap of {}",
+                    h.count
+                ));
+            } else {
+                let d = slot - h.count;
+                if d < h.dynamic {
+                    let mut next = h.next.lock().unwrap_or_else(|e| e.into_inner());
+                    if !next.1[d as usize] {
+                        next.1[d as usize] = true;
+                        h.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                // (Without the buffer the slot gets a null raw UAV: what
+                // shaders store through is then of the kind they expect.)
+                if !crate::feedback::install(h.cpu(slot), slot) {
+                    tracing::warn!(slot, "VICTORY_BINDLESS_FEEDBACK=1: no feedback buffer in this view heap");
+                }
+            }
+        }
         Some(h)
     }
 
@@ -3204,12 +3306,20 @@ impl HostHeap {
     /// ([`seen_since`]): a texture a draw reads through a table every frame
     /// never asks for its host copy again, so its last use says nothing of
     /// that.
+    ///
+    /// With bindless usage feedback (`fb_cutoff`: the frame its own idle time
+    /// back, when the feedback has watched every frame since,
+    /// `crate::feedback::covers`; always `None` without the switch), a title
+    /// slot no table showed lately is safe too when no shader read it after
+    /// that frame: it is parked when its texture goes (the last answer says
+    /// which), and made again when a shader reads it.
     pub(crate) fn slots_showing(
         &self,
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool)> {
+        fb_cutoff: Option<u64>,
+    ) -> Vec<(u32, usize, bool, bool, bool)> {
         self.kept
             .iter()
             .enumerate()
@@ -3221,11 +3331,69 @@ impl HostHeap {
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
-                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+                    let title = i < self.count && !self.sampler;
+                    let tabled = self.tabled_lately(i, frame);
+                    let lately = seen_since(self.tabled_stamp(i), cutoff, frame);
+                    let bindless = title
+                        && !tabled
+                        && !lately
+                        && fb_cutoff.is_some_and(|c| !crate::feedback::seen_since(i, c));
+                    (i, raw, (title && tabled) || bindless, lately, bindless)
                 })
             })
             .collect()
+    }
+
+    /// Bindless usage feedback (`crate::feedback`): parks title slot `index`
+    /// with the key `key` of the view it showed ([`TextureQueue::park`]): its
+    /// texture was let go while no shader read it.
+    /// Under the slot's lock ([`Made`]), as [`HostHeap::mirror`] checks it:
+    /// a title write of another view comes wholly before (and is parked
+    /// over) or wholly after (and unparks it).
+    fn park(&self, index: u32, key: u64) {
+        self.queue(super::queue_site::OTHER).park(index, key);
+    }
+
+    /// Bindless usage feedback: parks title slot `index` with the view the
+    /// title's record at `handle` holds (the key [`HostHeap::mirror`] makes
+    /// of it): the texture pass came to a slot of a texture the eviction let
+    /// go unread. Whether it was a view.
+    pub(crate) fn park_at(&self, index: u32, handle: u64) -> bool {
+        // (The record read and the slot parked under the slot's lock.)
+        let _made = self.made.lock(index);
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG || generation == 0 {
+            return false;
+        }
+        self.park(index, u64::from(generation) << 32 | u64::from(i));
+        true
+    }
+
+    /// Bindless usage feedback: every parked slot is due now. How many.
+    pub(crate) fn unpark_all(&self, frame: u64) -> u64 {
+        if self.sampler {
+            return 0;
+        }
+        self.queue(super::queue_site::OTHER).unpark_all(frame)
+    }
+
+    /// Bindless usage feedback: of `seen` (slots a shader read), the parked
+    /// ones are due again in `frame` ([`TextureQueue::unpark`]). How many.
+    pub(crate) fn unpark_seen(&self, seen: &[u32], frame: u64) -> u64 {
+        if self.sampler {
+            return 0;
+        }
+        let mut queue = self.queue(super::queue_site::OTHER);
+        if queue.parked.is_empty() {
+            return 0;
+        }
+        seen.iter().filter(|&&i| queue.unpark(i, frame)).count() as u64
+    }
+
+    /// Bindless usage feedback: the slots parked now.
+    pub(crate) fn parked(&self) -> u64 {
+        self.queue(super::queue_site::OTHER).parked.len() as u64
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
@@ -3233,10 +3401,18 @@ impl HostHeap {
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
     /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
+    ///
+    /// `park` (bindless usage feedback, `crate::feedback`): the slot is
+    /// parked too, with the view it showed, under its lock.
+    pub(crate) fn texture_slot_evicted(&self, index: u32, park: bool) -> bool {
         let _made = self.made.lock(index);
-        if self.made.get(index).is_none_or(|key| key == 0) {
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
             return false;
+        }
+        // (The queue's lock after the slot's: as `mirror` takes them.)
+        if park {
+            self.park(index, key);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
@@ -4193,6 +4369,10 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            // (Bindless usage feedback: nor anything to keep parked.)
+            if !self.sampler && crate::feedback::PARKED.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                self.queue(super::queue_site::WRITE).not_parked(index);
+            }
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
@@ -4205,6 +4385,24 @@ impl HostHeap {
             }
             return None;
         };
+        // Bindless usage feedback (`crate::feedback`, only with its switch):
+        // a slot parked with this very view. The title writing it again (its
+        // records are copied about every frame) leaves it parked and null;
+        // a draw reading it through a table wants it now, and unparks it. A
+        // slot parked with another view is the title's new one: no longer
+        // parked, and made as any other. The queue's lock only while some
+        // slot is parked (`crate::feedback::PARKED`; never without the
+        // switch): the title writes 60,000 and more records a frame.
+        if shown != key
+            && !self.sampler
+            && crate::feedback::PARKED.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            let mut queue = self.queue(super::queue_site::WRITE);
+            if !for_draw && queue.parked.get(&index) == Some(&key) {
+                return Some(view);
+            }
+            queue.not_parked(index);
+        }
         if shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -6566,6 +6764,37 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// Bindless usage feedback: a parked slot is never served, whatever puts
+    /// it in the queue (a draw or the pass making it, a change of its
+    /// memory); a shader seen reading it makes it due at once; the title
+    /// writing a view into it unparks it too; a slot not parked is not
+    /// touched by an unpark; the census still counts a parked slot.
+    #[test]
+    fn a_parked_slot_waits_until_a_shader_reads_it() {
+        let mut q = TextureQueue::default();
+        q.park(9, 0x1_0000_0007);
+        q.written(9, 10, 10, true); // made from a view the queue may hold
+        q.changed(9, 11, 11); // its memory changed
+        assert!(q.due(1_000, 99).is_empty(), "parked: not served");
+        assert_eq!(q.due_and_census(1_000).1[0], 1, "still in the queue");
+        assert!(!q.unpark(5, 12), "not parked");
+        assert!(q.unpark(9, 20), "a shader read it");
+        let due = q.due(20, 99);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 9);
+        assert!(!q.unpark(9, 21), "once");
+        q.park(4, 0x1_0000_0004);
+        q.written(4, 30, 30, false); // the title wrote a view into it
+        assert!(q.due(30, 99).iter().any(|&(i, _)| i == 4), "unparked by the write");
+        q.park(6, 0x1_0000_0006);
+        q.remove(6); // it holds no texture any more
+        assert!(!q.unpark(6, 31), "no longer parked");
+        q.park(7, 0x1_0000_0007);
+        q.park(8, 0x1_0000_0008);
+        assert_eq!(q.unpark_all(32), 2, "all due again");
+        assert!(q.parked.is_empty());
     }
 
     /// The queue of textures picked by index serves the slots looked at

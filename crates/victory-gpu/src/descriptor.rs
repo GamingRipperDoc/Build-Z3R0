@@ -1680,9 +1680,11 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+    fb_cutoff: Option<u64>,
+    fb_old: &std::collections::HashSet<usize>,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     {
@@ -1693,12 +1695,19 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, ok, lately, bindless) in host.slots_showing(&set, frame, cutoff, fb_cutoff) {
+                // Bindless usage feedback's way (`crate::feedback`) only for
+                // copies that lived its whole idle time (`fb_old`): a texture
+                // made since may not have been drawn yet (a world's textures
+                // stream in ahead of the frames that show them), and never
+                // read is not idle then.
+                let fresh = bindless && !fb_old.contains(&raw);
+                let (ok, bindless) = (ok && !fresh, bindless && !fresh);
                 if lately {
                     seen.insert(raw);
                 }
                 if ok {
-                    by_texture.entry(raw).or_default().push((at, index));
+                    by_texture.entry(raw).or_default().push((at, index, bindless));
                 } else {
                     blocked.insert(raw);
                 }
@@ -1718,10 +1727,15 @@ pub(crate) fn evictable_slots(
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
 /// Returns how many were made. Called before the host copy is let go.
+///
+/// A slot shaders pick by index (`bindless`, bindless usage feedback,
+/// `crate::feedback`) is parked too, with the view it showed: the texture
+/// queue does not make it again until a shader reads it, a draw reads it
+/// through a table, or the title writes another view into it.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
     let mut n = 0;
-    for &(at, index) in slots {
+    for &(at, index, bindless) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if !heaps.iter().any(|&(_, _, h)| h == at) {
@@ -1732,7 +1746,8 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        // (Parked under the slot's lock, with the view it showed.)
+        if host.texture_slot_evicted(index, bindless) {
             drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
@@ -1743,6 +1758,57 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         }
     }
     n
+}
+
+/// Bindless usage feedback (`crate::feedback`): of `seen` (view heap slots a
+/// shader read), the parked ones of every shader-visible view heap are due
+/// again. Returns how many.
+#[cfg(windows)]
+pub(crate) fn unpark_seen(seen: &[u32]) -> u64 {
+    if crate::feedback::PARKED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let frame = crate::frame::current();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            n += host.unpark_seen(seen, frame);
+        }
+    }
+    n
+}
+
+/// Bindless usage feedback: every parked slot of every shader-visible view
+/// heap is due again (what the feedback says may not be acted on any more,
+/// `crate::feedback::live`). Returns how many.
+#[cfg(windows)]
+pub(crate) fn unpark_all() -> u64 {
+    let frame = crate::frame::current();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            n += host.unpark_all(frame);
+        }
+    }
+    n
+}
+
+/// Bindless usage feedback: the slots parked now, over every shader-visible
+/// view heap.
+#[cfg(windows)]
+pub(crate) fn parked() -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        // SAFETY: a registered heap, live while the lock is held.
+        .filter_map(|&(_, _, at)| unsafe { &*(at as *const Heap) }.host.get().and_then(Option::as_ref).map(|h| h.parked()))
+        .sum()
 }
 
 fn record(handle: u64, view: View) {

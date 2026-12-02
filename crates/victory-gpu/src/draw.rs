@@ -3546,6 +3546,9 @@ impl State {
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
         let frame_pass = !required && !baking && sync.is_none();
+        // (Bindless usage feedback: see where it is used.)
+        // (Not while what the feedback says may not be acted on.)
+        let park_unread = frame_pass && crate::feedback::on() && crate::feedback::live(frame);
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
@@ -3678,6 +3681,28 @@ impl State {
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            // Bindless usage feedback (`crate::feedback`, only with its
+            // switch): a slot of a texture the slot eviction let go while no
+            // shader read it is parked too, not made, unless a shader read
+            // this very slot since. (The queue comes to such slots when the
+            // title writes them again or the texture's memory changes, with no
+            // shader asking: in skornuta's runs that was nearly every texture
+            // made again.) A draw reading it through a table, a shader read
+            // or another view written into it make it as before. Not in a
+            // bake's pass: a bake samples its inputs at once.
+            if park_unread && let Some(seen) = &held {
+                let placed = crate::descriptor::host::placed_texture(seen);
+                if let Some(&View::Shader(texture, _)) = placed.as_ref().or(Some(seen))
+                    && let Some(went) = crate::resource::unread_evicted(texture as This)
+                    && !crate::feedback::seen_since(index, went)
+                    && let Some(handle) = heap.handle(index)
+                    && host.park_at(index, handle)
+                {
+                    crate::feedback::STATS[3].fetch_add(1, Ordering::Relaxed);
+                    tells.tell(index, write, Told::Done(None));
+                    continue;
+                }
+            }
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);

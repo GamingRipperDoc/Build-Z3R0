@@ -89,6 +89,8 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod dims_tests;
 #[cfg(all(test, windows))]
+mod feedback_tests;
+#[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
@@ -128,7 +130,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constant_marks, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    bindless_feedback, constant_marks, feedback_slot, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -235,9 +237,11 @@ pub fn set_hw_rt_supported(supported: bool) {
 
 /// Switches named in the translator's source that are not part of every
 /// translation's fingerprint ([`translation_fingerprint`]): `RayQuery`
-/// lifting's, keyed only while [`hw_rt`] is on, its diagnostics, and a
-/// test's input file.
-const OPT_IN_SWITCHES: [&str; 3] = ["VICTORY_HW_RT", "VICTORY_HW_RT_WHY", "VICTORY_KNOWN_SHADERS"];
+/// lifting's, keyed only while [`hw_rt`] is on, its diagnostics, a test's
+/// input file, and bindless usage feedback's, keyed only while
+/// [`bindless_feedback`] is on.
+const OPT_IN_SWITCHES: [&str; 4] =
+    ["VICTORY_HW_RT", "VICTORY_HW_RT_WHY", "VICTORY_KNOWN_SHADERS", "VICTORY_BINDLESS_FEEDBACK"];
 
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,6 +468,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     // the one it was before the lifting came.
     if hw_rt() {
         out.extend_from_slice(b"VICTORY_HW_RT=1");
+        out.push(0);
+    }
+    // Bindless usage feedback likewise: it changes every program that takes
+    // a texture from the heap, and nothing without it.
+    if shader::bindless_feedback() {
+        out.extend_from_slice(b"VICTORY_BINDLESS_FEEDBACK=1");
         out.push(0);
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());

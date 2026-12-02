@@ -123,6 +123,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
+        // So is bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1`,
+        // `crate::feedback`), only while it is on: every program that takes a
+        // texture from the heap stores to the feedback buffer then.
+        if victory_shader::emit::bindless_feedback() {
+            bytes.extend_from_slice(b"VICTORY_BINDLESS_FEEDBACK=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

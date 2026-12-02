@@ -6997,6 +6997,15 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        // Bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1`): the copies
+        // of the feedback buffer the card has run are read, and every few
+        // frames its copy and clear goes to the queue now, on its own with a
+        // fence of its own, ahead of this submission's lists. Here, before
+        // the three ways a submission is sent (published, sent ahead, waited
+        // for), so every submission passes it.
+        if crate::feedback::on() {
+            crate::feedback::copy_down();
+        }
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
