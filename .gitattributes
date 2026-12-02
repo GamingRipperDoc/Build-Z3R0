@@ -2,3 +2,7 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# The optional Linux path (linux/README.md): shell scripts must stay LF; the two patches are applied to other
+# projects' sources and must stay byte-exact, so git never converts them.
+linux/**/*.sh text eol=lf
+linux/patches/*.patch.txt -text

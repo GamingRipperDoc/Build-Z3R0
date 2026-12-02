@@ -1,0 +1,3 @@
+# Everything the Linux scripts download, build or write, and your own settings.
+/local/
+/run.conf
