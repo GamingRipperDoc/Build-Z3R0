@@ -11220,13 +11220,18 @@ impl Meter {
                     );
                     #[cfg(feature = "diagnostics")]
                     if q0 > 0 {
-                        let [idle, idle_b, held, held_b, freeable] = crate::resource::sparse_block_census();
+                        let [idle, idle_b, held, held_b, freeable, all_b, movable_b] = crate::resource::sparse_block_census();
                         tracing::info!(
                             "texture blocks under a quarter full (empty ones too: {q0}): they hold {idle} copies the sweep \
                              could let go now ({} MB) and {held} held by a slot or a list ({} MB); {freeable} of those \
-                             holding something hold none of the latter",
+                             holding something hold none of the latter; in all they hold {} MB, {} MB of it no title \
+                             texture's copy (resting, or kept by a slot after the title let go); {} MB of copies a new \
+                             upload could move (not written by the card, no twin)",
                             idle_b >> 20,
                             held_b >> 20,
+                            all_b >> 20,
+                            all_b.saturating_sub(idle_b + held_b) >> 20,
+                            movable_b >> 20,
                         );
                     }
                 }

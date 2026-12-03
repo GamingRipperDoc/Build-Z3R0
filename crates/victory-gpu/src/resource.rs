@@ -2614,12 +2614,12 @@ pub(crate) fn let_go_idle() {
 /// Diagnostics builds only: it walks every title texture under the table's lock, which the
 /// sweep takes before each submission. A copy whose lock is held (being made) is passed by.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn sparse_block_census() -> [u64; 5] {
+pub(crate) fn sparse_block_census() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
     let holds = crate::pool::holds();
     let sparse = |i: usize| holds.get(i).copied().flatten().is_some_and(|h| h > 0 && h * 4 < crate::pool::TEXTURE_BLOCK);
     let mut held_in = vec![false; holds.len()];
-    let mut c = [0u64; 5];
+    let mut c = [0u64; 7];
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`: a texture leaves the table before it is freed,
@@ -2629,8 +2629,14 @@ pub(crate) fn sparse_block_census() -> [u64; 5] {
             continue;
         }
         let Ok(made) = r.host.made.try_lock() else { continue };
-        let Some((host, _)) = made.as_ref() else { continue };
+        let Some((host, twin)) = made.as_ref() else { continue };
         let Some(block) = crate::pool::block_of(&host.texture).filter(|&b| sparse(b)) else { continue };
+        // What a move by a new upload could take ([`docs/texture-relocation-plan.md`], step 0):
+        // not written by the card, and without a twin. (Whether title memory still holds its
+        // bytes is not asked: that takes the copy's lock, held here.)
+        if !crate::texture::host_wrote(at) && twin.is_none() {
+            c[6] += host.bytes;
+        }
         let used = r.host.used.load(Relaxed);
         let idle = used != 0
             && !crate::texture::host_wrote(at)
@@ -2648,6 +2654,9 @@ pub(crate) fn sparse_block_census() -> [u64; 5] {
     }
     drop(all);
     c[4] = (0..holds.len()).filter(|&i| sparse(i) && !held_in[i]).count() as u64;
+    // All the sparse blocks hold, pieces resting and pieces of textures the title let go
+    // that a slot still keeps among them: what the copies above do not account for.
+    c[5] = (0..holds.len()).filter(|&i| sparse(i)).filter_map(|i| holds[i]).sum();
     c
 }
 
