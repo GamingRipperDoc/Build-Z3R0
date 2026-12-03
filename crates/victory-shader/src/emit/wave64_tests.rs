@@ -649,6 +649,85 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     eprintln!("ran on the hardware device: the mask's bits, or the number");
 }
 
+/// A 32-lane console wave. As above, and the register is then taken through scalar
+/// operations (`& 0xffff0`, `| 1`) before it is read as a number: a trace program keeps an
+/// id in a register its ray loops used for lane masks, and compares it with each candidate
+/// in its hit test. What is computed from the join is a number like the join itself, though
+/// the structure follows it as a mask (one whose lanes need not run where it is written).
+/// Read in the block that computes it, and (`later`) in one behind a branch.
+#[test]
+fn a_number_computed_from_a_register_that_held_a_lane_mask_is_a_number() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for later in [false, true] {
+        let mut words = vec![
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE94_036A, // s_mov_b32 s20, vcc_lo
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 over the next
+            0xBE94_03FF,
+            0x00AB_CDEF, // s_mov_b32 s20, 0xabcdef
+            0x8715_FF14,
+            0x000F_FFF0, // s_and_b32 s21, s20, 0xffff0
+            0x8816_8115, // s_or_b32 s22, s21, 1
+        ];
+        if later {
+            words.extend_from_slice(&[
+                0xBF06_8701, // s_cmp_eq_u32 s1, 7
+                0xBF85_0001, // s_cbranch_scc1 over the next
+                0x7E02_0281, // v_mov_b32 v1, 1
+            ]);
+        }
+        words.extend_from_slice(&[
+            0x7E00_0216, // v_mov_b32 v0, s22
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        ]);
+        let native = native_of(&words, false, 32);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        for (below, other, expected) in [(32u32, 0u32, 0xF_FFF1u32), (10, 0, 0x3F1), (0, 0, 1), (10, 1, 0xB_CDE1)] {
+            let Some(got) = on_the_card(&shader, [below, other]) else { return };
+            assert_eq!(got, expected, "{below} lanes in the mask, s1 = {other}, later = {later}");
+        }
+    }
+    eprintln!("ran on the hardware device: the number computed from the mask's bits, or from the number");
+}
+
+/// The same register's `& 0xffff0` joined once more with a number, and the second join
+/// read: what the first join brings is asked for only when the joins are filled, where the
+/// first join may hold zero for its mask already. Refused, as before.
+#[test]
+fn a_number_computed_from_such_a_register_is_not_computed_while_joins_are_filled() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+        0xBE94_036A, // s_mov_b32 s20, vcc_lo
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF85_0002, // s_cbranch_scc1 over the next
+        0xBE94_03FF,
+        0x00AB_CDEF, // s_mov_b32 s20, 0xabcdef
+        0x8715_FF14,
+        0x000F_FFF0, // s_and_b32 s21, s20, 0xffff0
+        0xBF06_8701, // s_cmp_eq_u32 s1, 7
+        0xBF85_0001, // s_cbranch_scc1 over the next
+        0xBE95_0387, // s_mov_b32 s21, 7
+        0x7E00_0215, // v_mov_b32 v0, s21
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    let native = native_of(&words, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let refused = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&refused, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE),
+        "{:?}",
+        refused.err()
+    );
+}
+
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
 /// the join: the skip brings the SCC of `s_and_saveexec` ("some lane is left") along
 /// (`rtdirectionalshadows:CS_RTShadowTrace32HQ_TiledFarOnly`, 0x360-0x39c). On the console

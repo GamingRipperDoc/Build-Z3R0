@@ -431,6 +431,10 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
+    /// The mask [`Self::mask_number`] is computing as a number: `sop` takes its operation.
+    number: Option<Value>,
+    /// Joins are being filled ([`Self::fill_phis`]): every block is lowered.
+    filling: bool,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
@@ -2310,6 +2314,8 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
+            number: None,
+            filling: false,
             def_block: p
                 .blocks
                 .iter()
@@ -4380,6 +4386,55 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A mask with lanes outside EXEC where it is written, as the number its operation
+    /// computes from numbers: what the structure follows as a mask because a source is a
+    /// join that a lane mask comes into (a register that holds a mask on one path and a
+    /// number on another, which is the one read here: an id a trace program keeps in a
+    /// register its ray loops use for masks). The join brings a mask as the ballot it is
+    /// ([`Self::fill_phis`]), so the result is the register's bits on either path. Only
+    /// 32-bit logic in compute programs whose lanes are the console's (a declared wave of
+    /// 32, no exchange between host waves): there a mask as a number is exact. None
+    /// otherwise, and where a source has no number. Not for an operation in a whole-wave
+    /// section or in a ray loop lifted to a query (lowered otherwise, or not at all), and
+    /// not while joins are filled: a join first read then may hold zero for a mask already.
+    fn mask_number(&mut self, lo: Value) -> Option<V> {
+        let console = self.mask_data == MaskData::Console && self.console_lanes;
+        if !console || self.exchange.is_some() || self.x.p.wave64 || self.filling {
+            return None;
+        }
+        let b = *self.def_block.get(&lo)?;
+        let at = if b == self.cur_ir { self.cur } else { self.tail[b]? };
+        let i = self.x.p.blocks[b].insts.iter().position(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        let section = self.sections.get(&b).is_some_and(|s| s.iter().any(|(&from, s)| (from..s.end).contains(&i)));
+        if section || self.rq.skipped_blocks.contains(&b) || self.rq.by_header.contains_key(&b) {
+            return None;
+        }
+        let logic = matches!(
+            inst.name(),
+            "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32" | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32"
+        );
+        if !logic || inst.write(Reg::S(EXEC)).is_some() || !self.balloting.insert(lo) {
+            return None;
+        }
+        // SCC stays what the refusal left: as a mask's it is "some lane is set".
+        let scc = inst.write(Reg::Scc).map(|s| (s, self.vals.get(&s).copied()));
+        let (cur, cur_ir, number) = (self.cur, self.cur_ir, self.number.replace(lo));
+        (self.cur, self.cur_ir) = (at, b);
+        let done = self.sop(inst);
+        (self.cur, self.cur_ir, self.number) = (cur, cur_ir, number);
+        self.balloting.remove(&lo);
+        match scc {
+            Some((s, Some(was))) => drop(self.vals.insert(s, was)),
+            Some((s, None)) => drop(self.vals.remove(&s)),
+            None => {}
+        }
+        match (done, self.vals.get(&lo)) {
+            (Ok(()), Some(&Val::I32(x))) => Some(x),
+            _ => None,
+        }
+    }
+
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -4394,6 +4449,9 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
+            if !high && let Some(x) = self.mask_number(lo) {
+                return Ok(x);
+            }
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -6869,7 +6927,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) && self.number != lo {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -14091,6 +14149,7 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
+        self.filling = true;
         // Lane-mask joins first (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
