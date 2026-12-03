@@ -2599,6 +2599,58 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// For the log: of the texture blocks under a quarter full (`crate::pool`), the host copies
+/// in them the sweep could let go now ([`let_go_idle`]'s test, idle 5 s and held by their
+/// title texture alone) and those held by a slot or a list, each as (copies, bytes); and
+/// the blocks that hold only the former. A block goes back to the card only when it is
+/// empty: this says whether letting go would empty the ones that hold little.
+///
+/// 2026-12-03, past the opening with ray tracing off: 7 to 14 blocks under a quarter full
+/// held 11 to 67 MB of textures in 450 to 900 MB of the card, every one of them held (the
+/// sweep could let go 0 to 1 MB). A drain that let go of what slot eviction may take there
+/// found 9,422 idle copies over 30 passes and might take 44: the rest are shown by slots
+/// shaders pick by index. Emptying those blocks needs the textures moved, not let go.
+///
+/// Diagnostics builds only: it walks every title texture under the table's lock, which the
+/// sweep takes before each submission. A copy whose lock is held (being made) is passed by.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn sparse_block_census() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let holds = crate::pool::holds();
+    let sparse = |i: usize| holds.get(i).copied().flatten().is_some_and(|h| h > 0 && h * 4 < crate::pool::TEXTURE_BLOCK);
+    let mut held_in = vec![false; holds.len()];
+    let mut c = [0u64; 5];
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`: a texture leaves the table before it is freed,
+        // under the lock held here.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let Some(block) = crate::pool::block_of(&host.texture).filter(|&b| sparse(b)) else { continue };
+        let used = r.host.used.load(Relaxed);
+        let idle = used != 0
+            && !crate::texture::host_wrote(at)
+            && crate::host::long_ago(used, 5_000, 4)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        if idle {
+            c[0] += 1;
+            c[1] += host.bytes;
+        } else {
+            c[2] += 1;
+            c[3] += host.bytes;
+            held_in[block] = true;
+        }
+    }
+    drop(all);
+    c[4] = (0..holds.len()).filter(|&i| sparse(i) && !held_in[i]).count() as u64;
+    c
+}
+
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 06 and 07 and the slot eviction of their base.
 

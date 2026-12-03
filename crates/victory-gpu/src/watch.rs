@@ -538,15 +538,118 @@ pub(crate) fn once() -> bool {
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
+/// refresh) as [`ask_ahead`] does, guards `guarded` (those of its copies in
+/// guarded view memory, [`guard_rest`]), and lets that asking stand until
 /// [`ask_once_end`].
-pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+pub(crate) fn ask_once(ranges: &[(usize, usize)], guarded: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
+    guard_rest(guarded);
+}
+
+/// Whether a submission's one asking guards the ranges of its copies in
+/// guarded view memory on the submitting thread, before its refreshes
+/// (`VICTORY_GUARD_AHEAD=1`; off by default: each refresh guards its own
+/// range, on the thread that refreshes it).
+///
+/// Each guarding takes the guards' lock, and a submission's refreshes run on
+/// eight threads: in the slowest frames those threads spent 69 to 212 ms
+/// waiting for that lock, against 6 to 11 ms changing protections and 2 to
+/// 7 ms asking the kernel (runs prof-3 and prof-4, 2026-12-03). Guarded on
+/// one thread, the refreshes answer from the journal, as for memory the
+/// kernel watches.
+///
+/// Why it is off: in three runs each way (ga-new and ga-old, 2026-12-03) it
+/// took the copies' asking in the slowest 1% of frames from 154-193 ms of
+/// thread time to 8-16 ms, and their copying from 38-44 ms to 23-26 ms, past
+/// the scene change; the frames themselves were no faster (1% low 7.7-8.3 fps
+/// either way, 0.1% low 3.0-3.9 against 3.8), and the longest were longer
+/// (408-564 ms against 299-364). The copies were not what held those frames.
+fn guard_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// [`ask_once`] after its [`ask_rest`]: guards `ranges` (view memory) as
+/// [`writes`] would, all of them under one hold, notes what was written in
+/// the journal under an asking of its own, and adds them to the asking that
+/// stands. Ranges known clean by their bits ([`published`]) are left: their
+/// `writes` costs nothing. So are those that are not view memory: `writes`
+/// then says so to the copy, as before.
+fn guard_rest(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !guard_ahead() || !light() {
+        return;
+    }
+    // As `writes` does before guarding, a lazy view is made real first (it is
+    // none to Windows yet), and as there, before any range is held: making
+    // it real takes the runtime's locks.
+    if soft().is_none() {
+        for &(start, end) in ranges {
+            if start < end && !published(start, end) {
+                materialize(start, end - start);
+            }
+        }
+    }
+    let _all = Asking::hold_all();
+    // (Read once: the ranges asked ahead do not change while all is held.)
+    let ahead = journal().ahead.clone();
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    let mut found: Vec<usize> = Vec::new();
+    for &(start, end) in ranges {
+        if start >= end || published(start, end) {
+            continue;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if ahead.iter().chain(&asked).any(|&(a, b)| a <= first && last <= b) {
+            continue;
+        }
+        let guarding = std::time::Instant::now();
+        let written = guard(first * PAGE, last * PAGE);
+        crate::shadow::REFRESH_SPLIT[7].fetch_add(guarding.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let Some(written) = written else {
+            continue;
+        };
+        found.extend(written);
+        asked.push((first, last));
+    }
+    if asked.is_empty() {
+        return;
+    }
+    // Ranges that meet or overlap as one: `writes` looks through the list at
+    // every refresh. (Only those that meet: a gap between them was not
+    // guarded.)
+    asked.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(asked.len());
+    for (a, b) in asked {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let asked = merged;
+    {
+        let mut j = journal_mut();
+        // An asking of its own, which the whole asking now stands under (as in
+        // `ask_rest`): what the kernel found before it is older still.
+        let now = next_asking();
+        j.ahead_asked = now;
+        for &page in &found {
+            j.note(page, WHOLE, now);
+        }
+        j.ahead.extend(asked);
+        j.kept = true;
+    }
+    // Noted: what the guards made clean is known by its bits from now on
+    // (the ranges are still held, as in `writes`).
+    if !found.is_empty() {
+        found.sort_unstable();
+        found.dedup();
+        publish(&found);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -697,23 +800,31 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
+    let split = |i: usize, since: std::time::Instant| {
+        crate::shadow::REFRESH_SPLIT[i].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    };
+    let holding = std::time::Instant::now();
     let _range = Asking::hold(first, last);
+    split(5, holding);
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let kernel = std::time::Instant::now();
+    let watched = if refused { None } else { kernel_written(first, last) };
+    split(6, kernel);
+    let pages = match watched {
         Some(pages) => pages,
         None => {
             guards_asked = true;
             if !guarded {
                 return None;
             }
-            #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            split(7, guarding);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1485,11 +1596,12 @@ pub(crate) fn asks() -> [u64; 13] {
 
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
+    let waited = started.elapsed();
+    crate::shadow::REFRESH_SPLIT[9].fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
+    tally(7, waited.as_nanos() as u64);
     g
 }
 
@@ -1999,8 +2111,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
-    if !known && !is_view(start, end) {
-        return None;
+    if !known {
+        let asking = std::time::Instant::now();
+        let view = is_view(start, end);
+        crate::shadow::REFRESH_SPLIT[10].fetch_add(asking.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !view {
+            return None;
+        }
     }
     install();
     // The holes that an ordinary commit may have filled, with no word of the
@@ -2019,6 +2136,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
+    let holes = std::time::Instant::now();
+    let _holes = Elapsed(holes, 11);
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
@@ -2032,6 +2151,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
+    drop(_holes);
     let rest = rest();
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
@@ -2102,6 +2222,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// Adds the time since `.0` to `crate::shadow::REFRESH_SPLIT[.1]` when dropped.
+struct Elapsed(std::time::Instant, usize);
+
+impl Drop for Elapsed {
+    fn drop(&mut self) {
+        crate::shadow::REFRESH_SPLIT[self.1].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -2155,8 +2284,10 @@ fn is_view(start: usize, end: usize) -> bool {
 fn protect(g: &mut Guards, from: usize, to: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+    let started = std::time::Instant::now();
     protect_here(g, from, to);
     cover(g, from, to);
+    crate::shadow::REFRESH_SPLIT[8].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Views of one page past which its views are not guarded together.

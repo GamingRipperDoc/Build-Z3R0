@@ -6758,13 +6758,14 @@ impl Host {
         runs: &[&HostList],
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
+        guarded: &[(usize, usize)],
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
-                crate::watch::ask_once(ranges);
+                crate::watch::ask_once(ranges, guarded);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -6774,7 +6775,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
-        crate::watch::ask_once(ranges);
+        crate::watch::ask_once(ranges, guarded);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -6945,12 +6946,14 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
+            let Batch { spans, ranges, guarded, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            guarded.clear();
+            guarded.extend(spans.iter().filter(|s| s.0.guarded_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
+            crate::watch::ask_once(&batch.ranges, &batch.guarded);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -6966,7 +6969,7 @@ impl Host {
             let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
+                self.settle_stale(&mut submitted, runs, stale, &batch.ranges, &batch.guarded);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
@@ -9562,6 +9565,10 @@ struct Batch {
     /// Room for the submission's one asking's ranges, and for
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
+    /// The same for copies in guarded view memory, which the kernel would
+    /// refuse: guarded on the submitting thread at that asking
+    /// ([`crate::watch::ask_once`]).
+    guarded: Vec<(usize, usize)>,
     touches: Vec<Touch>,
 }
 
@@ -10501,6 +10508,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
     if let Some(soft) = crate::watch::soft() {
+        let _timed = TimedRead { started: std::time::Instant::now(), len };
         let mut done = 0;
         while done < len {
             let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
@@ -10521,8 +10529,28 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
+    let started = std::time::Instant::now();
     crate::watch::materialize(src as usize, len);
+    READ_SPLIT[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     read_plain(src, dst, len)
+}
+
+/// Reads of title memory for copies, since the start: through the runtime's books
+/// (`VICTORY_SOFT_VIEWS`: us, bytes), and making lazily mapped title memory real first
+/// otherwise (us). Read per frame with `VICTORY_FRAME_TIMES`.
+pub(crate) static READ_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counts a read through the runtime's books when it ends, whichever way it returns.
+struct TimedRead {
+    started: std::time::Instant,
+    len: usize,
+}
+
+impl Drop for TimedRead {
+    fn drop(&mut self) {
+        READ_SPLIT[0].fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        READ_SPLIT[1].fetch_add(self.len as u64, Ordering::Relaxed);
+    }
 }
 
 /// [`read`] of memory the host has mapped, or has not.
@@ -10793,6 +10821,141 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// Frame times (VICTORY_FRAME_TIMES=<file>): each time between presents written as a line
+    /// "ms since the first present,us", for the 1% and 0.1% lows a mean per line hides.
+    times: Option<FrameTimes>,
+}
+
+/// The file frame times go to, the first and the last present, and the counters a frame's time
+/// is split by as they stood at the last present.
+struct FrameTimes {
+    out: std::io::BufWriter<std::fs::File>,
+    first: std::time::Instant,
+    last: std::time::Instant,
+    counted: [u64; FrameTimes::SPLIT],
+}
+
+impl FrameTimes {
+    /// The counters a frame is split by: preparing submissions and waiting for the card (us),
+    /// title memory copies (us, bytes), texture refreshes (us) and copying back (us).
+    const SPLIT: usize = 21;
+    /// A frame this long or longer (us) is also told in the log, to match it with what was
+    /// going on.
+    const LONG_US: u128 = 100_000;
+    /// The first counters of [`FrameTimes::counters`], which the frame line sets back to zero.
+    const LINE_RESETS: usize = 6;
+
+    fn open() -> Option<Self> {
+        use std::io::Write as _;
+        let path = std::env::var_os("VICTORY_FRAME_TIMES").filter(|p| !p.is_empty())?;
+        match std::fs::File::create(&path) {
+            Ok(file) => {
+                let now = std::time::Instant::now();
+                let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
+                let _ = writeln!(
+                    out,
+                    "# ms,us,preparing_us,card_wait_us,copies_us,copies_kb,textures_us,copy_back_us,\
+                     asking_us,stale_us,stale_kb,whole_us,whole_kb,soft_read_us,soft_read_kb,materialize_us,\
+                     hold_wait_us,kernel_watch_us,guards_us,protect_us,guard_lock_us,is_view_us,holes_us"
+                );
+                Some(FrameTimes { out, first: now, last: now, counted: Self::counters() })
+            }
+            Err(e) => {
+                tracing::warn!("frame times not written (VICTORY_FRAME_TIMES): {e}");
+                None
+            }
+        }
+    }
+
+    fn counters() -> [u64; Self::SPLIT] {
+        let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        [
+            load(&SUBMISSION_US[0]),
+            load(&SUBMISSION_US[1]),
+            load(&PREPARING[0]),
+            load(&PREPARING[1]),
+            load(&PREPARING[2]),
+            load(&COPY_BACK[0]),
+            load(&crate::shadow::REFRESH_SPLIT[0]),
+            load(&crate::shadow::REFRESH_SPLIT[1]),
+            load(&crate::shadow::REFRESH_SPLIT[2]),
+            load(&crate::shadow::REFRESH_SPLIT[3]),
+            load(&crate::shadow::REFRESH_SPLIT[4]),
+            load(&READ_SPLIT[0]),
+            load(&READ_SPLIT[1]),
+            load(&READ_SPLIT[2]),
+            load(&crate::shadow::REFRESH_SPLIT[5]),
+            load(&crate::shadow::REFRESH_SPLIT[6]),
+            load(&crate::shadow::REFRESH_SPLIT[7]),
+            load(&crate::shadow::REFRESH_SPLIT[8]),
+            load(&crate::shadow::REFRESH_SPLIT[9]),
+            load(&crate::shadow::REFRESH_SPLIT[10]),
+            load(&crate::shadow::REFRESH_SPLIT[11]),
+        ]
+    }
+
+    /// Notes a present; with `line` (the frame line comes next, and sets the counters it shows
+    /// back to zero) the buffer goes to the file.
+    fn presented(&mut self, line: bool) {
+        use std::io::Write as _;
+        let now = std::time::Instant::now();
+        let at = now.duration_since(self.first).as_millis();
+        let us = now.duration_since(self.last).as_micros();
+        self.last = now;
+        let counted = Self::counters();
+        let split: [u64; Self::SPLIT] = std::array::from_fn(|i| counted[i].saturating_sub(self.counted[i]));
+        self.counted = counted;
+        if line {
+            // The frame line that follows sets those it shows (the first six) back to zero.
+            self.counted[..Self::LINE_RESETS].fill(0);
+        }
+        let [prep, card, copy_us, copy_bytes, texture_us, back, asking, stale_us, stale_bytes, whole_us, whole_bytes, soft_us, soft_bytes, real_us, hold, kernel, guards, protect, guard_lock, is_view, holes] =
+            split;
+        let copy_kb = copy_bytes >> 10;
+        let _ = writeln!(
+            self.out,
+            "{at},{us},{prep},{card},{copy_us},{copy_kb},{texture_us},{back},{asking},{stale_us},{},{whole_us},{},{soft_us},{},{real_us},{hold},{kernel},{guards},{protect},{guard_lock},{is_view},{holes}",
+            stale_bytes >> 10,
+            whole_bytes >> 10,
+            soft_bytes >> 10
+        );
+        if us >= Self::LONG_US {
+            tracing::info!(
+                "a long frame (VICTORY_FRAME_TIMES): {:.0} ms between presents; in it {:.1} ms preparing submissions \
+                 (title memory copies {:.1} ms, {:.1} MB; texture refreshes {:.1} ms), {:.1} ms waiting for the card, \
+                 {:.1} ms copying back; the copies' refreshes, summed over threads: {:.1} ms asking what was written, \
+                 {:.1} ms copying pages written ({:.1} MB), {:.1} ms copying ranges whole ({:.1} MB); reads through \
+                 the runtime's books {:.1} ms ({:.1} MB), {:.1} ms making title memory real; of the asking {:.1} ms waiting for another thread's asking, {:.1} ms \
+                 the kernel's write watch, {:.1} ms the guards ({:.1} ms of it protection changes); {:.1} ms waiting for the guards' lock, \
+                 {:.1} ms asking whether ranges are views, {:.1} ms about their holes",
+                us as f64 / 1e3,
+                prep as f64 / 1e3,
+                copy_us as f64 / 1e3,
+                (copy_kb as f64) / 1024.0,
+                texture_us as f64 / 1e3,
+                card as f64 / 1e3,
+                back as f64 / 1e3,
+                asking as f64 / 1e3,
+                stale_us as f64 / 1e3,
+                stale_bytes as f64 / 1e6,
+                whole_us as f64 / 1e3,
+                whole_bytes as f64 / 1e6,
+                soft_us as f64 / 1e3,
+                soft_bytes as f64 / 1e6,
+                real_us as f64 / 1e3,
+                hold as f64 / 1e3,
+                kernel as f64 / 1e3,
+                guards as f64 / 1e3,
+                protect as f64 / 1e3,
+                guard_lock as f64 / 1e3,
+                is_view as f64 / 1e3,
+                holes as f64 / 1e3
+            );
+        }
+        if line {
+            let _ = self.out.flush();
+        }
+    }
 }
 
 impl Meter {
@@ -10806,6 +10969,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            times: FrameTimes::open(),
         }
     }
 
@@ -10825,6 +10989,11 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        let elapsed = self.since.elapsed();
+        let due = elapsed >= std::time::Duration::from_secs(1);
+        if let Some(times) = &mut self.times {
+            times.presented(due);
+        }
         // Diagnostics (remove at cleanup): frame pacing, the time between presents, for hitches the
         // frame line's mean hides (streaming while the camera moves).
         #[cfg(feature = "diagnostics")]
@@ -10842,8 +11011,7 @@ impl Meter {
                 PACING[6].fetch_add(if us >= 100_000 { us } else { 0 }, Ordering::Relaxed);
             }
         }
-        let elapsed = self.since.elapsed();
-        if elapsed < std::time::Duration::from_secs(1) {
+        if !due {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -11044,6 +11212,23 @@ impl Meter {
                         used + 64 + buffers + to_come,
                         if block_room != 0 { "one may be made" } else { "none is made, textures take the free pieces" },
                     );
+                    tracing::info!(
+                        "texture blocks at the lowest residency priority now (VICTORY_RESIDENCY_PRIORITY): {} of {n}; \
+                         changes of a block's priority since the start: {}",
+                        crate::pool::LOWEST.load(Ordering::Relaxed),
+                        crate::pool::PRIORITIZED.load(Ordering::Relaxed),
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    if q0 > 0 {
+                        let [idle, idle_b, held, held_b, freeable] = crate::resource::sparse_block_census();
+                        tracing::info!(
+                            "texture blocks under a quarter full (empty ones too: {q0}): they hold {idle} copies the sweep \
+                             could let go now ({} MB) and {held} held by a slot or a list ({} MB); {freeable} of those \
+                             holding something hold none of the latter",
+                            idle_b >> 20,
+                            held_b >> 20,
+                        );
+                    }
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
@@ -12522,7 +12707,7 @@ mod refresh_tests {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
-        crate::watch::ask_once(&asked);
+        crate::watch::ask_once(&asked, &[]);
         let mut batch = Batch::default();
         for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
             for (shadow, at, len) in part {
@@ -12901,7 +13086,7 @@ mod refresh_tests {
                 // if a submission of another test ended it.)
                 let mut known = false;
                 for _ in 0..100 {
-                    crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
+                    crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)], &[]);
                     known = copy.nothing_new(at, len);
                     if known || !expected {
                         break;

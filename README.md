@@ -426,6 +426,37 @@ What these runs do not show:
   measured.
 - Four runs are too few to say how often the drawing faults appear.
 
+### Frame times and the 1% and 0.1% lows
+
+Measured on 3 December 2026, release build, 2560x1440, ray tracing off unless
+said, runs of 450 seconds from a test save, every frame's time written down
+(`VICTORY_FRAME_TIMES`). "1% low" is the frame rate at the slowest 1% of
+frames, "0.1% low" at the slowest 0.1%.
+
+| Stretch | Mean | 1% low | 0.1% low | Longest frame |
+|---|---|---|---|---|
+| The opening (20-300 s) | 36-41 fps | 14-15 fps | 7-9 fps | 2.1-2.5 s (loading) |
+| Past the scene change (300 s on) | 24-27 fps | 6-9 fps | 3-4 fps | 0.3-1.4 s |
+
+What was tried, three runs each way:
+
+- **The frame-rate cap at 30** (the F1 menu's FRAME RATE CAP) cost the
+  opening a quarter of its frame rate (27 fps) with no better lows, and only
+  trimmed the longest frames past the scene change. Not a fix.
+- **Residency priorities** (texture blocks that hold little at Windows'
+  lowest; `VICTORY_RESIDENCY_PRIORITY=0` turns them off), with hardware ray
+  tracing on: past the scene change 19.3-19.6 fps against 14.3-14.5, frames
+  of 100 ms or more 155-166 against 262-264, the longest about 1 s against
+  1.6-4.7 s; the opening the same. Two complete runs each way. On by default.
+- **Where the slowest frames go:** preparing submissions on the CPU, 45-77 ms
+  of a 110-250 ms frame, of which copying title memory up to the card 100-160
+  MB at a time; the card's own wait 5-12 ms. Of the copies, most was the
+  refresh threads waiting for the guards' lock. Guarding on one thread ahead
+  of them (`VICTORY_GUARD_AHEAD=1`) cut that waiting to a tenth, and the
+  frames were no faster, the longest a little longer: off by default. What
+  else those frames spend their time on is not known yet; it lies outside
+  the copies.
+
 ### Ray tracing: a long session and what it costs
 
 Measured on 29 November 2026, release build, 2560x1440, shader cache filled.
@@ -1001,6 +1032,14 @@ your PC.
 - **Check the draws a frame** in the log's frame-rate line before you
   compare two runs: if they differ much, the runs did not show the same
   scene.
+- **For lows, not means,** set `VICTORY_FRAME_TIMES=<file>`: every frame
+  goes into that file as one line, its time and what it went on (preparing
+  submissions, copies of title memory, waiting for the card, copying back,
+  and the copies' refreshes split further). A frame of 100 ms or more is also
+  told in the log. The log's own lines are means over a second or more and
+  hide the hitches.
+- **A freshly put-back test save needs a settling run** of about 100 seconds
+  first: a run started straight on it may never leave the first screen.
 
 ## Credits
 

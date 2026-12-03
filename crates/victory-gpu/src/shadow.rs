@@ -24,6 +24,15 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Where refreshes of copies spend their time, summed over the threads, since the start (us,
+/// bytes): asking the write watch or the guards what was written, copying the pages written
+/// (and how many bytes), copying ranges whole as nothing tells what was written (and how
+/// many bytes); of the asking ([`crate::watch::writes`]), waiting for another thread asking
+/// about the same pages, the kernel's write watch, the guards, and of these the protection
+/// changes (us); waiting for the guards' lock (all its takers), asking Windows whether a range is
+/// view memory, and about the holes in it (us). Read per frame with `VICTORY_FRAME_TIMES`.
+pub(crate) static REFRESH_SPLIT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -3462,6 +3471,13 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether a submission guards the copy's ranges ahead, on its own thread
+    /// ([`crate::watch::ask_once`]): view memory, guarded, that the kernel is
+    /// not asked about ([`Shadow::asked_ahead`]).
+    pub(crate) fn guarded_ahead(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -4375,11 +4391,17 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            REFRESH_SPLIT[0].fetch_add(asking.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let copying = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
+                REFRESH_SPLIT[1].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+                REFRESH_SPLIT[2].fetch_add(copied as u64, Ordering::Relaxed);
                 self.refresh_check(from, to);
                 self.verify(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4394,11 +4416,13 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        let us = started.elapsed().as_micros() as u64;
+        REFRESH_SPLIT[3].fetch_add(us, Ordering::Relaxed);
+        REFRESH_SPLIT[4].fetch_add((to - from) as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        crate::copystat::whole(from, to - from, us);
         to - from
     }
 

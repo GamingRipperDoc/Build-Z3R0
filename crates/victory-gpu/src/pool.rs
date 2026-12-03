@@ -48,9 +48,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
-    }
+    let changed = match TEXTURES.try_lock() {
+        Ok(mut pool) => {
+            pool.reclaim(tick, limit, true);
+            prioritize(&mut pool)
+        }
+        Err(_) => Vec::new(),
+    };
+    set_priorities(changed);
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -62,6 +67,85 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, staging_limit, true);
     }
 }
+
+/// Whether blocks of textures are given a residency priority ([`prioritize`];
+/// `VICTORY_RESIDENCY_PRIORITY=0`: not, all memory is the system's normal priority).
+fn priorities_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// The residency priority a block of textures that holds `holds` bytes is given, having
+/// `now` (0: none given yet, the system's normal one): the lowest for one that holds
+/// something and under a quarter of a block, until it holds three eighths again (a block
+/// about the line does not change every second); the system's normal one otherwise, as
+/// everything else the layer makes has. An empty block is normal: the next textures go there.
+fn block_priority(holds: u64, now: i32) -> D3D12_RESIDENCY_PRIORITY {
+    let low = now == D3D12_RESIDENCY_PRIORITY_MINIMUM.0;
+    let under = if low { holds * 8 < 3 * BLOCK } else { holds * 4 < BLOCK };
+    if holds > 0 && under { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_NORMAL }
+}
+
+/// Gives each block of textures [`block_priority`]: the blocks whose priority changes, under
+/// the pool's lock; the system is told after it is let go (it may take a while when the card
+/// is over its budget, and textures are made and given back under that lock). Asked once a
+/// second ([`room`]). A refusal turns it off for good.
+///
+/// Over its budget the system moves memory of ours out of the card into the PC's, as it
+/// sees fit unless told what matters. 2026-12-02, an RX 9070 XT with hardware ray tracing:
+/// three runs past the opening stood 0.5 to 1.3 GB over the budget alike; in two a frame
+/// took the card 0 to 4 ms, in the third 30 to 53 ms. The blocks of textures that hold
+/// little (7 to 14 under a quarter full, 450 to 900 MB of the card for 11 to 67 MB of
+/// textures) are the cheapest memory there is to lose. The other blocks hold the textures
+/// on screen and stay as normal as the rest.
+fn prioritize(pool: &mut Pool<ID3D12Heap>) -> Vec<(ID3D12Pageable, D3D12_RESIDENCY_PRIORITY)> {
+    if !priorities_on() || PRIORITY_OFF.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for block in pool.blocks.iter_mut().flatten() {
+        let want = block_priority(BLOCK.saturating_sub(block.room), block.priority);
+        // (Never given one: normal, as it was made.)
+        if block.priority == want.0 || block.priority == 0 && want == D3D12_RESIDENCY_PRIORITY_NORMAL {
+            continue;
+        }
+        let Ok(heap) = block.memory.cast::<ID3D12Pageable>() else { continue };
+        block.priority = want.0;
+        changed.push((heap, want));
+    }
+    LOWEST.store(
+        pool.blocks.iter().flatten().filter(|b| b.priority == D3D12_RESIDENCY_PRIORITY_MINIMUM.0).count() as u64,
+        Ordering::Relaxed,
+    );
+    changed
+}
+
+/// Tells the system the priorities [`prioritize`] chose (the pool's lock let go).
+fn set_priorities(changed: Vec<(ID3D12Pageable, D3D12_RESIDENCY_PRIORITY)>) {
+    if changed.is_empty() {
+        return;
+    }
+    let Some(device) = crate::host::host_made().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+        return;
+    };
+    let (objects, priorities): (Vec<Option<ID3D12Pageable>>, Vec<D3D12_RESIDENCY_PRIORITY>) =
+        changed.into_iter().map(|(heap, p)| (Some(heap), p)).unzip();
+    // SAFETY: live heaps of the device's (held here), one priority each.
+    match unsafe { device.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) } {
+        Ok(()) => drop(PRIORITIZED.fetch_add(objects.len() as u64, Ordering::Relaxed)),
+        Err(e) => {
+            PRIORITY_OFF.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "residency priorities of texture blocks refused: none given from here on");
+        }
+    }
+}
+
+/// Since the start: changes of a block's priority the system was told of ([`set_priorities`]).
+pub(crate) static PRIORITIZED: AtomicU64 = AtomicU64::new(0);
+/// Blocks of textures at the lowest priority now.
+pub(crate) static LOWEST: AtomicU64 = AtomicU64::new(0);
+/// The system refused a priority: none are given any more.
+static PRIORITY_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -381,6 +465,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// The residency priority it was last given ([`prioritize`]; 0: none yet, the system's
+    /// normal one).
+    priority: i32,
 }
 
 struct Pool<B> {
@@ -531,7 +618,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] =
-            Some(Block { memory, free: Ranges::new(BLOCK), room: BLOCK, no_fit: None, used_to: 0, made, since: crate::host::now_ms() });
+            Some(Block { memory, free: Ranges::new(BLOCK), room: BLOCK, no_fit: None, used_to: 0, made, since: crate::host::now_ms(), priority: 0 });
         self.no_fit = None;
         i
     }
@@ -873,9 +960,41 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data a texture in a block holds its [`Reclaim`] under.
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// The block `texture`'s piece lies in, if it is a texture in a block. The caller keeps
+/// `texture` alive (the reference this takes is then never its last).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut object: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: the private data under `KEY` is the interface `give_back_with` set: the
+    // call writes its pointer with a reference taken, which is given back below (the
+    // texture holds another, so this one is never the last).
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())).ok()?;
+        if object.is_null() || size as usize != size_of::<*mut c_void>() {
+            return None;
+        }
+        let block = (*object.cast::<Reclaim>()).piece.block;
+        release(object);
+        Some(block)
+    }
+}
+
+/// The bytes each block of textures holds (by its index; `None`: no block there).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holds() -> Vec<Option<u64>> {
+    lock(&TEXTURES).blocks.iter().map(|b| b.as_ref().map(|b| BLOCK.saturating_sub(b.room))).collect()
+}
+
+/// Bytes of a block of textures.
+#[cfg(feature = "diagnostics")]
+pub(crate) const TEXTURE_BLOCK: u64 = BLOCK;
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1020,6 +1139,22 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn blocks_that_hold_little_go_lowest_and_come_back_at_three_eighths() {
+        let (min, normal) = (D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL);
+        // From none given (0) or normal: down under a quarter, if it holds anything.
+        assert_eq!(block_priority(1, 0), min);
+        assert_eq!(block_priority(BLOCK / 4 - 1, normal.0), min);
+        assert_eq!(block_priority(BLOCK / 4, normal.0), normal);
+        assert_eq!(block_priority(0, 0), normal, "an empty block takes the next textures");
+        // From the lowest: up only at three eighths.
+        assert_eq!(block_priority(BLOCK / 4 + 1, min.0), min);
+        assert_eq!(block_priority(3 * BLOCK / 8 - 1, min.0), min);
+        assert_eq!(block_priority(3 * BLOCK / 8, min.0), normal);
+        assert_eq!(block_priority(0, min.0), normal);
+        const { assert!(D3D12_RESIDENCY_PRIORITY_MINIMUM.0 < D3D12_RESIDENCY_PRIORITY_NORMAL.0) };
     }
 
     #[test]
