@@ -570,8 +570,18 @@ builder off).
   ray-tracing builder then reported 56 pieces of geometry it could not
   decode, the card's memory stood at 13,988 of 14,046 MB, and three seconds
   later the card was gone. The five other runs ended before that point and
-  show none of those messages. **So nothing is known to work past the
-  opening, and the switch stays off.**
+  show none of those messages.
+- **Past the opening it does not hold up on this card.** Two runs of 450
+  seconds went on into the next scene and kept the card, but the frame rate
+  fell from about 35 frames a second to between 5 and 15 and stayed there
+  (21 to 25 at the same place without ray tracing). The builder's counters
+  say why: in half a minute its structures on the card grow from about
+  300 MB to about 3,000 MB, with 1,300 MB more to update them, and it
+  builds more than 20,000 of them in two minutes while it lets others go
+  and builds them again. The card holds 12.5 to 14 GB before that moment
+  and 15.3 to 16.1 GB after, against a budget of about 14 GB.
+  `VICTORY_TEXTURE_ROOM_PERCENT=75` did not change it. **So the switch
+  stays off**: on a 16 GB card it needs a budget for its structures first.
 - **Not compared yet:** the picture against the title's own ray tracing
   frame for frame (the pictures we took of the same scene look alike in
   light and exposure, but are of different shots), and the hitches.
