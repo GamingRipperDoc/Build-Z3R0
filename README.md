@@ -515,8 +515,9 @@ and of the tree under it,
 [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
 was ported onto this one. [PROVENANCE.md](PROVENANCE.md) says whose work
 each piece is. Those trees were measured on GeForce cards under Windows 11.
-**Here everything below compiles and passes the lints; none of it has been
-run on the Radeon yet**, so none of the numbers are ours.
+**Here everything below compiles and passes the lints; only hardware ray
+tracing has been measured on the Radeon so far** (below the table), so the
+other numbers are not ours.
 
 | What | How it is switched | State here |
 |---|---|---|
@@ -540,6 +541,40 @@ run on the Radeon yet**, so none of the numbers are ours.
 - **Not taken:** that fork's loader hooks (they hold bytes of the title's
   executable), its lowering for cards with 32-lane waves (a Radeon has 64),
   its NaN guard and its early depth test for every program.
+
+#### Hardware ray tracing on the Radeon: first measurements
+
+On 2 December 2026 hardware ray tracing was run on the RX 9070 XT for the
+first time: six unattended runs of the opening at 1440p, without an
+upscaler or frame generation, with `VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`
+and `VICTORY_AMBIENT_SPECULAR=0` on the Series X profile (the title's own
+builder off).
+
+| | Heavy outdoor stretch | Light stretch |
+|---|---|---|
+| Hardware ray tracing, six runs | 40.1 to 42.3 ms a frame (average 40.9, 24 frames a second) | 25.8 to 27.8 ms (five runs) |
+| The title's own ray tracing, three runs | 64.0 to 71.2 ms (average 68.7, 15 frames a second) | 29.4 to 30.0 ms |
+| No ray tracing | about 38 ms | 26 to 27 ms |
+
+- **It traces on the card.** The log shows the title's structures built
+  there throughout a run (about 30,000 top-level builds and 100,000 refits
+  in five minutes) and about 900,000 lookups that found theirs against 209
+  that did not, all at the start.
+- **All 64 of the title's ray-tracing programs in our cache translate and
+  lift** (one did not; the fix is in `Lower::mask_number`), and with the
+  switch on every cached shader that holds a program translates.
+- **One run of the six lost the card** (`0x887A0006`, the card stopped
+  answering). That run got further than the others: in its last 20 seconds
+  it bound 54 pipelines for the first time (3 and 5 in the two runs beside
+  it), which reads as the next scene coming in. Within one second the
+  ray-tracing builder then reported 56 pieces of geometry it could not
+  decode, the card's memory stood at 13,988 of 14,046 MB, and three seconds
+  later the card was gone. The five other runs ended before that point and
+  show none of those messages. **So nothing is known to work past the
+  opening, and the switch stays off.**
+- **Not compared yet:** the picture against the title's own ray tracing
+  frame for frame (the pictures we took of the same scene look alike in
+  light and exposure, but are of different shots), and the hitches.
 
 ### Brought over from victory-memory-stack and VIctory-xmem: built, not measured yet
 
