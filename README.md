@@ -972,6 +972,15 @@ All of these are described under [What we measured](#what-we-measured).
 
 ### Test runs that repeat
 
+`scripts\test-run.ps1` does one such run unattended, with the points below
+taken care of where a script can: a test save and a cache folder of its
+own, the first screen passed by the scripted keys, pictures of the game
+window at the seconds asked for, the title ended after 325 seconds (before
+its first save of its own), and a line saying how it ended and where its
+log is. `-Precache` fills the caches instead. Its pictures go to
+`target\test-runs`, which git ignores: they show the title, so keep them on
+your PC.
+
 - **Keep tests away from your own save.** The title's save decides which
   scene a start shows, and a test run moves it. Set `VICTORY_DATA_DIR` to a
   folder of its own before you start the launcher; it passes that on. A
