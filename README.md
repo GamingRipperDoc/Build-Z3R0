@@ -580,8 +580,23 @@ builder off).
   builds more than 20,000 of them in two minutes while it lets others go
   and builds them again. The card holds 12.5 to 14 GB before that moment
   and 15.3 to 16.1 GB after, against a budget of about 14 GB.
-  `VICTORY_TEXTURE_ROOM_PERCENT=75` did not change it. **So the switch
-  stays off**: on a 16 GB card it needs a budget for its structures first.
+  `VICTORY_TEXTURE_ROOM_PERCENT=75` did not change it.
+- **The card losses were the builder freeing structures still in use.** A
+  diagnostics run's report put the card's fault inside a freed ray-tracing
+  structure: a structure let go (unused for a while, outgrown, or with the
+  title's memory) was freed while a scene structure built before it could
+  still point at it. 4 of 7 runs that got that far lost the card. Now each
+  scene structure holds what its last build could point at until its next
+  build reaches the card (`tlas_named` in `hwrt.rs`), and the structures may
+  take `VICTORY_HW_RT_BUDGET_MB` (768 by default, `0` for no limit) before
+  those unused longest are let go early. **Three runs of 450 seconds since:
+  no card lost.** The structures stay at 750 to 1,000 MB where they reached
+  3,000. In two of the three the frame rate came back to 21 to 32 frames a
+  second after the scene change (about what it is there without ray
+  tracing); in one it stayed at 6 to 15, with the card's memory still 0.5 to
+  1.3 GB over its budget. **So the switch stays off** until the rest of the
+  card's memory is held to a line as well, and until it has run longer than
+  seven and a half minutes.
 - **Not compared yet:** the picture against the title's own ray tracing
   frame for frame (the pictures we took of the same scene look alike in
   light and exposure, but are of different shots), and the hitches.

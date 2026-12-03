@@ -12,7 +12,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -829,11 +829,26 @@ struct HostAs {
     /// them. Kept until its next build is recorded, then held by that list until
     /// it has run (so no trace walks into a freed BLAS).
     graveyard: Mutex<Vec<Arc<HostAs>>>,
+    /// The addresses `as_map` holds it under: more than one (a copy,
+    /// [`HwRtManager::execute_copy`]) and it is never built or refitted in place, nor
+    /// let go for the budget. (Not the count of its holders: the BLAS a TLAS's last
+    /// build named hold it too, `tlas_named`.)
+    aliases: AtomicU32,
 }
 
 impl HostAs {
     fn stamp(&self) {
         self.seen_ms.fetch_max(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Under another address too ([`HostAs::aliases`]).
+    fn shared(&self) -> bool {
+        self.aliases.load(Ordering::Relaxed) > 1
+    }
+
+    /// Taken out of `as_map` under one of its addresses.
+    fn unmapped(&self) {
+        let _ = self.aliases.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
     }
 }
 
@@ -855,6 +870,46 @@ fn idle_ms() -> u64 {
             .unwrap_or(30)
             .saturating_mul(1000)
     })
+}
+
+/// What the BLAS on the card may take together before those no sampled TLAS named
+/// for longest are let go ahead of [`idle_ms`] (their builds kept, as there):
+/// `VICTORY_HW_RT_BUDGET_MB`, default 768, 0: no limit.
+///
+/// 2026-12-02, an RX 9070 XT (16 GB): where the opening gives way to the open
+/// world the title builds some 10,000 BLAS in half a minute and names a part of
+/// them. With [`idle_ms`] alone they stood at 3,000 MB, the card 2 GB over its
+/// budget, and a frame's time on the card went from 3 ms to 30-58 ms; let go
+/// after a second unnamed they stood at 300 MB and it stayed at 3 ms.
+fn budget_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| budget_of(std::env::var("VICTORY_HW_RT_BUDGET_MB").ok().as_deref()))
+}
+
+/// [`budget_bytes`] of the variable's value.
+fn budget_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(768).saturating_mul(1 << 20)
+}
+
+/// A BLAS a sampled TLAS named this lately is not let go for the budget: a TLAS
+/// is sampled every [`SAMPLE_EVERY_MS`] and read [`SAMPLE_READ_AFTER_MS`] later,
+/// so what a scene names now was seen well within this.
+const BUDGET_FLOOR_MS: u64 = 1_500;
+
+/// The BLAS to let go for the budget: of `ours` (last seen, bytes, address: the
+/// ones we may let go) those seen longest ago, until the `live` bytes are within
+/// `budget`, and none seen at or after `seen_before`.
+fn over_budget(mut ours: Vec<(u64, u64, u64)>, mut live: u64, budget: u64, seen_before: u64) -> Vec<u64> {
+    let mut gone = Vec::new();
+    ours.sort_unstable();
+    for (seen, bytes, va) in ours {
+        if live <= budget || seen >= seen_before {
+            break;
+        }
+        live = live.saturating_sub(bytes);
+        gone.push(va);
+    }
+    gone
 }
 
 /// How often each TLAS (by its address) has its instances' BLAS addresses
@@ -933,6 +988,8 @@ struct CachedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
+    /// The structures `entries` names: what a TLAS built with this table may point at.
+    named: Arc<Vec<Arc<HostAs>>>,
 }
 
 struct DecodedIb {
@@ -977,6 +1034,18 @@ struct HwRtManager {
     /// The last full build (not an update) of every BLAS address, kept so a
     /// structure let go for being idle can be built again if a TLAS names it.
     recipes: Mutex<HashMap<u64, OwnedBuild>>,
+    /// By TLAS address: the BLAS its last build's table named ([`CachedBlasTable::named`]),
+    /// held until the table of its next build is filled. A BLAS let go (idle, over the
+    /// budget, outgrown, or with the title's buffer) is so freed only once no TLAS on the
+    /// card can still point at it: the swap happens while the submission that builds the
+    /// new TLAS is prepared, which already counts as started, so what is dropped there is
+    /// retired after it and every earlier one has run.
+    ///
+    /// 2026-12-02: without this, BLAS were freed while a TLAS built before still named
+    /// them (one built once and traced on, or one whose next build was not yet on the
+    /// card): page faults "inside freed hwrt structure" and the device lost (0x887A0006)
+    /// where the opening gives way to the open world, in 4 of 7 runs that got that far.
+    tlas_named: Mutex<BTreeMap<u64, Arc<Vec<Arc<HostAs>>>>>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -984,14 +1053,14 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us, 14: bytes let go with evictions,
 // 15: title buffer releases that held something of ours, 16: BLAS let go for
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
-// instances naming a structure we did not have
+// instances naming a structure we did not have, 20: BLAS let go for the budget
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -1024,6 +1093,17 @@ fn create_default_buffer(
             None,
             &mut res,
         )?;
+    }
+    // (Named for a removed device's fault report: `VICTORY_D3D12_DRED`.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(res) = &res {
+        let name = if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+            windows::core::w!("hwrt structure")
+        } else {
+            windows::core::w!("hwrt work buffer")
+        };
+        // SAFETY: a live resource and a constant string.
+        let _ = unsafe { res.SetName(name) };
     }
     res.ok_or_else(windows::core::Error::empty)
 }
@@ -1183,6 +1263,7 @@ impl HwRtManager {
             }),
             live: Mutex::new(Liveness::default()),
             recipes: Mutex::new(HashMap::new()),
+            tlas_named: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1257,6 +1338,7 @@ impl HwRtManager {
             num_descs: 0,
             seen_ms: AtomicU64::new(now_ms()),
             graveyard: Mutex::new(Vec::new()),
+            aliases: AtomicU32::new(1),
         }))
     }
 
@@ -1310,7 +1392,7 @@ impl HwRtManager {
 
     /// Allocates or reuses a `HostAs` buffer for `console_va`.
     /// Never overwrites a buffer shared with a compacted/cloned copy
-    /// (`Arc::strong_count > 1`).
+    /// ([`HostAs::aliases`]).
     #[allow(clippy::too_many_arguments)]
     fn alloc_or_reuse_as(
         &self,
@@ -1336,7 +1418,7 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && !existing.shared()
             {
                 existing.stamp();
                 return Some(existing.clone());
@@ -1370,11 +1452,15 @@ impl HwRtManager {
             num_descs,
             seen_ms: AtomicU64::new(now_ms()),
             graveyard: Mutex::new(Vec::new()),
+            aliases: AtomicU32::new(1),
         });
         let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone())
         };
+        if let Some(old) = &replaced {
+            old.unmapped();
+        }
         // A TLAS outgrown keeps what its last build may name until the new one's next build.
         if let Some(old) = replaced
             && old.kind == AsKind::Tlas
@@ -1394,7 +1480,8 @@ impl HwRtManager {
     /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
     /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`
     /// changes, then issues one sequential write-only `memcpy` into WC memory.
-    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) {
+    /// Gives the structures the table names (see [`HwRtManager::tlas_named`]).
+    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<Vec<Arc<HostAs>>> {
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         if cached.version != ver || cached.cap != cap || cached.entries.len() != cap as usize {
@@ -1404,6 +1491,7 @@ impl HwRtManager {
             let limit = (cap as usize * 3) / 4;
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut inserted = 0usize;
+            let mut named = Vec::with_capacity(map.len());
             for (&c_va, entry) in map.iter() {
                 if entry.kind != AsKind::Blas || c_va == 0 {
                     continue;
@@ -1416,6 +1504,7 @@ impl HwRtManager {
                     if cached.entries[slot][0] == 0 {
                         cached.entries[slot] = [c_va, entry.gpu_va];
                         inserted += 1;
+                        named.push(entry.clone());
                         break;
                     }
                     slot = (slot + 1) & mask;
@@ -1423,11 +1512,13 @@ impl HwRtManager {
             }
             cached.version = ver;
             cached.cap = cap;
+            cached.named = Arc::new(named);
         }
         // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
+        cached.named.clone()
     }
 
     /// Keeps the full builds among `builds` ([`HwRtManager::recipes`]); an update
@@ -1622,20 +1713,22 @@ impl HwRtManager {
     /// built lately; TLAS not built for [`STALE_TLAS_MS`] let their graveyard go.
     fn sweep(&self, now: u64) {
         let idle = idle_ms();
-        let may_evict = {
+        let budget = budget_bytes();
+        // (Both only while sampling works and has run as long as what it lets go was idle.)
+        let (may_evict, may_budget) = {
             let mut lv = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if now.saturating_sub(lv.last_sweep_ms) < 1000 {
                 return;
             }
             lv.last_sweep_ms = now;
-            idle > 0
-                && lv.first_ok_ms != 0
-                && now.saturating_sub(lv.first_ok_ms) >= idle
-                && now.saturating_sub(lv.last_ok_ms) <= 3000
+            let sampled = idle > 0 && lv.first_ok_ms != 0 && now.saturating_sub(lv.last_ok_ms) <= 3000;
+            let run = now.saturating_sub(lv.first_ok_ms);
+            (sampled && run >= idle, sampled && budget > 0 && run >= BUDGET_FLOOR_MS)
         };
         let cutoff = now.saturating_sub(idle);
         let mut gone: Vec<Arc<HostAs>> = Vec::new();
         let mut stale: Vec<Arc<HostAs>> = Vec::new();
+        let mut for_budget = 0;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if may_evict {
@@ -1645,6 +1738,29 @@ impl HwRtManager {
                     .map(|(&va, _)| va)
                     .collect();
                 gone.extend(keys.iter().filter_map(|va| map.remove(va)));
+            }
+            for e in &gone {
+                e.unmapped();
+            }
+            let idle_gone = gone.len();
+            if may_budget {
+                // What is left, and of it what letting go frees: not a buffer under two
+                // addresses (a copy) or held by a build under way.
+                let (mut buffers, mut live, mut ours) = (HashSet::new(), 0u64, Vec::new());
+                for (&va, e) in map.iter().filter(|(_, e)| e.kind == AsKind::Blas) {
+                    if buffers.insert(e.gpu_va) {
+                        live += e.size;
+                    }
+                    if !e.shared() {
+                        ours.push((e.seen_ms.load(Ordering::Relaxed), e.size, va));
+                    }
+                }
+                let picked = over_budget(ours, live, budget, now.saturating_sub(BUDGET_FLOOR_MS));
+                for_budget = picked.len();
+                gone.extend(picked.iter().filter_map(|va| map.remove(va)));
+                for e in &gone[idle_gone..] {
+                    e.unmapped();
+                }
             }
             for t in map.values() {
                 if t.kind != AsKind::Tlas {
@@ -1674,7 +1790,8 @@ impl HwRtManager {
         drop(ibs_gone);
         if !gone.is_empty() {
             self.as_map_version.fetch_add(1, Ordering::Release);
-            STATS[16].fetch_add(gone.len() as u64, Ordering::Relaxed);
+            STATS[16].fetch_add((gone.len() - for_budget) as u64, Ordering::Relaxed);
+            STATS[20].fetch_add(for_budget as u64, Ordering::Relaxed);
             let mut seen = HashSet::with_capacity(gone.len());
             let bytes: u64 = gone
                 .iter()
@@ -1960,7 +2077,7 @@ impl HwRtManager {
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
-                        if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
+                        if pb.dest_va == pb.source_va && !src_entry.shared() {
                             let a = src_entry.clone();
                             RefitPlan::Ready(a.clone(), a, uf, us)
                         } else if let Some(dst_entry) = map.get(&pb.dest_va)
@@ -1971,7 +2088,7 @@ impl HwRtManager {
                             && dst_entry.base_flags == src_entry.base_flags
                             && dst_entry.update_scratch == src_entry.update_scratch
                             && dst_entry.geom_keys == src_entry.geom_keys
-                            && Arc::strong_count(dst_entry) == 1
+                            && !dst_entry.shared()
                         {
                             RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
                         } else {
@@ -2571,6 +2688,9 @@ impl HwRtManager {
                 (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0;
 
             let n = b.num_descs;
+            // Set once the build is recorded: the table's step swaps what this TLAS
+            // names only then (`tlas_named`).
+            let built = Arc::new(AtomicBool::new(false));
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 {
@@ -2598,10 +2718,35 @@ impl HwRtManager {
                 let approx_blas = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
+                let tlas_va = b.dest_va;
+                let recorded = built.clone();
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
-                    mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    let named = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    // (A build that never made it into the list leaves the last one on the
+                    // card, and what that named held.)
+                    if !recorded.load(Ordering::Acquire) {
+                        STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        return;
+                    }
+                    // The TLAS there now (one the title let go of no longer is: what it
+                    // named goes here, not where it was let go, which may be before a
+                    // list that traces it has been submitted).
+                    let tlases: HashSet<u64> = {
+                        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+                        map.iter().filter(|(_, e)| e.kind == AsKind::Tlas).map(|(&va, _)| va).collect()
+                    };
+                    // What the last builds named is dropped after the lock: retired past
+                    // this submission (see `tlas_named`).
+                    let before = {
+                        let mut held = mgr.tlas_named.lock().unwrap_or_else(|e| e.into_inner());
+                        let gone: Vec<u64> = held.keys().copied().filter(|va| !tlases.contains(va)).collect();
+                        let mut before: Vec<_> = gone.iter().filter_map(|va| held.remove(va)).collect();
+                        before.extend(held.insert(tlas_va, named));
+                        before
+                    };
+                    drop(before);
                     STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }) else {
                     return;
@@ -2722,6 +2867,7 @@ impl HwRtManager {
                     },
                     None,
                 );
+                built.store(true, Ordering::Release);
                 if let Some(ref dst_inst_buf) = dst_inst_used {
                     let inst_to_uav = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -2815,6 +2961,23 @@ impl HwRtManager {
                     let ib_bytes: u64 = ibs.values().map(|ib| u64::from(ib.icount) * 2).sum();
                     (map.len(), bytes >> 20, update_bytes >> 20, ib_bytes >> 20)
                 };
+                // Bytes on the card of BLAS no longer ours that a TLAS's last build may
+                // still name (`tlas_named`).
+                let held_mb = {
+                    let in_map: HashSet<u64> = {
+                        let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                        map.values().map(|e| e.gpu_va).collect()
+                    };
+                    let held = self.tlas_named.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut seen = HashSet::new();
+                    let bytes: u64 = held
+                        .values()
+                        .flat_map(|named| named.iter())
+                        .filter(|e| !in_map.contains(&e.gpu_va) && seen.insert(e.gpu_va))
+                        .map(|e| e.size)
+                        .sum();
+                    bytes >> 20
+                };
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
@@ -2837,9 +3000,11 @@ impl HwRtManager {
                     live_mb,
                     live_update_mb,
                     ibs_mb,
+                    held_mb,
                     evicted_mb = STATS[14].load(Ordering::Relaxed) >> 20,
                     releases_evicting = STATS[15].load(Ordering::Relaxed),
                     idle_evictions = STATS[16].load(Ordering::Relaxed),
+                    budget_evictions = STATS[20].load(Ordering::Relaxed),
                     rebuilt = STATS[17].load(Ordering::Relaxed),
                     samples = STATS[18].load(Ordering::Relaxed),
                     sampled_missing = STATS[19].load(Ordering::Relaxed),
@@ -2929,14 +3094,19 @@ impl HwRtManager {
             return;
         }
         let mut is_blas = false;
+        let mut is_tlas = false;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
                 is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
+                is_tlas = existing.kind == AsKind::Tlas;
+                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `HostAs::aliases`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
-                map.insert(dest, existing);
+                existing.aliases.fetch_add(1, Ordering::Relaxed);
+                if let Some(before) = map.insert(dest, existing) {
+                    before.unmapped();
+                }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -2949,6 +3119,21 @@ impl HwRtManager {
         }
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if is_tlas {
+            // The copy names what its source's last build named. What the address named
+            // before stays with it too: a list recorded earlier may still trace that one
+            // (until a build there swaps both out at its submission, `tlas_named`).
+            let mut held = self.tlas_named.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(from) = held.get(&src).cloned() {
+                let both = match held.get(&dest) {
+                    Some(was) => Arc::new(was.iter().chain(from.iter()).cloned().collect()),
+                    None => from,
+                };
+                let before = held.insert(dest, both);
+                drop(held);
+                drop(before);
+            }
         }
     }
 }
@@ -3356,6 +3541,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         let keys: Vec<u64> = map.range(lo..hi).map(|(&va, _)| va).collect();
         for va in keys {
             if let Some(entry) = map.remove(&va) {
+                entry.unmapped();
                 blas_gone |= entry.kind == AsKind::Blas;
                 gone.push(entry);
             }
@@ -3387,7 +3573,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         // Bytes let go: a structure copied under another key keeps its buffer.
         let bytes: u64 = gone
             .iter()
-            .filter(|&entry| Arc::strong_count(entry) == 1)
+            .filter(|&entry| !entry.shared())
             .map(|entry| entry.size)
             .sum();
         STATS[14].fetch_add(bytes, Ordering::Relaxed);
@@ -3407,6 +3593,47 @@ mod tests {
     /// the whole process shares, so one running beside the other sees its
     /// waves too.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// (last seen, bytes, address) of four structures of 100 bytes each.
+    fn four() -> Vec<(u64, u64, u64)> {
+        vec![(4000, 100, 0xD), (1000, 100, 0xA), (3000, 100, 0xC), (2000, 100, 0xB)]
+    }
+
+    #[test]
+    fn under_the_budget_nothing_goes() {
+        assert_eq!(over_budget(four(), 400, 400, u64::MAX), Vec::<u64>::new());
+        assert_eq!(over_budget(four(), 400, 1000, u64::MAX), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn over_the_budget_the_longest_unseen_go_first_and_only_as_many_as_needed() {
+        // 400 bytes against 250: two must go (to 200), the two seen longest ago.
+        assert_eq!(over_budget(four(), 400, 250, u64::MAX), vec![0xA, 0xB]);
+        // 400 against 399: one is enough.
+        assert_eq!(over_budget(four(), 400, 399, u64::MAX), vec![0xA]);
+    }
+
+    #[test]
+    fn what_a_scene_named_just_now_stays_even_over_the_budget() {
+        // Only what was last seen before 2500 may go: A and B, though the budget asks for more.
+        assert_eq!(over_budget(four(), 400, 50, 2500), vec![0xA, 0xB]);
+        // Nothing was last seen before 1000.
+        assert_eq!(over_budget(four(), 400, 50, 1000), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn bytes_held_elsewhere_count_but_cannot_be_let_go() {
+        // 1000 bytes live, 400 of them ours to let go: all four go and it is still over.
+        assert_eq!(over_budget(four(), 1000, 500, u64::MAX), vec![0xA, 0xB, 0xC, 0xD]);
+    }
+
+    #[test]
+    fn the_budget_reads_megabytes_and_zero_turns_it_off() {
+        assert_eq!(budget_of(None), 768 << 20);
+        assert_eq!(budget_of(Some("256")), 256 << 20);
+        assert_eq!(budget_of(Some(" 0 ")), 0);
+        assert_eq!(budget_of(Some("nonsense")), 768 << 20);
+    }
 
     fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
         type Create = unsafe extern "system" fn(
