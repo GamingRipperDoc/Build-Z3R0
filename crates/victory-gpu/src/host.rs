@@ -11218,6 +11218,8 @@ impl Meter {
                         crate::pool::LOWEST.load(Ordering::Relaxed),
                         crate::pool::PRIORITIZED.load(Ordering::Relaxed),
                     );
+                    // `VICTORY_RELOCATE=1`: what texture relocation did.
+                    crate::resource::relocation_status();
                     #[cfg(feature = "diagnostics")]
                     if q0 > 0 {
                         let [idle, idle_b, held, held_b, freeable, all_b, movable_b] = crate::resource::sparse_block_census();

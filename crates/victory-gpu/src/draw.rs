@@ -3803,7 +3803,7 @@ impl State {
                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
                 if let Some(View::Shader(wanted, _)) = wanted
                     && crate::resource::title_fills(wanted as This)
-                    && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
+                    && let (None, true) = crate::pool::waiting(|| crate::resource::pass_host_resource(wanted as This))
                 {
                     for count in &HEAP_TEXTURES_NO_PLACE {
                         count.fetch_add(1, Ordering::Relaxed);
@@ -3866,7 +3866,9 @@ impl State {
                     continue;
                 }
             };
-            let texture = timed(5, || crate::resource::host_resource(resource));
+            // (A copy texture relocation took out is made again here, and uploaded below:
+            // `crate::resource::relocate`.)
+            let texture = timed(5, || crate::resource::pass_host_resource(resource));
             if crate::residency::upload_refused() {
                 served = false;
                 break;

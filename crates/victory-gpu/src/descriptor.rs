@@ -1760,6 +1760,43 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
     n
 }
 
+/// Texture relocation (`crate::resource::relocate`): over every shader-visible view heap,
+/// how many slots of the placed texture at `start` keep host texture `raw`, and the levels
+/// the views of those the texture pass looks at start at
+/// (`HostHeap::texture_slots_keeping`). `None` unless there is one view heap: the slots of
+/// a texture whose copy grew are made again by the first heap whose pass runs
+/// (`HostHeap::texture_views_remade`), a title's one.
+#[cfg(windows)]
+pub(crate) fn slots_keeping(start: u64, raw: usize) -> Option<(u64, Vec<u32>)> {
+    let frame = crate::frame::current();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut views = heaps.iter().filter_map(|&(_, _, at)| {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else { return None };
+        host.texture_slots_keeping(start, raw, frame)
+    });
+    let one = views.next()?;
+    views.next().is_none().then_some(one)
+}
+
+/// Texture relocation: those slots the pass looks at are due again
+/// (`HostHeap::texture_slots_relocated`). Returns how many.
+#[cfg(windows)]
+pub(crate) fn slots_relocated(start: u64, raw: usize) -> u64 {
+    let frame = crate::frame::current();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            n += host.texture_slots_relocated(start, raw, frame) as u64;
+        }
+    }
+    n
+}
+
 /// Bindless usage feedback (`crate::feedback`): of `seen` (view heap slots a
 /// shader read), the parked ones of every shader-visible view heap are due
 /// again. Returns how many.

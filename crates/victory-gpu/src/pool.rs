@@ -379,6 +379,7 @@ fn lowest_fit() -> bool {
 }
 
 /// The free ranges of a block: start and length, never two that touch.
+#[derive(Clone)]
 struct Ranges(BTreeMap<u64, u64>);
 
 impl Ranges {
@@ -669,6 +670,51 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Texture relocation ([`fits_outside_sparse`]): which of the pieces `wanted` (bytes,
+    /// alignment), cut one after the other, the blocks that hold a quarter of a block or
+    /// more would take, each from the fullest of them with room and in its tightest hole,
+    /// as [`Pool::take_ripe`] cuts them. The pool is not changed.
+    fn fits_outside_sparse(&self, wanted: &[(u64, u64)]) -> Vec<bool> {
+        // (Never an empty block: a piece there makes a new block that holds little.)
+        let mut blocks: Vec<(u64, Ranges)> = self
+            .blocks
+            .iter()
+            .flatten()
+            .filter(|b| BLOCK.saturating_sub(b.room) * 4 >= BLOCK)
+            .map(|b| (b.room, b.free.clone()))
+            .collect();
+        wanted
+            .iter()
+            .map(|&(len, align)| {
+                let mut order: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].0 >= len).collect();
+                order.sort_by_key(|&i| (blocks[i].0, i));
+                for i in order {
+                    if blocks[i].1.take(len, align).is_some() {
+                        blocks[i].0 -= len;
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect()
+    }
+}
+
+/// Whether a block of textures that holds `holds` bytes holds something and under a
+/// quarter of a block: the blocks texture relocation empties (`crate::resource::relocate`).
+pub(crate) fn sparse(holds: u64) -> bool {
+    holds > 0 && holds * 4 < BLOCK
+}
+
+/// Texture relocation (`crate::resource::relocate`): of the pieces `wanted` (bytes,
+/// alignment), cut in that order, which a block that holds a quarter of a block or more
+/// has a free range for now. Pieces are cut from the fullest block with room
+/// ([`fullest`]), and a block under a quarter full has more room than any such: a piece
+/// that fits one of these does not land in a block that holds little, unless others
+/// take that room first.
+pub(crate) fn fits_outside_sparse(wanted: &[(u64, u64)]) -> Vec<bool> {
+    lock(&TEXTURES).fits_outside_sparse(wanted)
 }
 
 /// A mapped upload buffer's memory.
@@ -967,6 +1013,13 @@ const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
 /// `texture` alive (the reference this takes is then never its last).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    piece_of(texture).map(|(block, _)| block)
+}
+
+/// The block `texture`'s piece lies in and the piece's bytes, if it is a texture in a
+/// block. The caller keeps `texture` alive (the reference this takes is then never its
+/// last).
+pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<(usize, u64)> {
     let mut object: *mut c_void = std::ptr::null_mut();
     let mut size = size_of::<*mut c_void>() as u32;
     // SAFETY: the private data under `KEY` is the interface `give_back_with` set: the
@@ -977,14 +1030,13 @@ pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
         if object.is_null() || size as usize != size_of::<*mut c_void>() {
             return None;
         }
-        let block = (*object.cast::<Reclaim>()).piece.block;
+        let piece = (*object.cast::<Reclaim>()).piece;
         release(object);
-        Some(block)
+        Some((piece.block, piece.len))
     }
 }
 
 /// The bytes each block of textures holds (by its index; `None`: no block there).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn holds() -> Vec<Option<u64>> {
     lock(&TEXTURES).blocks.iter().map(|b| b.as_ref().map(|b| BLOCK.saturating_sub(b.room))).collect()
 }
@@ -992,6 +1044,11 @@ pub(crate) fn holds() -> Vec<Option<u64>> {
 /// Bytes of a block of textures.
 #[cfg(feature = "diagnostics")]
 pub(crate) const TEXTURE_BLOCK: u64 = BLOCK;
+
+/// Blocks of textures given back to the card since the start.
+pub(crate) fn given() -> u64 {
+    lock(&TEXTURES).given
+}
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
@@ -1429,6 +1486,62 @@ mod tests {
         other.give(only, 0);
         other.reclaim(REST, 0, true);
         assert_eq!((other.blocks(), other.given), (0, 1));
+    }
+
+    /// Texture relocation: a piece is said to fit only where a block that holds a quarter
+    /// or more has a free range for it, never in a block under a quarter full nor in an
+    /// empty one; pieces asked together take each other's room; the pool is not changed.
+    #[test]
+    fn relocated_pieces_fit_only_in_blocks_a_quarter_full_or_more() {
+        if lowest_fit() {
+            return;
+        }
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let ripe = Ripe { fullest: true, ..Ripe::ALL };
+        let eighth = BLOCK / 8;
+        // Block 0 holds 3/8 (5/8 free), block 1 holds 1/8 (sparse), block 2 is empty.
+        let mut made = 0u64;
+        let mut make = || {
+            made += 1;
+            Some(made)
+        };
+        let all: Vec<Piece> = (0..16).map(|_| pool.take_ripe(eighth, 65536, 0, ripe, &mut make).unwrap().0).collect();
+        pool.add(3, 0);
+        for p in &all {
+            let keep = if p.block == 0 { p.start < 3 * eighth } else { p.start < eighth };
+            if !keep {
+                pool.give(*p, 0);
+            }
+        }
+        pool.reclaim(REST, SPARE_KEPT, true);
+        assert_eq!(holds_of(&pool), [Some(3 * eighth), Some(eighth), Some(0)]);
+        assert!(sparse(eighth) && !sparse(0) && !sparse(BLOCK / 4) && !sparse(3 * eighth));
+        // Five eighths free in block 0: four pieces of an eighth and one of two eighths
+        // fit, the sixth eighth does not (blocks 1 and 2 are not asked).
+        let asked = [(eighth, 65536), (2 * eighth, 65536), (eighth, 65536), (eighth, 65536), (eighth, 65536)];
+        assert_eq!(pool.fits_outside_sparse(&asked), [true, true, true, true, false]);
+        // A piece longer than block 0's free range: no.
+        assert_eq!(pool.fits_outside_sparse(&[(6 * eighth, 65536)]), [false]);
+        // Nothing was taken.
+        assert_eq!(holds_of(&pool), [Some(3 * eighth), Some(eighth), Some(0)]);
+        // Of two blocks with room, the fuller is taken first: the emptier one's long
+        // range stays for the long piece (from the emptier one first, it would not fit).
+        let mut two: Pool<u64> = Pool::new(SPARE_KEPT);
+        let all: Vec<Piece> = (0..16).map(|_| two.take_ripe(eighth, 65536, 0, ripe, &mut make).unwrap().0).collect();
+        for p in &all {
+            let keep = if p.block == 0 { p.start < 7 * eighth } else { p.start < 3 * eighth };
+            if !keep {
+                two.give(*p, 0);
+            }
+        }
+        two.reclaim(REST, SPARE_KEPT, true);
+        assert_eq!(holds_of(&two), [Some(7 * eighth), Some(3 * eighth)]);
+        assert_eq!(two.fits_outside_sparse(&[(eighth, 65536), (5 * eighth, 65536)]), [true, true]);
+        assert_eq!(two.fits_outside_sparse(&[(5 * eighth, 65536), (eighth, 65536), (eighth, 65536)]), [true, true, false]);
+    }
+
+    fn holds_of(pool: &Pool<u64>) -> Vec<Option<u64>> {
+        pool.blocks.iter().map(|b| b.as_ref().map(|b| BLOCK - b.room)).collect()
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not

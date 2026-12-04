@@ -1719,6 +1719,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // Texture relocation ([`relocate`]): a copy taken out to be made again in a fuller
+    // block is made again only by the texture pass, which uploads it at once
+    // ([`pass_host_resource`]); anyone else asking first gets the old copy back.
+    if made.is_none() && make && relocating() {
+        relocation_back(this, r, &mut made);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1824,6 +1830,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        // Texture relocation: the pass made the new copy; the old one goes as one
+        // replaced by a copy with more levels does.
+        if relocating() && MAKES_NEW.get() {
+            relocation_made(this, made.as_ref());
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         // (Bindless usage feedback) Made again: no slot of it is parked by
@@ -2588,6 +2599,8 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     slot_evict(memory, idle_ms, IDLE_FRAMES);
+    // `VICTORY_RELOCATE=1`; without it, nothing.
+    relocate();
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2658,6 +2671,560 @@ pub(crate) fn sparse_block_census() -> [u64; 7] {
     // that a slot still keeps among them: what the copies above do not account for.
     c[5] = (0..holds.len()).filter(|&i| sparse(i)).filter_map(|i| holds[i]).sum();
     c
+}
+
+// Texture relocation (docs/texture-relocation-plan.md).
+
+/// Whether host copies are moved out of blocks of textures that hold little
+/// (`VICTORY_RELOCATE=1`; off by default, the A/B runs decide). See [`relocate`].
+#[cfg(windows)]
+fn relocating() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELOCATE").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of host copies [`relocate`] takes out at one look at most, and in all while
+/// they wait to be made again.
+const RELOCATE_A_LOOK: u64 = 32 << 20;
+#[cfg(windows)]
+const RELOCATE_OUT_MOST: u64 = 64 << 20;
+/// A copy taken out and not made again by the texture pass in this time is put back.
+#[cfg(windows)]
+const RELOCATE_WAIT_MS: u64 = 10_000;
+
+/// Since the start, for the log ([`relocation_status`]): looks of [`relocate`]; host
+/// copies in blocks under a quarter full it looked at; of them those it may move; copies
+/// taken out to be made again and their bytes; slots made due for them; copies the
+/// texture pass made again, and of them those that landed in a block under a quarter full
+/// after all; moves undone (the old copy put back) because something other than the pass
+/// asked for the texture first, because no block had a place when the pass came, because
+/// the pass did not come in [`RELOCATE_WAIT_MS`]; moves not begun for want of room in the
+/// blocks a quarter full or more, because the copy's lock was held, because something the
+/// pass does not make again holds the copy (a list, a slot a table reads, a slot of
+/// another view), because it changed between the look and the move; copies not movable
+/// by their kind ([`Skip::Kind`]), being busy ([`Skip::Busy`]), used in the last second;
+/// and the microseconds of the looks.
+pub(crate) static RELOCATE: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
+/// Since the start: of the copies not movable by their kind ([`Skip::Kind`]), those made
+/// level by level, with a twin, written by the card, aliased; whose last upload's holding
+/// could not be read (its lock busy), was not noted, was from another level; and those a
+/// new copy of which would begin at another level. A copy may count more than once.
+/// (2026-12-03, two runs: 1,580 and 2,746 copies looked at, every one passed by its kind.)
+static KIND_WHY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+#[cfg_attr(not(windows), allow(dead_code))]
+mod relocate_count {
+    pub(super) const LOOKS: usize = 0;
+    pub(super) const LOOKED: usize = 1;
+    pub(super) const MOVABLE: usize = 2;
+    pub(super) const MOVED: usize = 3;
+    pub(super) const MOVED_BYTES: usize = 4;
+    pub(super) const DUE: usize = 5;
+    pub(super) const AGAIN: usize = 6;
+    pub(super) const AGAIN_SPARSE: usize = 7;
+    pub(super) const UNDONE_ELSEWHERE: usize = 8;
+    pub(super) const UNDONE_NO_PLACE: usize = 9;
+    pub(super) const UNDONE_LATE: usize = 10;
+    pub(super) const NO_ROOM: usize = 11;
+    pub(super) const LOCKED: usize = 12;
+    pub(super) const HELD: usize = 13;
+    pub(super) const CHANGED: usize = 14;
+    pub(super) const KIND: usize = 15;
+    pub(super) const BUSY: usize = 16;
+    pub(super) const LATELY: usize = 17;
+    pub(super) const MICROS: usize = 18;
+}
+
+/// Host copies [`relocate`] took out and the texture pass has not made again yet: the
+/// title texture, when (`crate::host::moment`), the copy. The slots that showed the copy
+/// go on showing it meanwhile (they keep it). Taken under the texture's own lock (that,
+/// then this one).
+#[cfg(windows)]
+static RELOCATED: std::sync::Mutex<Vec<(usize, u64, Made)>> = std::sync::Mutex::new(Vec::new());
+/// How many copies [`RELOCATED`] holds, and their bytes: read without its lock by every
+/// [`hosted`] while relocation is on (0 nearly always).
+#[cfg(windows)]
+static OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+thread_local! {
+    /// The texture pass asks for a host copy it uploads at once ([`pass_host_resource`]).
+    static MAKES_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why a host copy in a block under a quarter full is not moved ([`skip`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Skip {
+    /// It cannot be made again from title memory as it is: made level by level, with a
+    /// twin, written by the card, read through a view of a texture the card writes, not
+    /// filled whole by its last upload, or a new copy would begin at another level.
+    Kind,
+    /// Being replaced already, read through tables (it has a staging buffer: the draws
+    /// that read it upload it), or named by a list not yet reset.
+    Busy,
+    /// Asked for in the last second: a thread that took it may be about to make a slot
+    /// of it (`host_resource` hands it out without holding it).
+    Lately,
+}
+
+/// What [`relocate`] looks at of a host copy.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    tiled: bool,
+    twin: bool,
+    card_wrote: bool,
+    aliased: bool,
+    /// The last upload filled it from its first level on.
+    whole: bool,
+    /// A new copy would begin at another level of the title's texture.
+    base_moves: bool,
+    grown: bool,
+    staged: bool,
+    listed: bool,
+    lately: bool,
+}
+
+/// Why `look`'s copy is not moved; `None`: it may be.
+fn skip(look: &Look) -> Option<Skip> {
+    if look.tiled || look.twin || look.card_wrote || look.aliased || !look.whole || look.base_moves {
+        Some(Skip::Kind)
+    } else if look.grown || look.staged || look.listed {
+        Some(Skip::Busy)
+    } else if look.lately {
+        Some(Skip::Lately)
+    } else {
+        None
+    }
+}
+
+/// Of the movable copies `found` (bytes the block they lie in holds, the block, the copy's
+/// bytes), those [`relocate`] moves at one look: from the blocks that hold least first, so
+/// that a block is emptied before the next is begun, up to `most` bytes in all (a copy
+/// that would pass that is passed by, a smaller one after it may still go). Indices into
+/// `found`.
+fn pick(found: &[(u64, usize, u64)], most: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_key(|&i| (found[i].0, found[i].1));
+    let mut sum = 0u64;
+    order
+        .into_iter()
+        .filter(|&i| {
+            let fits = sum + found[i].2 <= most;
+            if fits {
+                sum += found[i].2;
+            }
+            fits
+        })
+        .collect()
+}
+
+/// The level a new host copy of the placed texture `this` would begin at, as [`hosted`]
+/// works it out.
+#[cfg(windows)]
+fn next_base(r: &Resource, this: This) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TEXTURE_2D: u32 = 3;
+    let shape_fits = fills(&r.desc)
+        && r.desc.dimension == TEXTURE_2D
+        && r.desc.depth_or_array_size == 1
+        && r.desc.mip_levels > 1
+        && r.desc.sample_count <= 1;
+    if !(shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this)) {
+        return 0;
+    }
+    let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+    match r.host.wanted.load(Relaxed).min(viewed) {
+        u32::MAX => 0,
+        first => base_level(&r.desc, first),
+    }
+}
+
+/// `VICTORY_RELOCATE=1`: under pressure, moves host copies out of the blocks of textures
+/// that hold little, so that those blocks empty and go back to the card.
+///
+/// A block goes back only when its last piece does (`crate::pool`). Past a scene change
+/// (2026-12-03, one run with hardware ray tracing) 10 to 19 blocks under a quarter full
+/// held 32 to 108 MB, 98 to 100 % of it host copies the card never wrote and that have no
+/// twin; the card stood 0.7 GB over its budget. Moving them empties 0.6 to 1.2 GB of
+/// blocks. New pieces go to the fullest block with room already, so a copy made again
+/// lands in a fuller block.
+///
+/// The move is the one [`want_level`] makes for a copy with too few levels: the copy is
+/// taken out under its lock (its staging state with it) and marked `grown`; the slots
+/// that show it keep it and go on showing it. Its slots the texture pass looks at are
+/// made due as written now, which forgets the fingerprint the queue had for them. The
+/// pass asks for the texture ([`pass_host_resource`]), which makes the new copy (in a
+/// block there is: no block is made for it), uploads it in its list, and the upload of a
+/// grown copy has every slot at the texture's address made again from its view once that
+/// list's submission has finished (`crate::descriptor::host::levels_changed_after`,
+/// `HostHeap::texture_views_remade`). The old copy goes as a replaced one does
+/// ([`REPLACED`], then `crate::host::retire`); each slot lets go of it when it is made
+/// again, behind the running submissions. Its piece comes back with its last reference.
+///
+/// So a slot never shows the new copy before its upload has run, and the old one lives
+/// while a slot or a list names it. That holds only if every slot that shows the copy is
+/// one those remakes reach: a copy is moved only if its references are its own and those
+/// of the slots at its address in the one view heap (`crate::descriptor::slots_keeping`),
+/// no list holds it, at least one of those slots is one the pass looks at, and the view of
+/// each of those reads the copy from its first level (else an upload would not be a whole
+/// one, and the slots would not be made again). Anything but the pass that asks for the
+/// texture before the pass came
+/// (a draw through a table, a title write of another view) gets the old copy back, as
+/// does the pass when no block has a place, and a copy the pass did not come to in
+/// [`RELOCATE_WAIT_MS`].
+///
+/// Only placed textures: the title keeps those for the run (`PLACED_TEXTURES`), and none
+/// of their views waits for a host copy (`crate::descriptor::make_waiting` is for texture
+/// objects), so a copy taken out blanks no slot.
+///
+/// At most once a second, before a submission, by the thread that submits; only while the
+/// card has no room for a new block or is pressured, and only if a block holds under a
+/// quarter of one; at most [`RELOCATE_A_LOOK`] bytes a look, [`RELOCATE_OUT_MOST`] waiting.
+#[cfg(windows)]
+fn relocate() {
+    use relocate_count::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    if !relocating() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + 1000 {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    put_back_late();
+    if !(crate::pool::full() || crate::residency::pressured()) || OUT[1].load(Relaxed) >= RELOCATE_OUT_MOST {
+        return;
+    }
+    let holds = crate::pool::holds();
+    let sparse = |b: usize| holds.get(b).copied().flatten().is_some_and(crate::pool::sparse);
+    if !(0..holds.len()).any(sparse) {
+        return;
+    }
+    RELOCATE[LOOKS].fetch_add(1, Relaxed);
+    let began = std::time::Instant::now();
+    // (Title texture, its address, the copy's raw pointer, bytes, piece's bytes, first
+    // level; the block's bytes, the block.)
+    let mut found: Vec<(usize, u64, usize, u64, u64, u32)> = Vec::new();
+    let mut blocks: Vec<(u64, usize, u64)> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !r.host.placed.load(Relaxed) || !fills(&r.desc) {
+                continue;
+            }
+            // (Busy: being made or let go. Looked at again in a second.)
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, twin)) = made.as_ref() else { continue };
+            let Some((block, len)) = crate::pool::piece_of(&host.texture) else { continue };
+            if !sparse(block) {
+                continue;
+            }
+            RELOCATE[LOOKED].fetch_add(1, Relaxed);
+            let mut look = Look {
+                tiled: host.tiled.is_some(),
+                twin: twin.is_some(),
+                card_wrote: crate::texture::host_wrote(at),
+                grown: r.host.grown.load(Relaxed) || host.grown.load(Relaxed),
+                staged: crate::texture::is_staged(at as This),
+                listed: std::sync::Arc::strong_count(host) > 1,
+                lately: !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4),
+                // (Not known before the dearer looks below: taken as whole until they say.
+                // False here passed every copy by as not whole, the looks never ran, and
+                // nothing moved: 1,580 to 2,746 copies a run, 2026-12-03.)
+                whole: true,
+                ..Look::default()
+            };
+            // (The dearer looks only for what may still go.)
+            // (What its last upload held: the lock busy, nothing noted, from another level.)
+            let mut held = usize::MAX;
+            if skip(&look).is_none_or(|why| why != Skip::Kind) {
+                let holds = host.holds.try_lock().ok().map(|h| *h);
+                look.whole = holds.flatten().is_some_and(|(from, _)| from == host.base);
+                held = match holds {
+                    None => 4,
+                    Some(None) => 5,
+                    Some(Some(_)) if !look.whole => 6,
+                    Some(Some(_)) => usize::MAX,
+                };
+                look.aliased = is_aliased(at as This);
+                look.base_moves = look.whole && !look.aliased && next_base(r, at as This) != host.base;
+            }
+            match skip(&look) {
+                Some(Skip::Kind) => {
+                    RELOCATE[KIND].fetch_add(1, Relaxed);
+                    // Which of the kinds (a copy may be more than one).
+                    let why = [look.tiled, look.twin, look.card_wrote, look.aliased, false, false, false, look.base_moves];
+                    for (i, &yes) in why.iter().enumerate() {
+                        if yes || i == held {
+                            KIND_WHY[i].fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+                Some(Skip::Busy) => drop(RELOCATE[BUSY].fetch_add(1, Relaxed)),
+                Some(Skip::Lately) => drop(RELOCATE[LATELY].fetch_add(1, Relaxed)),
+                None => {
+                    let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+                    blocks.push((holds[block].unwrap_or(0), block, host.bytes));
+                    found.push((at, r.data() as u64, raw, host.bytes, len, host.base));
+                }
+            }
+        }
+    }
+    RELOCATE[MOVABLE].fetch_add(found.len() as u64, Relaxed);
+    let chosen = pick(&blocks, RELOCATE_A_LOOK);
+    // Each where the pool would cut it, at the alignment of any texture (a small one may
+    // take 4 KiB, which only makes this say no more often).
+    let pieces: Vec<(u64, u64)> = chosen.iter().map(|&i| (found[i].4, 64 << 10)).collect();
+    let fits = crate::pool::fits_outside_sparse(&pieces);
+    for (&i, fits) in chosen.iter().zip(fits) {
+        if !fits {
+            RELOCATE[NO_ROOM].fetch_add(1, Relaxed);
+            continue;
+        }
+        let (at, start, raw, _, _, base) = found[i];
+        // SAFETY: a placed texture: the title's resources for those are kept for the run
+        // (`PLACED_TEXTURES`), so it is alive without the table's lock.
+        let r = unsafe { &*(at as *const Resource) };
+        let Some((keeping, firsts)) = crate::descriptor::slots_keeping(start, raw) else {
+            RELOCATE[HELD].fetch_add(1, Relaxed);
+            continue;
+        };
+        // The upload the pass makes for each of those slots must fill the new copy whole:
+        // `texture.rs` takes `grown` only from such a one, and the slot the pass comes to
+        // second finds the texture staged and uploads nothing (`draw.rs`, "tabled"). Else
+        // the slots would never be made again, and show the old copy while the new one
+        // takes the uploads.
+        let layout = texture_layout(&r.desc);
+        let whole = |first: u32| {
+            !held_only()
+                || first != u32::MAX && layout.as_ref().is_some_and(|t| read_from(&t.planes[0].layout, first).max(base) == base)
+        };
+        if firsts.is_empty() || !firsts.iter().all(|&first| whole(first)) {
+            RELOCATE[HELD].fetch_add(1, Relaxed);
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            RELOCATE[LOCKED].fetch_add(1, Relaxed);
+            continue;
+        };
+        let same = made.as_ref().is_some_and(|(host, twin)| {
+            twin.is_none()
+                && windows::core::Interface::as_raw(&host.texture) as usize == raw
+                && std::sync::Arc::strong_count(host) == 1
+                && !host.grown.load(Relaxed)
+        }) && !r.host.grown.load(Relaxed)
+            && crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+            && !crate::texture::is_staged(at as This);
+        if !same {
+            RELOCATE[CHANGED].fetch_add(1, Relaxed);
+            continue;
+        }
+        // Its own reference and one for each of those slots, no other: a slot a table
+        // reads, a slot of another heap's or another view's, or a list would keep the
+        // old copy and show it while the new one takes the uploads.
+        let references = made.as_ref().map_or(0, |(host, _)| crate::host::references(&host.texture));
+        if u64::from(references) != 1 + keeping {
+            RELOCATE[HELD].fetch_add(1, Relaxed);
+            continue;
+        }
+        // As `want_level` replaces a copy, under the lock.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        let Some(old) = made.take() else { continue };
+        let bytes = old.0.bytes;
+        RELOCATED.lock().unwrap_or_else(|e| e.into_inner()).push((at, crate::host::moment(), old));
+        OUT[0].fetch_add(1, Relaxed);
+        OUT[1].fetch_add(bytes, Relaxed);
+        drop(made);
+        RELOCATE[MOVED].fetch_add(1, Relaxed);
+        RELOCATE[MOVED_BYTES].fetch_add(bytes, Relaxed);
+        let due = crate::descriptor::slots_relocated(start, raw);
+        RELOCATE[DUE].fetch_add(due, Relaxed);
+        if due == 0 {
+            // (Its slots were read by a table since: their draws come first.)
+            put_back(at as This, CHANGED);
+        }
+    }
+    RELOCATE[MICROS].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The copy [`relocate`] took out of title texture `this`, if it is still out. Under the
+/// texture's lock.
+#[cfg(windows)]
+fn take_out(this: This) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = RELOCATED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = out.iter().position(|e| e.0 == this as usize)?;
+    let (_, _, made) = out.swap_remove(i);
+    OUT[0].fetch_sub(1, Relaxed);
+    OUT[1].fetch_sub(made.0.bytes, Relaxed);
+    Some(made)
+}
+
+/// Whether [`relocate`] took `this`'s copy out and it was not made again yet.
+#[cfg(windows)]
+fn is_out(this: This) -> bool {
+    RELOCATED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.0 == this as usize)
+}
+
+/// In [`hosted`], under the texture's lock, with no copy there: one [`relocate`] took out
+/// is put back unless the texture pass asks ([`MAKES_NEW`]). Whoever asks may show it in
+/// a slot at once; only the old copy holds what title memory does.
+#[cfg(windows)]
+fn relocation_back(this: This, r: &Resource, made: &mut Option<Made>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if OUT[0].load(Relaxed) == 0 || MAKES_NEW.get() {
+        return;
+    }
+    if let Some(old) = take_out(this) {
+        *made = Some(old);
+        r.host.grown.store(false, Relaxed);
+        RELOCATE[relocate_count::UNDONE_ELSEWHERE].fetch_add(1, Relaxed);
+    }
+}
+
+/// In [`hosted`], under the texture's lock: the texture pass made `this`'s new copy
+/// (`made`). The old one goes as a replaced one does.
+#[cfg(windows)]
+fn relocation_made(this: This, made: Option<&Made>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(old) = take_out(this) else { return };
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    RELOCATE[relocate_count::AGAIN].fetch_add(1, Relaxed);
+    if let Some((host, _)) = made
+        && let Some((block, _)) = crate::pool::piece_of(&host.texture)
+        && crate::pool::holds().get(block).copied().flatten().is_some_and(crate::pool::sparse)
+    {
+        RELOCATE[relocate_count::AGAIN_SPARSE].fetch_add(1, Relaxed);
+    }
+}
+
+/// The old copy of `this` back, if [`relocate`] took it out and no new one was made (one
+/// made meanwhile: the old goes as a replaced one does). Counted under `why`.
+#[cfg(windows)]
+fn put_back(this: This, why: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(old) = take_out(this) else { return };
+    if made.is_none() {
+        *made = Some(old);
+        r.host.grown.store(false, Relaxed);
+        // (A refusal of the new one, if that was it, was no refusal of the texture.)
+        r.host.refused.store(false, Relaxed);
+        RELOCATE[why].fetch_add(1, Relaxed);
+    } else {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+}
+
+/// Puts back the copies the texture pass did not make again in [`RELOCATE_WAIT_MS`] (their
+/// slots were not looked at: a pass that stops at its time or bytes, a card without room).
+#[cfg(windows)]
+fn put_back_late() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if OUT[0].load(Relaxed) == 0 {
+        return;
+    }
+    let late: Vec<usize> = RELOCATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|e| crate::host::long_ago(e.1, RELOCATE_WAIT_MS, 0))
+        .map(|e| e.0)
+        .collect();
+    for at in late {
+        put_back(at as This, relocate_count::UNDONE_LATE);
+    }
+}
+
+/// [`host_resource`] for the texture pass over textures picked by index (`draw.rs`
+/// `heap_textures`), which uploads what it is given in its list. A texture whose copy
+/// [`relocate`] took out gets its new copy here, in a block there is (a block is not made
+/// for it: `crate::pool::waiting`); without a place, the old one back. Any other texture,
+/// and every one without the switch: [`host_resource`] as it is.
+#[cfg(windows)]
+pub(crate) fn pass_host_resource<'a>(this: This) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    // (Not in a bake's pass: a bake reads its textures at once; the old copy holds them.)
+    if !relocating()
+        || this.is_null()
+        || OUT[0].load(std::sync::atomic::Ordering::Relaxed) == 0
+        || crate::texture::BAKING.get()
+        || !is_out(this)
+    {
+        return host_resource(this);
+    }
+    let was = MAKES_NEW.replace(true);
+    let (made, _) = crate::pool::waiting(|| host_resource(this));
+    MAKES_NEW.set(was);
+    if made.is_some() {
+        return made;
+    }
+    put_back(this, relocate_count::UNDONE_NO_PLACE);
+    host_resource(this)
+}
+
+/// The log line of texture relocation (`VICTORY_RELOCATE=1`), with the memory lines, when
+/// it did anything since the last one.
+#[cfg(windows)]
+pub(crate) fn relocation_status() {
+    use relocate_count::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    if !relocating() {
+        return;
+    }
+    static BEFORE: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+    let mut d = [0u64; 20];
+    for (i, now) in RELOCATE.iter().map(|c| c.load(Relaxed)).chain([crate::pool::given()]).enumerate() {
+        d[i] = now.saturating_sub(BEFORE[i].swap(now, Relaxed));
+    }
+    if d[..19].iter().all(|&n| n == 0) {
+        return;
+    }
+    tracing::info!(
+        "texture relocation (VICTORY_RELOCATE=1) since the line before: {} looks ({} ms); {} host copies in blocks under a \
+         quarter full looked at, {} movable ({} not by their kind, {} busy, {} used in the last second); {} taken out to be made \
+         again ({} MB), {} slots made due; {} made again by the texture pass ({} of them in a block under a quarter full after \
+         all); put back: {} asked for first by a draw or a write, {} no place when the pass came, {} not made again in {} s; not \
+         taken out: {} no room in the blocks a quarter full or more, {} lock held, {} held by a list or a slot the pass does not \
+         make again, {} changed meanwhile; {} blocks of textures given back to the card; out now: {} copies, {} MB; not \
+         movable by their kind since the start: {} made level by level, {} with a twin, {} written by the card, {} aliased, {} \
+         last upload not readable, {} last upload not noted, {} last upload from another level, {} a new copy at another level",
+        d[LOOKS],
+        d[MICROS] / 1000,
+        d[LOOKED],
+        d[MOVABLE],
+        d[KIND],
+        d[BUSY],
+        d[LATELY],
+        d[MOVED],
+        d[MOVED_BYTES] >> 20,
+        d[DUE],
+        d[AGAIN],
+        d[AGAIN_SPARSE],
+        d[UNDONE_ELSEWHERE],
+        d[UNDONE_NO_PLACE],
+        d[UNDONE_LATE],
+        RELOCATE_WAIT_MS / 1000,
+        d[NO_ROOM],
+        d[LOCKED],
+        d[HELD],
+        d[CHANGED],
+        d[19],
+        OUT[0].load(Relaxed),
+        OUT[1].load(Relaxed) >> 20,
+        KIND_WHY[0].load(Relaxed),
+        KIND_WHY[1].load(Relaxed),
+        KIND_WHY[2].load(Relaxed),
+        KIND_WHY[3].load(Relaxed),
+        KIND_WHY[4].load(Relaxed),
+        KIND_WHY[5].load(Relaxed),
+        KIND_WHY[6].load(Relaxed),
+        KIND_WHY[7].load(Relaxed),
+    );
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -4143,6 +4710,49 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    /// Texture relocation moves a copy only if it can be made again from title memory as
+    /// it is, nothing is at work on it, and nothing asked for it in the last second; the
+    /// kind is said before the rest.
+    #[test]
+    fn relocation_moves_only_idle_copies_title_memory_can_make_again() {
+        let movable = Look { whole: true, ..Look::default() };
+        assert_eq!(skip(&movable), None);
+        for kind in [
+            Look { tiled: true, ..movable },
+            Look { twin: true, ..movable },
+            Look { card_wrote: true, ..movable },
+            Look { aliased: true, ..movable },
+            Look { whole: false, ..movable },
+            Look { base_moves: true, ..movable },
+            Look { base_moves: true, grown: true, lately: true, ..movable },
+        ] {
+            assert_eq!(skip(&kind), Some(Skip::Kind));
+        }
+        for busy in [
+            Look { grown: true, ..movable },
+            Look { staged: true, ..movable },
+            Look { listed: true, ..movable },
+            Look { listed: true, lately: true, ..movable },
+        ] {
+            assert_eq!(skip(&busy), Some(Skip::Busy));
+        }
+        assert_eq!(skip(&Look { lately: true, ..movable }), Some(Skip::Lately));
+    }
+
+    /// The copies of the blocks that hold least go first, block by block, within the
+    /// bytes of a look; one too large for what is left is passed by, not the rest.
+    #[test]
+    fn relocation_takes_the_emptiest_blocks_first_within_its_bytes() {
+        const MB: u64 = 1 << 20;
+        // (Bytes the block holds, the block, the copy's bytes.)
+        let found = [(20 * MB, 4, 8 * MB), (5 * MB, 7, 3 * MB), (20 * MB, 2, 6 * MB), (5 * MB, 7, 2 * MB), (9 * MB, 1, 30 * MB)];
+        // Block 7 (5 MB) whole, then block 1's 30 MB copy does not fit, then block 2, then 4.
+        assert_eq!(pick(&found, 32 * MB), [1, 3, 2, 0]);
+        assert_eq!(pick(&found, 10 * MB), [1, 3]);
+        assert_eq!(pick(&found, 0), Vec::<usize>::new());
+        assert_eq!(pick(&[], 32 * MB), Vec::<usize>::new());
     }
 
     #[test]

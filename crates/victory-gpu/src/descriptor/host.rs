@@ -2698,6 +2698,59 @@ impl HostHeap {
         slots.len()
     }
 
+    /// Texture relocation (`crate::resource::relocate`): of the slots that hold a view of
+    /// the placed texture at `start`, how many keep the host texture `raw` now, and of them
+    /// the ones the texture pass looks at (no table read them lately), each as the level
+    /// its view starts at (`u32::MAX`: not known). `None`: a heap of samplers. Read from
+    /// the slots' raw pointers ([`HostHeap::kept_raw`]), without their locks: the caller
+    /// checks the count against the texture's references under the copy's lock.
+    pub(crate) fn texture_slots_keeping(&self, start: u64, raw: usize, frame: u64) -> Option<(u64, Vec<u32>)> {
+        if self.sampler {
+            return None;
+        }
+        let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = (0, Vec::new());
+        for slot in placed.slots_at(start) {
+            let keeps = self.kept_raw.get(slot as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == raw);
+            if raw == 0 || !keeps {
+                continue;
+            }
+            found.0 += 1;
+            if !self.tabled_lately(slot, frame) {
+                found.1.push(placed.first.get(&slot).map_or(u32::MAX, |&(first, _)| first));
+            }
+        }
+        Some(found)
+    }
+
+    /// Texture relocation: the slots of the placed texture at `start` that keep the host
+    /// texture `raw` and no table read lately are due from the next frame, as ones written
+    /// now (what the queue knew of them, a fingerprint among it, is forgotten: the pass
+    /// makes the new host copy and uploads it). Returns how many.
+    pub(crate) fn texture_slots_relocated(&self, start: u64, raw: usize, frame: u64) -> usize {
+        if self.sampler || raw == 0 {
+            return 0;
+        }
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_at(start)
+        };
+        let mut slots: Vec<u32> = slots
+            .into_iter()
+            .filter(|&slot| self.kept_raw.get(slot as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == raw))
+            .filter(|&slot| !self.tabled_lately(slot, frame))
+            .collect();
+        if slots.is_empty() {
+            return 0;
+        }
+        slots.sort_unstable();
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame + 1);
+        }
+        slots.len()
+    }
+
     /// Takes the ranges of title memory written behind the guards' back
     /// since the last call ([`page_written`]) and finds the slots whose
     /// placed texture holds bytes of them ([`Spans::slots_holding`]). A
