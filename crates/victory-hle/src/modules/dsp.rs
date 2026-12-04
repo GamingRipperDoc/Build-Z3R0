@@ -59,10 +59,64 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    /// What it does: 1 a convolution, else another block transform.
+    kind: u32,
     frames: u32,
     channels: u32,
     status: Box<Status>,
 }
+
+/// What a submitted block's output is, with the transforms not computed:
+/// silence, as before, or (`VICTORY_DSP_DRY`) its input unchanged, as an
+/// impulse response of one would give.
+///
+/// 2026-12-03, an in-world session: voices heard over a radio or a phone were
+/// silent while the rest of the sound played. A voice coloured that way is
+/// the stream's own output (an insert), not a send beside a dry one as
+/// reverb is, so silence loses the voice; passed through, it is heard,
+/// without its colouring. `VICTORY_DSP_DRY=1`: every stream;
+/// `=conv`: convolutions only (reverb sends then come back doubled, louder);
+/// unset or `0`: silence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dry {
+    Silence,
+    Convolutions,
+    All,
+}
+
+impl Dry {
+    fn from_switch(value: Option<&str>) -> Dry {
+        match value.map(str::trim) {
+            Some("1") => Dry::All,
+            Some("conv") => Dry::Convolutions,
+            _ => Dry::Silence,
+        }
+    }
+
+    fn passes(self, kind: u32) -> bool {
+        match self {
+            Dry::Silence => false,
+            Dry::Convolutions => kind == CONVOLUTION,
+            Dry::All => true,
+        }
+    }
+}
+
+fn dry() -> Dry {
+    static DRY: std::sync::OnceLock<Dry> = std::sync::OnceLock::new();
+    *DRY.get_or_init(|| {
+        let dry = Dry::from_switch(std::env::var("VICTORY_DSP_DRY").ok().as_deref());
+        if dry != Dry::Silence {
+            tracing::info!(?dry, "audio DSP outputs pass their input through (VICTORY_DSP_DRY)");
+        }
+        dry
+    })
+}
+
+/// The kinds of stream the title has activated (kind, options, frames,
+/// channels): each is logged once, so a release build's log says which the
+/// title uses, and when.
+static SEEN: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
 
 /// One block of work.
 #[repr(C)]
@@ -156,6 +210,23 @@ pub extern "system" fn XDspActivate(
         "audio DSP stream activated"
     );
     {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(kind, options, frames, channels)) {
+            seen.push((kind, options, frames, channels));
+            // (Copied out: the description is packed.)
+            let ir_floats = desc.ir_floats;
+            tracing::info!(
+                kind,
+                options,
+                frames,
+                channels,
+                ir_floats,
+                dry = dry().passes(kind),
+                "audio DSP: a new kind of stream activated (its output is not computed)"
+            );
+        }
+    }
+    {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,6 +237,7 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind: desc.kind,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -195,7 +267,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: its output block is silence, or its input
+/// with `VICTORY_DSP_DRY` ([`Dry`]).
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +281,16 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        let pass = dry().passes(stream.kind) && !command.input.is_null();
+        if !pass {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        } else if command.input != command.output.cast_const() {
+            // SAFETY: the title's input and output buffers each hold one block
+            // of the stream (`copy` allows them to overlap).
+            unsafe { std::ptr::copy(command.input, command.output, samples) };
+        }
+        // (Passed through in place: the block is its own input already.)
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
@@ -310,5 +391,16 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn dry_passes_the_kinds_its_switch_names() {
+        assert_eq!(Dry::from_switch(None), Dry::Silence);
+        assert_eq!(Dry::from_switch(Some("0")), Dry::Silence);
+        assert_eq!(Dry::from_switch(Some(" 1 ")), Dry::All);
+        assert_eq!(Dry::from_switch(Some("conv")), Dry::Convolutions);
+        assert!(!Dry::Silence.passes(CONVOLUTION));
+        assert!(Dry::Convolutions.passes(CONVOLUTION) && !Dry::Convolutions.passes(2));
+        assert!(Dry::All.passes(CONVOLUTION) && Dry::All.passes(2));
     }
 }
