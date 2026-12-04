@@ -42,8 +42,9 @@ Settings can be changed in the game with F1; see [The F1 menu](#the-f1-menu).
 
 Not solved: ray tracing outdoors (12 to 13 frames a second in the heaviest
 stretch measured, against 27 without it), long sessions that slow down as
-memory fills, wrong clothing and vehicle colours in some runs, and memory
-that is tight on 32 GB. The details are under
+memory fills, wrong clothing and vehicle colours in some runs, memory
+that is tight on 32 GB, and the experimental hardware ray tracing losing the
+card in about one run in five. The details are under
 [What we measured](#what-we-measured), and
 [Where help is wanted](#where-help-is-wanted) lists them for contributors.
 
@@ -85,6 +86,7 @@ On top of that are our own changes:
 | AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. With `-FrameGen`, AMD's frame generation too (FSR 3.1.6 on Windows 10). See [AMD FSR](#amd-fsr) |
 | Launcher window (`VIctory-Launcher.cmd`) | Looks at the PC and at what a start needs, with buttons to build, to fetch AMD's or NVIDIA's files, to preload the shaders and to play. See [The launcher window](#the-launcher-window) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
+| Texture blocks that hold little (`54d14ef`, `6c8555f`, `1d1b2d3`) | Such blocks get Windows' lowest residency priority, and with hardware ray tracing their textures are moved into fuller blocks so they empty and go back to the card (0.2 to 0.5 GB). See [Frame times and the 1% and 0.1% lows](#frame-times-and-the-1-and-01-lows) |
 
 ## How to run it
 
@@ -636,6 +638,16 @@ builder off).
   1.3 GB over its budget. **So the switch stays off** until the rest of the
   card's memory is held to a line as well, and until it has run longer than
   seven and a half minutes.
+- **3 December 2026: the card is still lost now and then.** Of 22 runs
+  with hardware ray tracing that reached the world, 4 lost the card, at 212
+  to 416 seconds, once still in the opening. It is not the card's memory:
+  shrinking the structures' budget by what the card was over (down to 192
+  MB) changed nothing (1 loss in 4 runs with it, none in 4 without) and was
+  taken out again, and moving textures (above) does not change it either.
+  The one report caught (diagnostics build, `VICTORY_D3D12_DRED=light`) puts
+  the fault in freed memory while the card was building a batch of
+  structures; which build of the batch is not known yet. Four runs with the
+  full report (`VICTORY_D3D12_DRED=1`) kept the card.
 - **Not compared yet:** the picture against the title's own ray tracing
   frame for frame (the pictures we took of the same scene look alike in
   light and exposure, but are of different shots), and the hitches.
