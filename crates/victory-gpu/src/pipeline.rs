@@ -463,6 +463,16 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// A title pipeline's shaders in short, for logs: stage and hash each
+/// ("" for none). Unlike [`host_pipeline`] it starts and counts nothing.
+pub(crate) fn shader_names(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    let p = pipeline(this);
+    p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>().join(" ")
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

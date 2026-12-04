@@ -5341,7 +5341,14 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+/// A view in another family is refused and logged ([`crate::cast::note`];
+/// `title`: the title's texture).
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    title: crate::object::This,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -5386,6 +5393,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return true;
     }
     if family(view) != family(own) {
+        let kind = if unordered { "unordered access" } else { "shader resource" };
+        crate::cast::note(kind, own, view, title, 0);
         once!(view, own, "view format of another family");
         return false;
     }
@@ -5547,7 +5556,7 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, resource) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5666,7 +5675,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, resource) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

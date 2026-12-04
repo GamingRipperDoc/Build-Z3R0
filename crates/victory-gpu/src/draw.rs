@@ -1776,6 +1776,24 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        // Views in another family than their host texture's are logged once
+        // (`crate::cast`); here, past the cache, only when views are made.
+        // Live views are in the order of `self.targets`.
+        let live = views.iter().filter_map(|(texture, desc)| texture.map(|t| (t, desc)));
+        for ((texture, desc), &title) in live.zip(&self.targets) {
+            if let Some(desc) = desc {
+                // SAFETY: a live resource.
+                let own = unsafe { texture.GetDesc() }.Format.0 as u32;
+                crate::cast::note("render target", own, desc.Format.0 as u32, title as crate::object::This, self.pipeline);
+            }
+        }
+        if let Some((texture, record)) = &dsv
+            && let Some(desc) = record.depth_desc()
+        {
+            // SAFETY: a live resource.
+            let own = unsafe { texture.GetDesc() }.Format.0 as u32;
+            crate::cast::note("depth", own, desc.Format.0 as u32, record.resource, self.pipeline);
+        }
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.

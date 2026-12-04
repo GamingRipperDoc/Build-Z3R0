@@ -731,6 +731,16 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own && format != target_format(own)).then_some(own)
 }
 
+/// The title's description of texture `this` in short, for logs: format,
+/// width, height, flags.
+pub(crate) fn title_shape(this: This) -> Option<(u32, u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some((d.format, d.width, d.height, d.flags))
+}
+
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
