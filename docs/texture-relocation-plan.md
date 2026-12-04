@@ -1,8 +1,9 @@
 # Texture relocation: a plan, and what was built
 
 Written 2026-12-03 from a reading of the code. Step 0 is in (diagnostics);
-steps 2-4 are built behind `VICTORY_RELOCATE=1`, off by default and not run
-yet (see "Built" at the end). Step 1 was not needed.
+steps 2-4 are built (`VICTORY_RELOCATE`), on by default with hardware ray
+tracing and off without it (see "Built" and "Measured" at the end). Step 1
+was not needed.
 
 ## Why
 
@@ -85,7 +86,11 @@ Whether the card can read a slot half-written while it is made again (the
 layer already rewrites live slots); how fast new pieces fill a draining
 block's room elsewhere.
 
-## Built (2026-12-03, `VICTORY_RELOCATE=1`, off by default)
+## Built (2026-12-03, `VICTORY_RELOCATE`)
+
+On by default with hardware ray tracing (`VICTORY_HW_RT=1`), where it was
+measured; off without it, where it was not. `VICTORY_RELOCATE=1` or `=0`
+sets it either way.
 
 Run on the title: see "Measured" at the end.
 

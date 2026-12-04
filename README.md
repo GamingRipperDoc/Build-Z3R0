@@ -448,6 +448,14 @@ What was tried, three runs each way:
   tracing on: past the scene change 19.3-19.6 fps against 14.3-14.5, frames
   of 100 ms or more 155-166 against 262-264, the longest about 1 s against
   1.6-4.7 s; the opening the same. Two complete runs each way. On by default.
+- **Moving textures out of nearly empty blocks** (texture blocks go back to
+  the card only when empty; `VICTORY_RELOCATE`), with hardware ray tracing
+  on: past the scene change the card used 14.0-14.3 GB against 14.5, 0.2-0.5
+  GB less, 4-6 fewer blocks, 2-8 blocks given back a run against none; frame
+  rate and lows the same; no black or stale textures in pictures of the
+  window. Three runs each way. On by default with hardware ray tracing, off
+  without it (not measured there); `VICTORY_RELOCATE=1` or `=0` sets it
+  either way. Details: `docs/texture-relocation-plan.md`.
 - **Where the slowest frames go:** preparing submissions on the CPU, 45-77 ms
   of a 110-250 ms frame, of which copying title memory up to the card 100-160
   MB at a time; the card's own wait 5-12 ms. Of the copies, most was the

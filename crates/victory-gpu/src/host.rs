@@ -11218,7 +11218,7 @@ impl Meter {
                         crate::pool::LOWEST.load(Ordering::Relaxed),
                         crate::pool::PRIORITIZED.load(Ordering::Relaxed),
                     );
-                    // `VICTORY_RELOCATE=1`: what texture relocation did.
+                    // What texture relocation did (with hardware ray tracing, or `VICTORY_RELOCATE=1`).
                     crate::resource::relocation_status();
                     #[cfg(feature = "diagnostics")]
                     if q0 > 0 {

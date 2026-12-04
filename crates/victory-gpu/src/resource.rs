@@ -2599,7 +2599,7 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     slot_evict(memory, idle_ms, IDLE_FRAMES);
-    // `VICTORY_RELOCATE=1`; without it, nothing.
+    // Texture relocation (with hardware ray tracing, or `VICTORY_RELOCATE=1`).
     relocate();
     if went > 0 {
         crate::host::trail(|| {
@@ -2675,12 +2675,26 @@ pub(crate) fn sparse_block_census() -> [u64; 7] {
 
 // Texture relocation (docs/texture-relocation-plan.md).
 
-/// Whether host copies are moved out of blocks of textures that hold little
-/// (`VICTORY_RELOCATE=1`; off by default, the A/B runs decide). See [`relocate`].
+/// Whether host copies are moved out of blocks of textures that hold little. See
+/// [`relocate`]. On by default with hardware ray tracing (`VICTORY_HW_RT=1`), where it
+/// was measured (2026-12-03, three runs each way past the scene change: the card's use
+/// 0.2 to 0.5 GB lower, frame rate and lows unchanged); off without it, where it was not.
+/// `VICTORY_RELOCATE=1` turns it on, `=0` off, either way.
 #[cfg(windows)]
 fn relocating() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELOCATE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| relocate_default(std::env::var("VICTORY_RELOCATE").ok().as_deref(), crate::hwrt::requested()))
+}
+
+/// [`relocating`] from the switch as set (`None`: not set) and whether hardware ray
+/// tracing is asked for.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relocate_default(switch: Option<&str>, ray_tracing: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ray_tracing,
+    }
 }
 
 /// Bytes of host copies [`relocate`] takes out at one look at most, and in all while
@@ -2838,7 +2852,7 @@ fn next_base(r: &Resource, this: This) -> u32 {
     }
 }
 
-/// `VICTORY_RELOCATE=1`: under pressure, moves host copies out of the blocks of textures
+/// When [`relocating`]: under pressure, moves host copies out of the blocks of textures
 /// that hold little, so that those blocks empty and go back to the card.
 ///
 /// A block goes back only when its last piece does (`crate::pool`). Past a scene change
@@ -3167,7 +3181,7 @@ pub(crate) fn pass_host_resource<'a>(this: This) -> Option<&'a windows::Win32::G
     host_resource(this)
 }
 
-/// The log line of texture relocation (`VICTORY_RELOCATE=1`), with the memory lines, when
+/// The log line of texture relocation ([`relocating`]), with the memory lines, when
 /// it did anything since the last one.
 #[cfg(windows)]
 pub(crate) fn relocation_status() {
@@ -4739,6 +4753,20 @@ mod tests {
             assert_eq!(skip(&busy), Some(Skip::Busy));
         }
         assert_eq!(skip(&Look { lately: true, ..movable }), Some(Skip::Lately));
+    }
+
+    /// Relocation is on with hardware ray tracing and off without it, unless the switch
+    /// says otherwise.
+    #[test]
+    fn relocation_follows_ray_tracing_unless_switched() {
+        assert!(relocate_default(None, true));
+        assert!(!relocate_default(None, false));
+        assert!(relocate_default(Some("1"), false));
+        assert!(!relocate_default(Some("0"), true));
+        assert!(relocate_default(Some(" 1 "), false));
+        // Anything else: as ray tracing goes.
+        assert!(relocate_default(Some("yes"), true));
+        assert!(!relocate_default(Some(""), false));
     }
 
     /// The copies of the blocks that hold least go first, block by block, within the
