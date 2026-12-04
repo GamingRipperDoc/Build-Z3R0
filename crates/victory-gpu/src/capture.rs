@@ -47,7 +47,7 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || keyed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || keyed(n) || asked(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
 /// With a capture folder: F9 pressed makes one coming frame a listed one (saved with its
@@ -79,6 +79,56 @@ fn keyed(n: u64) -> bool {
 
 #[cfg(not(feature = "diagnostics"))]
 fn keyed(_: u64) -> bool {
+    false
+}
+
+/// Frames ahead of the last present that a file-triggered capture is set
+/// to. Lists of the next frame may be recording already; targets and ops
+/// are collected while lists are recorded, so a frame that began is too late.
+const ASK_LEAD: u64 = 3;
+/// Wall time between looks for the trigger file.
+const ASK_EVERY_MS: u128 = 250;
+
+/// The frame a trigger file takes, if it is taken now: `pending` is the frame
+/// already set (it must have passed, or one capture would eat the next ask),
+/// `now` the last presented frame, `seen` whether the file exists.
+fn ask_frame(pending: u64, now: u64, seen: bool) -> Option<u64> {
+    (seen && (pending == u64::MAX || pending <= now)).then_some(now + ASK_LEAD)
+}
+
+/// With a capture folder: a file named `capture-now` in it makes a coming
+/// frame a listed one, and is deleted so it can be made again. For a player
+/// who cannot hit a frame number by hand. The folder is looked at a few times
+/// a second, at the first call after a present, never per draw.
+#[cfg(feature = "diagnostics")]
+fn asked(n: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(folder) = folder() else {
+        return false;
+    };
+    let now = crate::queue::presented();
+    if LOOKED.swap(now, Relaxed) != now {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed().as_millis() >= ASK_EVERY_MS) {
+            *last = Some(std::time::Instant::now());
+            let file = folder.join("capture-now");
+            let pending = FRAME.load(Relaxed);
+            if let Some(frame) = ask_frame(pending, now, file.exists())
+                && std::fs::remove_file(&file).is_ok()
+            {
+                FRAME.store(frame, Relaxed);
+                tracing::info!(frame, "capture-now: this frame is saved with its passes (VICTORY_CAPTURE)");
+            }
+        }
+    }
+    n == FRAME.load(Relaxed)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn asked(_: u64) -> bool {
     false
 }
 
@@ -393,17 +443,80 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
 }
 
+/// With `VICTORY_DUMP_VOLUMES=1` (and a capture folder): 3D textures the
+/// frames listed in `VICTORY_CAPTURE_FRAMES` write (unordered access) or
+/// read (shader views of pixel and compute passes) are saved at that
+/// frame's present too, their first, middle and last depth slices of level
+/// 0 as `frame-<n>-<i>-<resource>-<w>x<h>x<d>-f<format>-z<slice>.png`, at
+/// full size, normalized as the 2D targets are but over the whole volume
+/// (one scale for all its slices). [`dump_targets`] saves 2D textures only.
+/// For the colour grading's tables: whether they are built whole, along W
+/// too, or repeat or stay stale from slice to slice.
+fn volumes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_VOLUMES"))
+}
+
+/// Whether the host copy is a 3D texture.
+fn is_volume(copy: &crate::resource::HostTexture) -> bool {
+    // SAFETY: a live resource.
+    unsafe { copy.texture.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    let (targets_on, volumes) = (dump_on(), volumes_on());
+    if resource.is_null() || !(targets_on || volumes) || !listed(crate::queue::presented() + 1) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
+        // (Volumes only: no 2D target is saved.)
+        && (targets_on || is_volume(&copy))
     {
         targets.push((resource as usize, copy));
     }
+}
+
+/// Notes a title texture a pass of the frame being built reads through a
+/// shader view: kept for [`dump_targets`] if it is a 3D texture
+/// ([`volumes_on`]).
+pub(crate) fn note_read(resource: crate::object::This) {
+    if resource.is_null() || !volumes_on() || !listed(crate::queue::presented() + 1) {
+        return;
+    }
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !targets.iter().any(|&(r, _)| r == resource as usize)
+        && let Some(copy) = crate::resource::host_copy(resource)
+        && is_volume(&copy)
+    {
+        targets.push((resource as usize, copy));
+    }
+}
+
+/// The depth slices of a volume of `depth` slices that are saved: the
+/// first, the middle and the last, each once.
+fn volume_slices(depth: u32) -> Vec<u32> {
+    let mut slices = vec![0, depth.saturating_sub(1) / 2, depth.saturating_sub(1)];
+    slices.dedup();
+    slices
+}
+
+/// Of RGBA pixels of a volume's slices stacked (`width * height` each, slice
+/// after slice), the pixels of slice `z`; `None` past the end.
+fn volume_slice(rgba: &[u8], width: usize, height: usize, z: usize) -> Option<&[u8]> {
+    let size = width * height * 4;
+    rgba.get(z * size..(z + 1) * size)
+}
+
+/// The file name (without `.png`) of slice `z` of a volume saved by
+/// [`dump_volume`].
+fn volume_name(frame: u64, i: usize, resource: crate::object::This, d: &D3D12_RESOURCE_DESC, z: u32) -> String {
+    format!(
+        "frame-{frame}-{i:02}-{resource:?}-{}x{}x{}-f{}-z{z}",
+        d.Width, d.Height, d.DepthOrArraySize, d.Format.0
+    )
 }
 
 /// At the present of frame `frame`: saves the noted targets.
@@ -415,7 +528,12 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && volumes_on() {
+            let state = copy.state.load(Relaxed);
+            dump_volume(host, texture, state, frame, i, *resource as crate::object::This, &d);
+            continue;
+        }
+        if !dump_on() || d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
@@ -597,6 +715,114 @@ fn dump_one(
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }
         buffer.Unmap(0, None);
+    }
+}
+
+/// Saves [`volume_slices`] of level 0 of the 3D texture `texture` (in the
+/// state `state`), read back whole: its slices lie one after another in the
+/// readback, so it is normalized as one tall picture and cut into slices.
+#[allow(clippy::too_many_arguments)]
+fn dump_volume(
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+    state: u32,
+    frame: u64,
+    i: usize,
+    resource: crate::object::This,
+    d: &D3D12_RESOURCE_DESC,
+) {
+    let Ok(list) = host.new_list() else { return };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: an open list of ours and a live texture.
+    let read = unsafe {
+        if state != copy {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+        }
+        let read = read_back(&host.device, &list.list, texture);
+        if state != copy {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+        }
+        read
+    };
+    list.close();
+    host.execute(&[&list]);
+    let Some((buffer, footprint)) = read else { return };
+    let f = footprint.Footprint;
+    let (w, h, depth, pitch) = (f.Width as usize, f.Height as usize, f.Depth as usize, f.RowPitch as usize);
+    if w == 0 || h == 0 || depth == 0 {
+        return;
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the footprint's rows of
+    // every slice (rows `pitch` apart, slices `pitch * h`).
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h * depth);
+        let format = f.Format.0 as u32;
+        let diagonal = volume_diagonal(format, w, h, depth, pitch, rows);
+        if !diagonal.is_empty() {
+            tracing::info!(
+                frame,
+                ?resource,
+                width = w,
+                height = h,
+                depth,
+                format,
+                ?diagonal,
+                "volume texels (k, k, k), red green blue"
+            );
+        }
+        match to_rgba(format, w, h * depth, pitch, rows) {
+            Some(rgba) => {
+                for z in volume_slices(depth as u32) {
+                    if let Some(slice) = volume_slice(&rgba, w, h, z as usize) {
+                        save_full(&volume_name(frame, i, resource, d, z), w as u32, h as u32, slice);
+                    }
+                }
+            }
+            None => tracing::info!(format, ?resource, "volume not dumped: format"),
+        }
+        buffer.Unmap(0, None);
+    }
+}
+
+/// The colour channels of the texels (k, k, k) of a volume of 16- or
+/// 32-bit float RGBA texels read back in rows `pitch` bytes apart (slices
+/// `pitch * h`): of a colour table, its grey ramp. Empty for other formats.
+fn volume_diagonal(format: u32, w: usize, h: usize, depth: usize, pitch: usize, rows: &[u8]) -> Vec<[f32; 3]> {
+    let n = match format {
+        1..=2 => 16,
+        9..=10 => 8,
+        _ => return Vec::new(),
+    };
+    (0..w.min(h).min(depth))
+        .filter_map(|k| {
+            let b = rows.get((k * h + k) * pitch + k * n..)?.get(..n)?;
+            Some([0, 1, 2].map(|c| {
+                if n == 16 {
+                    f32::from_bits(u32::from_le_bytes(b[4 * c..4 * c + 4].try_into().unwrap_or([0; 4])))
+                } else {
+                    half(u16::from_le_bytes([b[2 * c], b[2 * c + 1]]))
+                }
+            }))
+        })
+        .collect()
+}
+
+/// Saves 8-bit RGBA pixels (`width * height`, no row padding) as
+/// `<name>.png` at full size (a volume's slices are small).
+fn save_full(name: &str, width: u32, height: u32, rgba: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let path = folder.join(format!("{name}.png"));
+    match std::fs::write(&path, png(width, height, &rgb)) {
+        Ok(()) => tracing::info!(path = %path.display(), "volume slice saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "volume slice not saved"),
     }
 }
 
@@ -971,6 +1197,80 @@ mod tests {
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn a_trigger_file_takes_a_frame_not_yet_recording() {
+        // No file: nothing. A file: a few frames ahead of the last present.
+        assert_eq!(super::ask_frame(u64::MAX, 100, false), None);
+        assert_eq!(super::ask_frame(u64::MAX, 100, true), Some(100 + super::ASK_LEAD));
+        // A capture still ahead keeps the file for later; a passed one does not.
+        assert_eq!(super::ask_frame(103, 100, true), None);
+        assert_eq!(super::ask_frame(103, 103, true), Some(103 + super::ASK_LEAD));
+    }
+
+    #[test]
+    fn a_volume_is_saved_at_its_first_middle_and_last_slices() {
+        assert_eq!(super::volume_slices(33), vec![0, 16, 32]);
+        assert_eq!(super::volume_slices(64), vec![0, 31, 63]);
+        assert_eq!(super::volume_slices(2), vec![0, 1]);
+        assert_eq!(super::volume_slices(1), vec![0]);
+        assert_eq!(super::volume_slices(0), vec![0]);
+    }
+
+    #[test]
+    fn volume_slices_are_cut_from_the_stacked_picture() {
+        // Two slices of 2 x 1 pixels: slice 1 is the last 8 bytes.
+        let rgba: Vec<u8> = (0..16).collect();
+        assert_eq!(super::volume_slice(&rgba, 2, 1, 0), Some(&rgba[..8]));
+        assert_eq!(super::volume_slice(&rgba, 2, 1, 1), Some(&rgba[8..]));
+        assert_eq!(super::volume_slice(&rgba, 2, 1, 2), None);
+    }
+
+    #[test]
+    fn a_volume_slice_is_named_with_its_depth_and_slice() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 33,
+            Height: 33,
+            DepthOrArraySize: 33,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ..Default::default()
+        };
+        let resource = 0x1234usize as crate::object::This;
+        assert_eq!(
+            super::volume_name(7, 3, resource, &d, 16),
+            format!("frame-7-03-{resource:?}-33x33x33-f10-z16")
+        );
+    }
+
+    #[test]
+    fn the_diagonal_of_a_half_float_volume_is_read_across_slices() {
+        // 2 x 2 x 2 texels of R16G16B16A16_FLOAT, rows 16 bytes apart (two
+        // texels): texel (x, y, z) has red x, green y, blue z + 1.
+        let (w, h, d, pitch) = (2usize, 2usize, 2usize, 16usize);
+        let mut rows = vec![0u8; pitch * h * d];
+        let one = 0x3c00u16; // 1.0
+        let two = 0x4000u16; // 2.0
+        let as_half = |v: usize| [0, one, two][v];
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (z * h + y) * pitch + x * 8;
+                    for (c, v) in [as_half(x), as_half(y), as_half(z + 1), one].into_iter().enumerate() {
+                        rows[at + 2 * c..at + 2 * c + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            super::volume_diagonal(10, w, h, d, pitch, &rows),
+            vec![[0.0, 0.0, 1.0], [1.0, 1.0, 2.0]]
+        );
+        // Not a float RGBA format: nothing.
+        assert!(super::volume_diagonal(28, w, h, d, pitch, &rows).is_empty());
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,

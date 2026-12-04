@@ -29,6 +29,8 @@ param(
     [int]$Seconds = 325,
     # Pictures of the game window (and nothing else) at these seconds after the start: '150,200'.
     [string]$Shots = '',
+    # The pictures at full size (else half size): for small faults such as single bright specks.
+    [switch]$FullShots,
     # The scripted key presses that pass the title's first screen (seconds after input starts).
     [string]$Keys = '10:Enter,15:Enter,20:Enter',
     # release, or diag: the diagnostics build (slower; it names what it copies, and with
@@ -81,8 +83,8 @@ $logs = Join-Path $state 'logs'
 $began = Get-Date
 
 # Beside the run: pictures of the game window at the seconds asked for, then the title ended.
-$side = Start-Job -ArgumentList $repo, $Seconds, $Shots, $Out, $Name -ScriptBlock {
-    param($repo, $seconds, $shots, $out, $name)
+$side = Start-Job -ArgumentList $repo, $Seconds, $Shots, $Out, $Name, [bool]$FullShots -ScriptBlock {
+    param($repo, $seconds, $shots, $out, $name, $full)
     Add-Type -AssemblyName System.Drawing
     Add-Type @'
 using System;
@@ -111,8 +113,8 @@ public static class TestRunWindow {
         # 1: the client area only; 2: what the window draws itself, also when it is covered.
         [void][TestRunWindow]::PrintWindow($p.MainWindowHandle, $dc, 3)
         $g.ReleaseHdc($dc); $g.Dispose()
-        # Half size: enough to see whether the picture is right.
-        $small = New-Object Drawing.Bitmap $bmp, ([int]($w / 2)), ([int]($h / 2))
+        # Half size: enough to see whether the picture is right (-FullShots: as drawn).
+        $small = if ($full) { New-Object Drawing.Bitmap $bmp } else { New-Object Drawing.Bitmap $bmp, ([int]($w / 2)), ([int]($h / 2)) }
         $small.Save((Join-Path $out "$name-$s.png"), [Drawing.Imaging.ImageFormat]::Png)
         $small.Dispose(); $bmp.Dispose()
     }
