@@ -2475,6 +2475,25 @@ impl HwRtManager {
                                         }
                                         Some(m)
                                     } else {
+                                        // Not readable now: nothing checks the indices against
+                                        // the vertex count, and an index past it has the card
+                                        // read past the vertex buffer. Counted to tell how often
+                                        // (a card lost in a build wave, 2026-12-03: page fault
+                                        // in freed memory, not yet placed).
+                                        static UNREAD_IB: AtomicU64 = AtomicU64::new(0);
+                                        let n = UNREAD_IB.fetch_add(1, Ordering::Relaxed);
+                                        if n < 16 || (n + 1).is_power_of_two() {
+                                            tracing::warn!(
+                                                rehydrate = b.is_rehydrate,
+                                                update = was_update_req,
+                                                dest = format_args!("{:#x}", b.dest_va),
+                                                ib = format_args!("{index_buffer:#x}"),
+                                                icount,
+                                                vertex_count,
+                                                times = n + 1,
+                                                "hwrt: BLAS index buffer not readable, its indices unchecked"
+                                            );
+                                        }
                                         None
                                     };
                                     if let Some(max_idx) = scanned_max
