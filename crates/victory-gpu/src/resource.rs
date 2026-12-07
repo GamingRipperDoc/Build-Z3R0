@@ -1631,6 +1631,39 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     same.then(|| found(other))
 }
 
+/// Says (once per kind of pair, at most 64 lines) that a texture the host
+/// renders to or writes, described by `desc`, was made at `address`, where
+/// `other`, another such texture, starts. On the console the two are one
+/// memory (a depth buffer read through a float texture placed over it, say);
+/// on the host each has its own contents, and [`alias_of`] pairs only a
+/// texture the title fills with a colour target. Diagnostics for a texture
+/// that reads empty where the title wrote the other. Called under
+/// `TARGETS_AT`'s lock.
+#[cfg(windows)]
+fn shared_target(address: u64, other: This, desc: &ResourceDesc) {
+    let o = &resource(other).desc;
+    let pair = [
+        desc.width as u32,
+        desc.height,
+        desc.format,
+        desc.flags,
+        o.width as u32,
+        o.height,
+        o.format,
+        o.flags,
+    ];
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 64 && said.insert(pair) {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            other = ?other,
+            "a texture the host writes was made where another one starts: one memory on the console, two textures on the host (width, height, format, flags of the new one, then of the other): {pair:?}"
+        );
+    }
+}
+
 /// Says (once per kind of pair, at most 64 lines) that the texture the
 /// title placed at `address` ([`texture_at`]), `this`, lies inside the
 /// memory of a texture the host renders to or writes without starting
@@ -2622,65 +2655,364 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// For the log: of the texture blocks under a quarter full (`crate::pool`), the host copies
-/// in them the sweep could let go now ([`let_go_idle`]'s test, idle 5 s and held by their
-/// title texture alone) and those held by a slot or a list, each as (copies, bytes); and
-/// the blocks that hold only the former. A block goes back to the card only when it is
-/// empty: this says whether letting go would empty the ones that hold little.
+// The census of memory that could be given back (stage 0 of the port of ReVIctory's
+// card-memory fixes: counts only, nothing is let go, moved or unpinned).
+
+/// Why a part of the census ([`census_status`]) was not counted: a lock it only tries was
+/// busy (past its wait, for the slots), or its share of the census's time ran out.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Missed {
+    Busy,
+    Late,
+}
+
+/// Of the host copies in one block of textures ([`census_status`]): those the sweep could
+/// let go now (its own test, idle 5 s and 4 frames, held by their title texture alone),
+/// those that would be so if the free descriptor slots that keep them let go
+/// (`crate::descriptor::pins`), each as (copies, bytes); and the bytes of the rest.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    sweep: (u64, u64),
+    unpin: (u64, u64),
+    held: u64,
+}
+
+/// What would become of a block of textures ([`fate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// It holds only pieces given back that rest: it empties by itself.
+    Draining,
+    /// Letting go of the copies the sweep could let go now empties it.
+    Sweep,
+    /// That, with the free slots that keep copies in it let go, empties it.
+    SweepAndUnpin,
+    /// Something else is in it: a held copy, a busy one, or bytes no copy seen accounts for
+    /// (a copy taken out by relocation, the piece of a texture the title let go that a slot
+    /// keeps).
+    Stays,
+}
+
+/// What would become of a block of textures that holds `holds` bytes, `resting` of them in
+/// pieces that rest, with the copies in it as `t` says. Only an exact account counts.
+fn fate(holds: u64, resting: u64, t: &Tally) -> Fate {
+    if holds > 0 && holds == resting {
+        Fate::Draining
+    } else if t.sweep.0 > 0 && t.sweep.1 + resting == holds {
+        Fate::Sweep
+    } else if t.sweep.0 + t.unpin.0 > 0 && t.sweep.1 + t.unpin.1 + resting == holds {
+        Fate::SweepAndUnpin
+    } else {
+        Fate::Stays
+    }
+}
+
+/// The port plan's Item 1 (`VICTORY_POOL_EVACUATE`, not built yet): with the card's use at
+/// 85 % of its budget or more (where the pool keeps 2 empty blocks, not 64, so an emptied
+/// block goes back) and the free part of blocks that hold little (`crate::pool::sparse`) 4
+/// blocks or more, the most a look would let go (2 blocks); else nothing. The census says
+/// when it would act.
+fn evacuation(budget: u64, used: u64, sparse_free: u64, block: u64) -> Option<u64> {
+    (budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(85) && sparse_free >= 4 * block).then_some(2 * block)
+}
+
+/// Logs the census of memory that could be given back, every 10 seconds (by the 5 s line
+/// that calls it every other time); counts only, nothing is changed. `memory`: the card's
+/// budget and use, as `crate::host::Host::video_memory`.
 ///
-/// 2026-12-03, past the opening with ray tracing off: 7 to 14 blocks under a quarter full
-/// held 11 to 67 MB of textures in 450 to 900 MB of the card, every one of them held (the
-/// sweep could let go 0 to 1 MB). A drain that let go of what slot eviction may take there
-/// found 9,422 idle copies over 30 passes and might take 44: the rest are shown by slots
-/// shaders pick by index. Emptying those blocks needs the textures moved, not let go.
+/// - Blocks of textures under a quarter full and under a half (these with the former): how
+///   many and what they hold, those that empty by themselves, those letting go of what the
+///   sweep could let go now would empty, and those that and the free slots that keep copies
+///   there would ([`fate`]; "not known" without the slots, or if an idle heap took or gave
+///   back slots meanwhile); the bytes no copy seen accounts for. Blocks that changed while
+///   the table of textures was walked are left out of those predictions and counted
+///   ([`crate::pool::snapshot`]'s versions). Skipped, and said so, when no block is under
+///   half full or a lock only tried is busy (the pool, before the walk or after it; the
+///   table; the set of textures the host wrote). Whether Item 1's rule ([`evacuation`]) would
+///   act now (not known without a reading of the card's memory).
+/// - Descriptor slots (`crate::descriptor::pins`): free dynamic slots that keep a resource,
+///   by what may still read them, in all heaps and in heaps idle 10 s; the windows of title
+///   memory the sweep would let go but for other references, and of them those whose every
+///   other reference is such a slot (`crate::shadow::held_by_slots`).
+/// - The copy buffers of placed views read in another format (`crate::texture::through_census`).
+/// - How long each part took.
 ///
-/// Diagnostics builds only: it walks every title texture under the table's lock, which the
-/// sweep takes before each submission. A copy whose lock is held (being made) is passed by.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn sparse_block_census() -> [u64; 7] {
+/// The walk only tries the table's lock (the sweep holds it for long), the set of textures
+/// the host wrote (once, copied: draws ask it often), and each copy's lock (a busy copy is
+/// counted, and its block does not count). The list of descriptor heaps and each heap's
+/// slots are only tried too: busy, the slots are not counted and the figures that need them
+/// say so; the rest of the sample stands. Idle heaps are counted first, and an idle heap's
+/// count carries on from census to census until whole, then is kept while the heap stays as
+/// it was (`crate::descriptor::host::HostHeap::pins`): a heap whose count stopped costs the
+/// slot figures, and the figures with unpinning only if an idle heap's was not whole.
+///
+/// Each part has a share of the 5 ms the port plan allows (its criterion 1), counted from the
+/// start so that what one leaves goes to the next: the slots until 1.5 ms, the windows until
+/// 2, the copy buffers until 2.5, the walk until 4.5. A part asks the clock as it goes and,
+/// past its share, is not counted and says so ("their time ran out"; the walk with how far it
+/// got), the others standing. Outside the shares: the pool's two snapshots, the copy of the
+/// set of textures the host wrote, the second look at the heaps, the sums and the lines.
+/// shortcut: the shares are a guess, unmeasured; the first runs show which part runs out and
+/// how often (the walk over every titled texture is the likeliest).
+/// 2026-12-03, a diagnostics census past the opening with ray tracing off: 7 to 14 blocks
+/// under a quarter full held 11 to 67 MB of textures in 450 to 900 MB of the card, nearly
+/// all of it held by slots.
+#[cfg(windows)]
+pub(crate) fn census_status(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::Relaxed;
-    let holds = crate::pool::holds();
-    let sparse = |i: usize| holds.get(i).copied().flatten().is_some_and(|h| h > 0 && h * 4 < crate::pool::TEXTURE_BLOCK);
-    let mut held_in = vec![false; holds.len()];
-    let mut c = [0u64; 7];
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`: a texture leaves the table before it is freed,
-        // under the lock held here.
-        let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) {
-            continue;
+    let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1e3;
+    let began = std::time::Instant::now();
+    // The end of each part's share (see above).
+    let by = |us: u64| began + std::time::Duration::from_micros(us);
+    // The slots first, without the table's lock (`slot_evict` takes it itself). The list of
+    // heaps and each heap's slots are only tried (a heap made or dropped holds the list alone,
+    // queued behind readers that can make views): busy, the slots are not counted, and every
+    // figure with unpinning says so, so that none reads as a zero.
+    let crate::descriptor::SlotCensus { counts, unpinnable, each, all } = crate::descriptor::pins(by(1_500));
+    let none = crate::descriptor::Unpinnable::default();
+    let unpin_map = unpinnable.as_ref().unwrap_or(&none);
+    let slots_ms = ms(began);
+    let rest_began = std::time::Instant::now();
+    // The windows' and copy buffers' maps, the pool and the texture table are only tried: their
+    // holders can wait on the card (making a buffer or a block) or take long (the sweep).
+    let windows = crate::shadow::held_by_slots(unpin_map, by(2_000));
+    let through = crate::texture::through_census(by(2_500));
+    let others_ms = ms(rest_began);
+    let walk_began = std::time::Instant::now();
+    let snapped = crate::pool::snapshot();
+    let before = snapped.as_deref().unwrap_or_default();
+    let in_walk = |b: &Option<(u64, u64, u64)>| b.is_some_and(|(holds, _, _)| crate::pool::sparse_with(holds, true));
+    let mut tally = vec![Tally::default(); before.len()];
+    let mut busy = 0u64;
+    let wanted = before.iter().any(in_walk);
+    let table = if wanted {
+        match TEXTURES.try_lock() {
+            Ok(all) => Some(all),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
-        let Ok(made) = r.host.made.try_lock() else { continue };
-        let Some((host, twin)) = made.as_ref() else { continue };
-        let Some(block) = crate::pool::block_of(&host.texture).filter(|&b| sparse(b)) else { continue };
-        // What a move by a new upload could take ([`docs/texture-relocation-plan.md`], step 0):
-        // not written by the card, and without a twin. (Whether title memory still holds its
-        // bytes is not asked: that takes the copy's lock, held here.)
-        if !crate::texture::host_wrote(at) && twin.is_none() {
-            c[6] += host.bytes;
-        }
-        let used = r.host.used.load(Relaxed);
-        let idle = used != 0
-            && !crate::texture::host_wrote(at)
-            && crate::host::long_ago(used, 5_000, 4)
-            && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
-        if idle {
-            c[0] += 1;
-            c[1] += host.bytes;
-        } else {
-            c[2] += 1;
-            c[3] += host.bytes;
-            held_in[block] = true;
+    } else {
+        None
+    };
+    let table_busy = wanted && table.is_none();
+    // The set of textures the host wrote is only tried, once, and copied: `texture::forget`
+    // holds it while it waits for the copy buffers' map, which `texture::alias` holds while it
+    // makes a buffer; draws ask it often, so a try per copy would give many walks up.
+    // shortcut: a texture the host writes during the walk is not seen as written; a sample.
+    let host_written = table.as_ref().and_then(|_| crate::texture::host_written_now());
+    let host_written_busy = table.is_some() && host_written.is_none();
+    // The walk's time ran out: how many textures it walked, of all. A walk cut short predicts
+    // nothing (copies not seen leave their blocks unexplained).
+    let mut reach = None;
+    if let (Some(all), Some(host_written)) = (table, &host_written) {
+        for (i, &at) in all.iter().enumerate() {
+            if i % 256 == 0 && std::time::Instant::now() >= by(4_500) {
+                reach = Some((i, all.len()));
+                break;
+            }
+            // SAFETY: as in `let_go_idle`: a texture leaves the table before it is freed,
+            // under the lock held here.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else {
+                busy += 1;
+                continue;
+            };
+            let Some((host, _)) = made.as_ref() else { continue };
+            let Some((block, bytes)) = crate::pool::piece_of(&host.texture) else { continue };
+            let Some(t) = tally.get_mut(block).filter(|_| before.get(block).is_some_and(in_walk)) else { continue };
+            let used = r.host.used.load(Relaxed);
+            let idle = used != 0
+                && !host_written.contains(&at)
+                && crate::host::long_ago(used, 5_000, 4)
+                && std::sync::Arc::strong_count(host) == 1;
+            let more = if idle { crate::host::references(&host.texture).saturating_sub(1) } else { u32::MAX };
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+            if more == 0 {
+                t.sweep.0 += 1;
+                t.sweep.1 += bytes;
+            } else if unpin_map.get(raw) == Some(more) {
+                t.unpin.0 += 1;
+                t.unpin.1 += bytes;
+            } else {
+                t.held += bytes;
+            }
         }
     }
-    drop(all);
-    c[4] = (0..holds.len()).filter(|&i| sparse(i) && !held_in[i]).count() as u64;
-    // All the sparse blocks hold, pieces resting and pieces of textures the title let go
-    // that a slot still keeps among them: what the copies above do not account for.
-    c[5] = (0..holds.len()).filter(|&i| sparse(i)).filter_map(|i| holds[i]).sum();
-    c
+    // (No walk, or the pool busy after it: no block line, and the skip line says why.)
+    let walked = host_written.is_some() && reach.is_none();
+    let after = if walked { crate::pool::snapshot() } else { None };
+    let walk_ms = ms(walk_began);
+    // A heap counted idle that took or gave back slots since may have taken counted ones
+    // again, keeping what they keep, or marked them replayable: then, as without the slots,
+    // this sample's figures with unpinning are given as "not known", not as numbers.
+    let woken = unpinnable.is_ok().then(|| crate::descriptor::woken(&each));
+    let unpin_known = woken == Some(Some(0));
+    let woken = match woken {
+        None => "not known, an idle heap's slots were not counted".to_string(),
+        Some(None) => "not known, the list of descriptor heaps was busy".to_string(),
+        Some(Some(n)) => n.to_string(),
+    };
+    // By band (under a quarter, under a half): blocks, bytes held, draining, emptied by the
+    // sweep, by the sweep and unpinning, bytes not accounted for, changed under the walk.
+    let mut bands = [[0u64; 7]; 2];
+    let mut sparse_free = 0u64;
+    for (i, block) in before.iter().enumerate() {
+        let Some((holds, resting, version)) = *block else { continue };
+        if crate::pool::sparse(holds) {
+            sparse_free += crate::pool::TEXTURE_BLOCK - holds;
+        }
+        let t = tally[i];
+        // (The pool busy after the walk: every block.)
+        let changed = after.as_ref().and_then(|a| a.get(i).copied().flatten()).is_none_or(|(_, _, v)| v != version);
+        let end = fate(holds, resting, &t);
+        for (band, half) in bands.iter_mut().zip([false, true]) {
+            if !crate::pool::sparse_with(holds, half) {
+                continue;
+            }
+            band[0] += 1;
+            band[1] += holds;
+            if changed {
+                band[6] += 1;
+                continue;
+            }
+            band[5] += holds.saturating_sub(t.sweep.1 + t.unpin.1 + t.held + resting);
+            match end {
+                Fate::Draining => band[2] += 1,
+                Fate::Sweep => {
+                    band[3] += 1;
+                    band[4] += 1;
+                }
+                Fate::SweepAndUnpin => band[4] += 1,
+                Fate::Stays => {}
+            }
+        }
+    }
+    // Without a reading of the card's memory, whether Item 1 would act is not known (not "no").
+    let act = memory.map_or_else(
+        || "not known (the card's memory not read".to_string(),
+        |[budget, used, ..]| {
+            let acts = evacuation(budget, used, sparse_free, crate::pool::TEXTURE_BLOCK).is_some();
+            format!("{} (use {} MB of a budget of {} MB", if acts { "yes" } else { "no" }, used >> 20, budget >> 20)
+        },
+    );
+    if after.is_some() {
+        let band = |b: &[u64; 7]| {
+            format!(
+                "{} blocks holding {} MB, {} already draining (only resting pieces), {} would empty by letting go of what \
+                 the sweep could let go now (Item 1), {} with the free slots that keep copies there unpinned too (Items 1 \
+                 and 3), {} MB no copy seen accounts for",
+                b[0],
+                b[1] >> 20,
+                b[2],
+                b[3],
+                if unpin_known { b[4].to_string() } else { "not known".to_string() },
+                b[5] >> 20
+            )
+        };
+        tracing::info!(
+            "memory census, texture blocks (sparse rule: {}): under a quarter full: {}; under a half (those under a quarter \
+             among them): {}; {} blocks changed under the walk (left out of the predictions: {} under a quarter, {} under a \
+             half), {busy} copies busy; Item 1's rule would act now: {act}, {} MB free in sparse blocks); idle heaps that \
+             took or gave back slots during the census: {woken} (if any or not known, the figures with \
+             unpinning are not known)",
+            if crate::pool::relocate_half() { "half" } else { "quarter" },
+            band(&bands[0]),
+            band(&bands[1]),
+            bands[1][6],
+            bands[0][6],
+            bands[1][6],
+            sparse_free >> 20,
+        );
+    } else {
+        let why = if snapped.is_none() {
+            "the pool was busy".to_string()
+        } else if !wanted {
+            "no block under half full".to_string()
+        } else if table_busy {
+            "the texture table was busy".to_string()
+        } else if host_written_busy {
+            "the set of textures the host wrote was busy".to_string()
+        } else if let Some((walked, all)) = reach {
+            format!("its time ran out ({walked} of {all} textures walked)")
+        } else {
+            "the pool was busy after the walk".to_string()
+        };
+        tracing::info!("memory census, texture blocks: block walk skipped: {why}");
+    }
+    // Why a part was not counted, for its line.
+    let why_not = |m: Missed, busy: &'static str| if m == Missed::Late { "their time ran out" } else { busy };
+    let windows = windows.map_or_else(
+        |m| format!("windows of title memory: not counted, {}", why_not(m, "their map was busy")),
+        |[n, card, pc, unpin, unpin_card, unpin_pc, unknown]| {
+            let unpin = if unpin_known {
+                format!("{unpin} ({} MB on the card, {} MB in PC memory)", unpin_card >> 20, unpin_pc >> 20)
+            } else {
+                "not known".to_string()
+            };
+            format!(
+                "windows of title memory idle but for other references: {n} ({} MB on the card, {} MB in PC memory), of \
+                 them every other reference an unpinnable slot: {unpin}; windows left out, their bytes not known: \
+                 {unknown}",
+                card >> 20,
+                pc >> 20,
+            )
+        },
+    );
+    // Each heap counted with such slots, most first: every heap, or those counted before a
+    // heap's count stopped (the totals are then not counted, but these stand).
+    let mut most: Vec<_> = each.iter().filter(|p| p.kinds.iter().any(|&n| n > 0)).collect();
+    most.sort_by_key(|p| std::cmp::Reverse(p.kinds.iter().sum::<u64>()));
+    let by_heap = most
+        .iter()
+        .map(|p| format!("{}: {}/{}/{}{}", p.id, p.kinds[0], p.kinds[1], p.kinds[2], if p.idle { " idle" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let slots = counts.map_or_else(
+        |m| {
+            let why = why_not(m, "the list of descriptor heaps or a heap's slots were busy");
+            if all == 0 {
+                return format!("not counted, {why}");
+            }
+            format!(
+                "not counted, {why}; heaps counted before the stop: {} of {all}, {} with any (identity: dead / \
+                 replayable / neither, idle if so): {by_heap}",
+                each.len(),
+                most.len(),
+            )
+        },
+        |[dead, replayable, neither, idle_dead, idle_replayable, idle_neither]| {
+            format!(
+                "free dynamic slots keeping a resource: {dead} dead and never replayable, {replayable} replayable, \
+                 {neither} neither; in heaps that took no slot for 10 s: {idle_dead}, {idle_replayable}, {idle_neither} \
+                 (the first are the slots unpinnable when counted); by heap, {} of {} heaps with any (identity: dead / \
+                 replayable / neither, idle if so): {by_heap}",
+                most.len(),
+                each.len(),
+            )
+        },
+    );
+    tracing::info!(
+        "memory census, descriptor slots: {slots}; {windows}; idle heaps that took or gave back slots during the \
+         census: {woken} (if any or not known, the unpinnable slots and windows of this sample do not count)"
+    );
+    let copies = through.map_or_else(
+        |m| format!("not counted, {}", why_not(m, "their map was busy")),
+        |[n, bytes, trim, trim_bytes]| {
+            format!(
+                "{n} ({} MB), of them idle 10 s and held by nothing else (Item 4 would trim them): {trim} ({} MB)",
+                bytes >> 20,
+                trim_bytes >> 20
+            )
+        },
+    );
+    tracing::info!(
+        "memory census, format-copy buffers: {copies}; the census took {:.2} ms (slots {slots_ms:.2}, windows and copy \
+         buffers {others_ms:.2}, blocks {walk_ms:.2})",
+        ms(began),
+    );
 }
 
 // Texture relocation (docs/texture-relocation-plan.md).
@@ -3208,12 +3540,13 @@ pub(crate) fn relocation_status() {
     if d[..19].iter().all(|&n| n == 0) {
         return;
     }
+    let sparse = if crate::pool::relocate_half() { "a half" } else { "a quarter" };
     tracing::info!(
-        "texture relocation (VICTORY_RELOCATE=1) since the line before: {} looks ({} ms); {} host copies in blocks under a \
-         quarter full looked at, {} movable ({} not by their kind, {} busy, {} used in the last second); {} taken out to be made \
-         again ({} MB), {} slots made due; {} made again by the texture pass ({} of them in a block under a quarter full after \
+        "texture relocation (VICTORY_RELOCATE=1) since the line before: {} looks ({} ms); {} host copies in blocks under {sparse} \
+         full looked at, {} movable ({} not by their kind, {} busy, {} used in the last second); {} taken out to be made \
+         again ({} MB), {} slots made due; {} made again by the texture pass ({} of them in a block under {sparse} full after \
          all); put back: {} asked for first by a draw or a write, {} no place when the pass came, {} not made again in {} s; not \
-         taken out: {} no room in the blocks a quarter full or more, {} lock held, {} held by a list or a slot the pass does not \
+         taken out: {} no room in the blocks {sparse} full or more, {} lock held, {} held by a list or a slot the pass does not \
          make again, {} changed meanwhile; {} blocks of textures given back to the card; out now: {} copies, {} MB; not \
          movable by their kind since the start: {} made level by level, {} with a twin, {} written by the card, {} aliased, {} \
          last upload not readable, {} last upload not noted, {} last upload from another level, {} a new copy at another level",
@@ -4096,10 +4429,14 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            // Still under the lock: the texture there before is alive (a
+            // texture leaves the table before it is freed).
+            if let Some(other) = targets.insert(resource.data() as u64, at)
+                && other != at
+            {
+                shared_target(resource.data() as u64, other as This, &desc);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -4763,6 +5100,39 @@ mod tests {
             assert_eq!(skip(&busy), Some(Skip::Busy));
         }
         assert_eq!(skip(&Look { lately: true, ..movable }), Some(Skip::Lately));
+    }
+
+    /// The census counts a block only on an exact account: resting pieces count, a block of
+    /// resting pieces alone drains by itself, and one held, busy (unseen) or unexplained
+    /// byte keeps it.
+    #[test]
+    fn a_block_empties_only_if_every_byte_is_accounted_for() {
+        const MB: u64 = 1 << 20;
+        let t = |sweep: (u64, u64), unpin: (u64, u64), held: u64| Tally { sweep, unpin, held };
+        let none = t((0, 0), (0, 0), 0);
+        assert_eq!(fate(4 * MB, 4 * MB, &none), Fate::Draining);
+        assert_eq!(fate(0, 0, &none), Fate::Stays);
+        assert_eq!(fate(5 * MB, MB, &t((2, 4 * MB), (0, 0), 0)), Fate::Sweep);
+        assert_eq!(fate(5 * MB, MB, &t((1, 2 * MB), (1, 2 * MB), 0)), Fate::SweepAndUnpin);
+        assert_eq!(fate(5 * MB, 0, &t((0, 0), (2, 5 * MB), 0)), Fate::SweepAndUnpin);
+        // A held copy, or bytes nothing seen accounts for (a busy copy's): it stays.
+        assert_eq!(fate(5 * MB, MB, &t((1, 2 * MB), (0, 0), 2 * MB)), Fate::Stays);
+        assert_eq!(fate(5 * MB, MB, &t((1, 2 * MB), (0, 0), 0)), Fate::Stays);
+        // More accounted for than held (a piece seen twice): not counted either.
+        assert_eq!(fate(5 * MB, MB, &t((2, 6 * MB), (0, 0), 0)), Fate::Stays);
+    }
+
+    /// Item 1's rule acts from 85 % of the budget with 4 blocks free in sparse blocks, and
+    /// lets go of 2 blocks a look at most; four blocks that each hold one 1 MiB copy (252
+    /// MiB free) are not enough.
+    #[test]
+    fn evacuation_acts_from_85_percent_with_four_blocks_free() {
+        const BLOCK: u64 = 64 << 20;
+        assert_eq!(evacuation(1000, 850, 4 * BLOCK, BLOCK), Some(2 * BLOCK));
+        assert_eq!(evacuation(1000, 849, 4 * BLOCK, BLOCK), None);
+        assert_eq!(evacuation(1000, 1200, 4 * BLOCK, BLOCK), Some(2 * BLOCK));
+        assert_eq!(evacuation(1000, 900, 4 * (BLOCK - (1 << 20)), BLOCK), None);
+        assert_eq!(evacuation(0, 0, 4 * BLOCK, BLOCK), None);
     }
 
     /// Relocation is on with hardware ray tracing and off without it, unless the switch

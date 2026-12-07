@@ -695,6 +695,23 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// What the frame-rate line took of [`CARD_CLOCK_US`]`[0]` and [`COPY_BACK`]`[0]` so far, for the FPS counter's
+/// totals ([`so_far`]).
+static LINE_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes `counter` for the frame-rate line (back to 0), adding what it held to `taken`.
+pub(crate) fn take_for_line(counter: &std::sync::atomic::AtomicU64, taken: &std::sync::atomic::AtomicU64) -> u64 {
+    let n = counter.swap(0, Ordering::Relaxed);
+    taken.fetch_add(n, Ordering::Relaxed);
+    n
+}
+
+/// A counter the frame-rate line takes ([`take_for_line`]), as a total since the start. Exact on the thread that
+/// takes it, the presenting thread, where the FPS counter reads it.
+pub(crate) fn so_far(taken: &std::sync::atomic::AtomicU64, counter: &std::sync::atomic::AtomicU64) -> u64 {
+    taken.load(Ordering::Relaxed) + counter.load(Ordering::Relaxed)
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -771,7 +788,9 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let idle = take_for_line(&CARD_CLOCK_US[0], &LINE_TAKEN[0]);
+    let [idle, behind, stood] =
+        [idle, CARD_CLOCK_US[1].swap(0, Ordering::Relaxed), CARD_CLOCK_US[2].swap(0, Ordering::Relaxed)].map(|us| us as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -1091,6 +1110,13 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    /// The last value the card has signalled on the submission fence.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn fence_completed(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fence.GetCompletedValue() }
     }
 }
 
@@ -2818,6 +2844,9 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Snapshots of named textures (`VICTORY_SNAP`, `crate::capture::snaps_after`).
+    #[cfg(feature = "diagnostics")]
+    snaps: Vec<crate::capture::Snap<crate::capture::Mapped>>,
 }
 
 impl Deferred {
@@ -6119,8 +6148,18 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
+                    for (p, &i) in flight.order.iter().enumerate() {
                         read_backs(flight.lists[i].host());
+                        // Snapshots at each list's last naming, after all its runs.
+                        #[cfg(feature = "diagnostics")]
+                        if crate::capture::snap_on()
+                            && let Some(times) =
+                                crate::capture::last_run(&flight.order, p, |a, b| a == b)
+                        {
+                            crate::capture::snaps_ran(flight.lists[i].host(), flight.fence, times);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        let _ = p;
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -6709,8 +6748,22 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
+                        for (p, &i) in flight.order.iter().enumerate() {
                             read_backs(flight.lists[i].host());
+                            // Snapshots at each list's last naming, after all its runs.
+                            #[cfg(feature = "diagnostics")]
+                            if crate::capture::snap_on()
+                                && let Some(times) =
+                                    crate::capture::last_run(&flight.order, p, |a, b| a == b)
+                            {
+                                crate::capture::snaps_ran(
+                                    flight.lists[i].host(),
+                                    flight.fence,
+                                    times,
+                                );
+                            }
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = p;
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -7188,8 +7241,15 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // The value signalled after each group (snapshots' hand-overs below).
+        #[cfg(feature = "diagnostics")]
+        let (snapping, mut signalled) = (crate::capture::snap_on(), Vec::new());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
+            #[cfg(feature = "diagnostics")]
+            if snapping {
+                signalled.push(*submitted);
+            }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -7302,10 +7362,28 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
-        for list in runs {
+        for (i, list) in runs.iter().enumerate() {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
+            // Snapshots at each list's last naming, after all its runs, with
+            // that naming's group's value with timing on, else the one group's.
+            // shortcut: a list named n > 1 times runs n times before this,
+            // into the same snapshot buffers: they are named `-ran<n>x`
+            // (`capture::Book::ran`); split the submission if each run's are needed.
+            #[cfg(feature = "diagnostics")]
+            if snapping
+                && let Some(times) = crate::capture::last_run(runs, i, |a, b| std::ptr::eq(*a, *b))
+            {
+                let value = if signalled.len() == runs.len() {
+                    signalled[i]
+                } else {
+                    signalled.last().copied().unwrap_or_default()
+                };
+                crate::capture::snaps_ran(list, value, times);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = i;
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
@@ -7865,6 +7943,8 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.recycle_read_backs();
+        #[cfg(feature = "diagnostics")]
+        crate::capture::snaps_dropped(std::mem::take(&mut self.deferred().snaps));
         drop(std::mem::take(&mut *self.deferred()));
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8390,20 +8470,31 @@ impl HostList {
     /// texts in order and names the commands a fault stopped among.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn note_op(&self, what: impl FnOnce() -> String) {
-        self.note(what, None);
+        self.note(what, None, None);
+    }
+
+    /// As [`HostList::note_op`], with the capture line going to `frame`'s
+    /// file when it is `Some` (the frame a snapshot was chosen for).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_op_in(&self, frame: Option<u64>, what: impl FnOnce() -> String) {
+        self.note(what, None, frame);
     }
 
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
     /// `(address, bytes)`: the report places the faulting address in it.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn note_read(&self, what: impl FnOnce() -> String, range: (u64, u64)) {
-        self.note(what, Some(range));
+        self.note(what, Some(range), None);
     }
 
     #[cfg(feature = "diagnostics")]
-    fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+    fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>, frame: Option<u64>) {
+        let id = std::ptr::from_ref(self) as usize;
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            match frame {
+                Some(f) => crate::capture::op_selected(f, id, what),
+                None => crate::capture::op(id, what),
+            }
             return;
         }
         {
@@ -8414,7 +8505,10 @@ impl HostList {
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
-            crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
+            match frame {
+                Some(f) => crate::capture::op_selected(f, id, || what.clone()),
+                None => crate::capture::op(id, || what.clone()),
+            }
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;
             // SAFETY: an open list; the marker is copied when recorded.
@@ -8521,6 +8615,29 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The state this list has `copy` in so far, if it has used it (adds
+    /// nothing to the tracker).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn tracked_state(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<u32> {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .get(&(std::sync::Arc::as_ptr(copy) as usize))
+            .map(|s| s.1)
+    }
+
+    /// Runs `f` on this list's snapshots ([`crate::capture::snaps_after`]),
+    /// under its deferred lock.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn snaps<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<crate::capture::Snap<crate::capture::Mapped>>) -> R,
+    ) -> R {
+        f(&mut self.deferred().snaps)
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -10973,11 +11090,6 @@ impl Meter {
         }
     }
 
-    /// Whether the next frame counted makes the frame-rate line.
-    fn line_due(&self) -> bool {
-        self.since.elapsed() >= std::time::Duration::from_secs(1)
-    }
-
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
@@ -11042,9 +11154,8 @@ impl Meter {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
         });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
+        let back = [take_for_line(&COPY_BACK[0], &LINE_TAKEN[1]), COPY_BACK[1].swap(0, Ordering::Relaxed)];
+        let [back_ms, back_mb] = [0, 1].map(|i| back[i] as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
@@ -11171,8 +11282,9 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
+                let memory = host().and_then(|h| h.video_memory());
                 if let Some([budget, used, blocks, buffers, targets, line, by_gate, to_come, block_room]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    crate::resource::room_terms(memory)
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
@@ -11220,22 +11332,12 @@ impl Meter {
                     );
                     // What texture relocation did (with hardware ray tracing, or `VICTORY_RELOCATE=1`).
                     crate::resource::relocation_status();
-                    #[cfg(feature = "diagnostics")]
-                    if q0 > 0 {
-                        let [idle, idle_b, held, held_b, freeable, all_b, movable_b] = crate::resource::sparse_block_census();
-                        tracing::info!(
-                            "texture blocks under a quarter full (empty ones too: {q0}): they hold {idle} copies the sweep \
-                             could let go now ({} MB) and {held} held by a slot or a list ({} MB); {freeable} of those \
-                             holding something hold none of the latter; in all they hold {} MB, {} MB of it no title \
-                             texture's copy (resting, or kept by a slot after the title let go); {} MB of copies a new \
-                             upload could move (not written by the card, no twin)",
-                            idle_b >> 20,
-                            held_b >> 20,
-                            all_b >> 20,
-                            all_b.saturating_sub(idle_b + held_b) >> 20,
-                            movable_b >> 20,
-                        );
-                    }
+                }
+                // The census of memory that could be given back, every other line (10 s), with or
+                // without the room line (its block line needs `memory` only for Item 1's rule).
+                static CENSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if CENSUS.fetch_xor(true, Ordering::Relaxed) {
+                    crate::resource::census_status(memory);
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
@@ -11842,8 +11944,9 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
+            // The menu first: a counter shown or hidden from F1 counts from this present.
             p.menu.frame();
+            p.panel.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]

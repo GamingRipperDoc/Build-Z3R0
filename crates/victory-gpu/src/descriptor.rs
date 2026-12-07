@@ -899,16 +899,174 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// One host heap's pins, for the census ([`host::HostHeap::pins`]): its
+/// identity, whether it took no slot for a while, the moment of its last
+/// take and how many times it gave slots back as read, and its free dynamic slots that keep a resource, as those
+/// dead and never replayable, those replayable, and the rest.
+#[cfg(windows)]
+pub(crate) struct HeapPins {
+    pub(crate) id: u64,
+    pub(crate) idle: bool,
+    pub(crate) last_take: u64,
+    pub(crate) released: u64,
+    pub(crate) kinds: [u64; 3],
+}
+
+/// The resources the unpinnable slots of idle heaps keep (raw pointer -> how
+/// many such slots keep each), a map a heap ([`pins`]): a heap's whole count is
+/// shared, not copied, while the heap stays as it was.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct Unpinnable(Vec<std::sync::Arc<std::collections::HashMap<usize, u32>>>);
+
+#[cfg(windows)]
+impl Unpinnable {
+    /// How many unpinnable slots keep `raw`, over every idle heap; `None` if none.
+    pub(crate) fn get(&self, raw: usize) -> Option<u32> {
+        self.0.iter().filter_map(|map| map.get(&raw).copied()).reduce(|a, b| a + b)
+    }
+}
+
+/// What [`pins`] found.
+#[cfg(windows)]
+pub(crate) struct SlotCensus {
+    /// Over every host heap, the free dynamic slots that keep a resource,
+    /// those dead and never replayable, those replayable, and the rest, then
+    /// the same in idle heaps. `Err` if a heap's were not counted (why).
+    pub(crate) counts: Result<[u64; 6], crate::resource::Missed>,
+    /// The resources the dead ones of idle heaps keep: the slots that could
+    /// let go of what they keep. `Err` if an idle heap's were not counted.
+    pub(crate) unpinnable: Result<Unpinnable, crate::resource::Missed>,
+    /// Each heap counted, with its own figures ([`woken`] takes them back).
+    pub(crate) each: Vec<HeapPins>,
+    /// How many host heaps there were (0 if the list of heaps was busy).
+    pub(crate) all: usize,
+}
+
+/// For the census (`crate::resource::census_status`): the free dynamic slots
+/// of every host heap ([`SlotCensus`]; `host::HostHeap::pins`, which carries
+/// an idle heap's count on from census to census). The list of heaps is only
+/// tried (a heap made or dropped waits for it behind readers that can make
+/// views, and the census runs on the present thread): busy, nothing is
+/// counted. Idle heaps are counted first. A heap's count that stops (busy, or
+/// `until` passed) stops the rest: the figures are not counted, and if the
+/// heap stopped, or one not reached, is idle, the unpinnable slots either;
+/// where it stopped is logged.
+#[cfg(windows)]
+pub(crate) fn pins(until: std::time::Instant) -> SlotCensus {
+    use crate::resource::Missed;
+    let heaps = match SHADER_HEAPS.try_read() {
+        Ok(heaps) => heaps,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return SlotCensus { counts: Err(Missed::Busy), unpinnable: Err(Missed::Busy), each: Vec::new(), all: 0 };
+        }
+    };
+    let mut hosts: Vec<&host::HostHeap> = heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .filter_map(|&(_, _, at)| unsafe { &*(at as *const Heap) }.host.get()?.as_ref())
+        .collect();
+    // Idle heaps first: theirs alone make the figures with unpinning, and a busy heap's count
+    // (about 0.75 ms a heap of 2^20 slots, 2026-12-05, release) could spend the share first.
+    // Each heap's flag read once: read again within the sort it can change (a take, or the
+    // 10 s passing), and the sort may panic on an order that changes.
+    hosts.sort_by_cached_key(|h| !h.idle());
+    let mut counts = [0u64; 6];
+    let mut maps = Vec::new();
+    let mut each = Vec::new();
+    let mut stopped = None;
+    for (n, host) in hosts.iter().enumerate() {
+        match host.pins(until) {
+            Ok(t) => {
+                for (i, k) in t.kinds.into_iter().enumerate() {
+                    counts[i] += k;
+                    if t.idle {
+                        counts[3 + i] += k;
+                    }
+                }
+                maps.extend(t.unpinnable.filter(|map| !map.is_empty()));
+                each.push(HeapPins {
+                    id: host.id(),
+                    idle: t.idle,
+                    last_take: t.last_take,
+                    released: t.released,
+                    kinds: t.kinds,
+                });
+            }
+            Err(stop) => {
+                // An idle heap not counted, this one or one not reached: the unpinnable slots
+                // are not known either.
+                let idle_left = stop.idle || hosts[n + 1..].iter().any(|h| h.idle());
+                let sizes: Vec<u32> = hosts.iter().map(|h| h.dynamic_count()).collect();
+                let idle_n = hosts.iter().filter(|h| h.idle()).count();
+                stopped = Some((stop, n + 1, idle_left, sizes, idle_n));
+                break;
+            }
+        }
+    }
+    let all = hosts.len();
+    // Logged with the list of heaps let go: a heap made or dropped waits for it.
+    drop(hosts);
+    drop(heaps);
+    let Some((stop, at, idle_left, sizes, idle_n)) = stopped else {
+        return SlotCensus { counts: Ok(counts), unpinnable: Ok(Unpinnable(maps)), each, all };
+    };
+    let kind = if stop.idle {
+        "an idle one, carried on from there at the next census"
+    } else {
+        "a busy one, begun again at the next census"
+    };
+    // How far it got, to size the slots' share from a log (the slots line says only why).
+    tracing::info!(
+        "memory census, descriptor slots: stopped ({:?}) at slot {} of heap {at} of {all}, {kind}; dynamic slots a heap, \
+         idle ones first: {sizes:?} ({idle_n} idle); resources it noted so far: {}",
+        stop.why,
+        stop.at,
+        stop.noted
+    );
+    SlotCensus {
+        counts: Err(stop.why),
+        unpinnable: if idle_left { Err(stop.why) } else { Ok(Unpinnable(maps)) },
+        each,
+        all,
+    }
+}
+
+/// Of the heaps [`pins`] found idle, how many took or gave back slots since,
+/// or are gone: a slot counted unpinnable there may be taken again, keeping
+/// the same resource (a take sets the moment of the last take to now, so any
+/// take moves it), or marked replayable (a give-back marks slots already free
+/// too, and any give-back moves the count of them). `None` if the list of heaps is busy (only tried, as in
+/// [`pins`]): whether any took slots is not known then.
+#[cfg(windows)]
+pub(crate) fn woken(pins: &[HeapPins]) -> Option<u64> {
+    let heaps = match SHADER_HEAPS.try_read() {
+        Ok(heaps) => heaps,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let same = |p: &HeapPins| {
+        heaps.iter().any(|&(_, _, at)| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            matches!(unsafe { &*(at as *const Heap) }.host.get(),
+                Some(Some(h)) if h.id() == p.id && h.last_take() == p.last_take
+                    && h.released() == p.released)
+        })
+    };
+    Some(pins.iter().filter(|p| p.idle && !same(p)).count() as u64)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32, how: host::Released) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(id, first, n);
+        host.release(id, first, n, how);
     }
 }
 

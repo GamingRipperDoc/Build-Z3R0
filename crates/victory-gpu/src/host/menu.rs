@@ -16,11 +16,11 @@
 //! switches themselves. Console and ray tracing together are the launcher's
 //! profile (`-Profile series-x`, `series-s`, `series-x-rt`, `series-s-rt`).
 //!
-//! In every build, as the stats panel is. Drawn as
-//! that panel is: white text on a black box, copied onto the swap chain's
-//! buffer, in the middle of the picture.
+//! In every build, as the FPS counter (panel.rs) is: white text on a black
+//! box, copied onto the swap chain's buffer, in the middle of the picture;
+//! nothing while it is closed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -75,8 +75,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FSR", label: "AMD FSR (IN PLACE OF DLSS)", values: &[("off", "OFF"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("native", "NATIVE (NO UPSCALING)")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION",values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    // On unless "0" (the FPS counter, panel.rs). A file saved by the old menu may hold "1": still on, shown as "1"
+    // until changed.
+    Item { var: "VICTORY_PANEL", label: "FPS COUNTER (F3)", values: &[("", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
@@ -126,32 +127,6 @@ fn settings_file() -> Option<std::path::PathBuf> {
 /// it ready (the launcher asks for that whenever Streamline is there).
 fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
-}
-
-/// Whether the frame-rate line is shown at the top while the menu is closed
-/// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
-fn fps_line_on() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
-}
-
-/// That line: the frames rendered a second and, while frame generation shows more, those shown.
-fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
-        return None;
-    }
-    // The stats panel has that corner (F3), and says the same.
-    if super::panel::shown().load(Ordering::Relaxed) {
-        return None;
-    }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
-    }
-    Some(match crate::streamline::shown_per_frame() {
-        1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -289,8 +264,6 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
-    /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
-    painted: Option<String>,
     buffers: Option<Buffers>,
     failed: bool,
 }
@@ -304,7 +277,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, buffers: None, failed: false }
     }
 
     fn open() -> bool {
@@ -418,8 +391,7 @@ impl Menu {
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
-            "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
-            "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_PANEL" => super::panel::shown().store(value != "0", Ordering::Relaxed),
             _ => {}
         }
     }
@@ -566,13 +538,7 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
-        if self.failed {
-            return;
-        }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
-        let open = Self::open();
-        let line = if open { None } else { fps_line() };
-        if !open && line.is_none() {
+        if self.failed || !Self::open() {
             return;
         }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
@@ -580,28 +546,23 @@ impl Menu {
         let _ours = crate::replay::record::unrecorded();
         let scale = (height / 540).max(1);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            // shortcut: the old set is kept, never freed, as the card may still read it; this happens only when the
+            // scale or the format changes. Free it behind a confirmed fence if that ever comes often.
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        if self.painted != line {
-            self.painted = line.clone();
-            self.changed = true;
-        }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let lines = if self.changed { Some(self.lines()) } else { None };
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
             buffers.write(&lines);
         }
-        // The whole box in the middle, or of it the first line's part in the corner.
-        let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
-        };
+        // The box in the middle.
+        let (w, h) = size(scale);
         let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        let (x, y) = ((width - w) / 2, (height - h) / 2);
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -646,7 +607,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -663,7 +624,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -678,7 +639,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, rt, x, s, dlss) = (at(CONSOLE), at("VICTORY_MENU_RT"), at(X_RES), at(S_RES), at(DLSS));
@@ -713,7 +674,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {

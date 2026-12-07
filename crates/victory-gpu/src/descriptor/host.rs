@@ -123,6 +123,77 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How dynamic slots are given back ([`HostHeap::release`]): what may still
+/// read them later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Released {
+    /// By an owner whose recorded commands never run again: a submitted
+    /// list's snapshot after its submission ran (`crate::list::Detached`), or
+    /// a list's state let go (reset, or the list itself).
+    OwnerGone,
+    /// By a list that keeps its recorded commands after its submission ran
+    /// (`crate::list::tables_done`): submitted again without a reset, it
+    /// reads the slots once more.
+    Attached,
+}
+
+/// A dynamic slot's mark: last given back by an owner that is gone
+/// ([`Released::OwnerGone`]); cleared when the slot is taken again.
+const DEAD: u8 = 1;
+/// A dynamic slot's mark: given back by a list that may run again
+/// ([`Released::Attached`]) at some time; never cleared (a later owner cannot
+/// tell whether that recording is gone).
+const REPLAYABLE: u8 = 2;
+/// A heap whose [`HostHeap::dynamic`] took no slot for this long is idle
+/// ([`HostHeap::pins`]).
+const IDLE_HEAP_MS: u64 = 10_000;
+
+/// The census's count of an idle heap's dynamic slots ([`HostHeap::pins`]),
+/// carried from one census to the next: the heap's moment of last take, free
+/// slots and give-backs when it began, how far it got, and what it found;
+/// `whole` once it got to the end.
+#[derive(Default)]
+struct Carried {
+    key: (u64, u32, u64),
+    from: usize,
+    counts: [u64; 3],
+    unpinnable: std::collections::HashMap<usize, u32>,
+    whole: Option<std::sync::Arc<std::collections::HashMap<usize, u32>>>,
+}
+
+/// A heap's count of its free dynamic slots that keep a resource
+/// ([`HostHeap::pins`]).
+pub(crate) struct Tally {
+    /// Dead and never replayable, replayable, neither.
+    pub(crate) kinds: [u64; 3],
+    pub(crate) idle: bool,
+    /// The moment of its last take, as read.
+    pub(crate) last_take: u64,
+    /// How many times it gave slots back, as read before its count (any
+    /// give-back moves it).
+    pub(crate) released: u64,
+    /// An idle heap's: the resources its unpinnable slots keep (raw pointer
+    /// -> how many such slots keep each).
+    pub(crate) unpinnable: Option<std::sync::Arc<std::collections::HashMap<usize, u32>>>,
+}
+
+/// Where a heap's count stopped ([`HostHeap::pins`]): why, whether the heap
+/// is idle (its count carries on from there), the slot it got to, and how
+/// many resources it noted so far.
+pub(crate) struct Stopped {
+    pub(crate) why: crate::resource::Missed,
+    pub(crate) idle: bool,
+    pub(crate) at: usize,
+    pub(crate) noted: usize,
+}
+
+/// Whether a dynamic slot names nothing that can still run, and keeps a
+/// resource (`hinted`): free, dead, and never given back by a list that may
+/// run again. (Its heap must be idle too: [`HostHeap::pins`].)
+fn unpinnable_slot(taken: bool, marks: u8, hinted: bool) -> bool {
+    !taken && marks & (DEAD | REPLAYABLE) == DEAD && hinted
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -187,9 +258,20 @@ pub(crate) struct HostHeap {
     /// slot's lock with it: [`HostHeap::keep_ref`] finds a slot made again
     /// with what it holds without taking the lock.
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Where the search for free dynamic slots starts, which are taken
+    /// (by lists not yet reset), and each one's [`DEAD`] and [`REPLAYABLE`]
+    /// marks.
+    next: Mutex<(u32, Vec<bool>, Vec<u8>)>,
+    /// When [`HostHeap::dynamic`] last took slots (`crate::host::coarse_ms`;
+    /// 0: never): a heap that took none for a while is idle ([`HostHeap::pins`]).
+    last_take: std::sync::atomic::AtomicU64,
+    /// The census's count of this heap's slots while it is idle
+    /// ([`HostHeap::pins`]): only the census takes this lock.
+    carried: Mutex<Option<Carried>>,
+    /// How many times slots were given back ([`HostHeap::release`]): a
+    /// give-back marks slots already free without freeing any, so the carried
+    /// count is keyed on it too.
+    released: std::sync::atomic::AtomicU64,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2205,7 +2287,10 @@ impl HostHeap {
             pooled: Mutex::default(),
             pool_due: Mutex::default(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, vec![false; extra as usize], vec![0; extra as usize])),
+            last_take: std::sync::atomic::AtomicU64::new(0),
+            carried: Mutex::default(),
+            released: std::sync::atomic::AtomicU64::new(0),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2421,7 +2506,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let (next, taken, marks) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
@@ -2466,6 +2551,9 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
+        // A new owner: not dead until it is gone (replayable stays).
+        marks[first..first + n].iter_mut().for_each(|m| *m &= !DEAD);
+        self.last_take.store(crate::host::coarse_ms(), std::sync::atomic::Ordering::Relaxed);
         let free = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed).saturating_sub(n as u32);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
@@ -3793,11 +3881,17 @@ impl HostHeap {
         self.id
     }
 
+    /// How many dynamic slots this heap has (none in a sampler heap).
+    pub(crate) fn dynamic_count(&self) -> u32 {
+        self.dynamic
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
+    /// returned), only if `id` matches this host heap; `how` marks them
+    /// ([`DEAD`], [`REPLAYABLE`]).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32, how: Released) {
         if id != self.id {
             return;
         }
@@ -3805,6 +3899,7 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        self.released.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
@@ -3813,6 +3908,138 @@ impl HostHeap {
             slots.fill(false);
             self.note_room();
         }
+        let mark = match how {
+            Released::OwnerGone => DEAD,
+            Released::Attached => REPLAYABLE,
+        };
+        if let Some(marks) = guard.2.get_mut(at as usize..end) {
+            marks.iter_mut().for_each(|m| *m |= mark);
+        }
+    }
+
+    /// For the census (`crate::resource::census`): this heap's free dynamic
+    /// slots that keep a resource, as those dead and never replayable, those
+    /// replayable, and the rest; whether the heap took no slot for
+    /// [`IDLE_HEAP_MS`]; and if so, the resources the first kind keep (by raw
+    /// pointer, with how many such slots keep each). Read from the slots' raw
+    /// pointers ([`HostHeap::kept_raw`]), under `next`'s lock a part at a
+    /// time, so [`HostHeap::dynamic`] waits for one part at most. The lock is
+    /// only tried, again while busy until `until`, and no part is begun after
+    /// `until` (its holders scan briefly, but one may log, and the census runs
+    /// on the present thread): past it, `Err`, with where the count got to.
+    ///
+    /// An idle heap's count carries on from census to census, part by part,
+    /// while the heap neither takes nor gives back a slot (its moment of last
+    /// take, its free slots and its give-backs stay as they were): nothing else
+    /// changes a free dynamic slot (a slot is made only after it is taken), so
+    /// a whole count is kept and given again, without a scan, until one of
+    /// them moves. A
+    /// heap of 2^20 slots all noted takes about 70 ms (2026-12-05, release).
+    /// A busy heap's count begins again at each census.
+    /// shortcut: the parts of one census are not one moment (a slot given back
+    /// while they run is seen as it was then; one taken moves the moment of
+    /// the last take, which the census looks at again); a sample, not a promise.
+    pub(crate) fn pins(&self, until: std::time::Instant) -> Result<Tally, Stopped> {
+        self.pins_at(until, crate::host::coarse_ms())
+    }
+
+    /// [`HostHeap::pins`] as at `now` ([`crate::host::coarse_ms`]).
+    fn pins_at(&self, until: std::time::Instant, now: u64) -> Result<Tally, Stopped> {
+        const PART: usize = 4096;
+        let last_take = self.last_take();
+        let idle = now.saturating_sub(last_take) >= IDLE_HEAP_MS;
+        let key = (
+            last_take,
+            self.free.load(std::sync::atomic::Ordering::Relaxed),
+            self.released.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let end = self.dynamic as usize;
+        // Only the census takes this lock (one census at a time): never waited on.
+        let mut carried = self.carried.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = match carried.take() {
+            Some(c) if idle && c.key == key => c,
+            _ => Carried { key, ..Carried::default() },
+        };
+        let stopped = loop {
+            if c.whole.is_some() {
+                break None;
+            }
+            if c.from >= end {
+                c.whole = Some(std::sync::Arc::new(std::mem::take(&mut c.unpinnable)));
+                break None;
+            }
+            if std::time::Instant::now() >= until {
+                break Some(crate::resource::Missed::Late);
+            }
+            let guard = loop {
+                match self.next.try_lock() {
+                    Ok(guard) => break Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::hint::spin_loop(),
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            let Some(guard) = guard else {
+                break Some(crate::resource::Missed::Busy);
+            };
+            let to = (c.from + PART).min(end);
+            for i in c.from..to {
+                let (Some(&taken), Some(&marks)) = (guard.1.get(i), guard.2.get(i)) else { break };
+                let raw = self
+                    .kept_raw
+                    .get(self.count as usize + i)
+                    .map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire));
+                if taken || raw == 0 {
+                    continue;
+                }
+                if unpinnable_slot(taken, marks, raw != 0) {
+                    c.counts[0] += 1;
+                    if idle {
+                        // shortcut: the map's growth (a rehash of all it holds) runs within one
+                        // part, unbounded by the clock; a few times a whole count, the last the
+                        // dearest (milliseconds with hundreds of thousands of resources). Upgrade
+                        // if the stop lines show counts with that many.
+                        *c.unpinnable.entry(raw).or_default() += 1;
+                    }
+                } else if marks & REPLAYABLE != 0 {
+                    c.counts[1] += 1;
+                } else {
+                    c.counts[2] += 1;
+                }
+            }
+            drop(guard);
+            c.from = to;
+        };
+        let out = match stopped {
+            None => Ok(Tally {
+                kinds: c.counts,
+                idle,
+                last_take,
+                released: key.2,
+                unpinnable: if idle { c.whole.clone() } else { None },
+            }),
+            Some(why) => Err(Stopped { why, idle, at: c.from, noted: c.unpinnable.len() }),
+        };
+        if idle {
+            *carried = Some(c);
+        }
+        out
+    }
+
+    /// Whether the heap took no slot for [`IDLE_HEAP_MS`] ([`HostHeap::pins`]).
+    pub(crate) fn idle(&self) -> bool {
+        crate::host::coarse_ms().saturating_sub(self.last_take()) >= IDLE_HEAP_MS
+    }
+
+    /// When the heap last took dynamic slots ([`crate::host::coarse_ms`]; 0:
+    /// never).
+    pub(crate) fn last_take(&self) -> u64 {
+        self.last_take.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many times the heap gave slots back (any give-back moves it).
+    pub(crate) fn released(&self) -> u64 {
+        self.released.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -4808,7 +5035,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -7488,7 +7715,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release(heap.id(), a, 50, Released::Attached);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -7501,14 +7728,132 @@ mod tests {
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
         let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
-        a.release(b.id(), first, 2);
+        a.release(b.id(), first, 2, Released::Attached);
         assert_eq!(
             a.free.load(std::sync::atomic::Ordering::Relaxed),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
+        a.release(a.id(), first, 2, Released::Attached);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    /// Only a free slot, given back last by an owner that is gone, never by a list that
+    /// may run again, and keeping something, could let go of what it keeps.
+    #[test]
+    fn only_dead_never_replayable_free_slots_that_keep_something_are_unpinnable() {
+        for taken in [false, true] {
+            for marks in 0..4u8 {
+                for hinted in [false, true] {
+                    let expected = !taken && marks == DEAD && hinted;
+                    assert_eq!(unpinnable_slot(taken, marks, hinted), expected, "{taken} {marks} {hinted}");
+                }
+            }
+        }
+    }
+
+    /// A release by an owner that is gone marks its slots dead, only its own, and taking
+    /// them again clears that; a release by a list that may run again marks them
+    /// replayable for good, through later takes and releases by owners that are gone: a
+    /// slot list A ran with, then list B took and B's snapshot gave back, is not
+    /// unpinnable (A, submitted again, still reads it).
+    #[test]
+    fn an_idle_heaps_count_carries_on_and_is_kept_while_it_stays_the_same() {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let end = heap.dynamic as usize;
+        // Every dynamic slot free, dead, and keeping one of 1024 resources.
+        heap.next.lock().unwrap().2.iter_mut().for_each(|m| *m = DEAD);
+        for i in 0..end {
+            heap.kept_raw[heap.count as usize + i].store(0x10000 + (i % 1024) * 16, Release);
+        }
+        let idle_now = heap.last_take() + IDLE_HEAP_MS;
+        // A share too short for the whole heap: the count stops, and carries on from there.
+        let (mut stops, mut at) = (0, 0);
+        let tally = loop {
+            match heap.pins_at(std::time::Instant::now() + std::time::Duration::from_micros(200), idle_now) {
+                Ok(tally) => break tally,
+                Err(stop) => {
+                    assert!(stop.idle && stop.at >= at, "carried on, never begun again");
+                    at = stop.at;
+                    stops += 1;
+                    assert!(stops < 100_000);
+                }
+            }
+        };
+        assert!(stops > 0);
+        assert_eq!(tally.kinds, [end as u64, 0, 0]);
+        assert_eq!(tally.released, heap.released());
+        let map = tally.unpinnable.expect("an idle heap's resources");
+        assert_eq!(map.len(), end.min(1024));
+        assert_eq!(map.values().map(|&n| n as usize).sum::<usize>(), end);
+        // As it was: the whole count again, shared, with no time left to scan.
+        let again = heap.pins_at(std::time::Instant::now(), idle_now).ok().and_then(|t| t.unpinnable);
+        assert!(again.is_some_and(|m| std::sync::Arc::ptr_eq(&m, &map)));
+        // Slots already free given back again (marked, none freed): counted afresh, from the first.
+        heap.release(heap.id(), heap.count, 4, Released::Attached);
+        // That marked counted slots replayable: what `crate::descriptor::woken` compares moved.
+        assert_ne!(heap.released(), tally.released);
+        assert_eq!(heap.pins_at(std::time::Instant::now(), idle_now).err().map(|s| s.at), Some(0));
+        // Some way in again, then a slot given back (the free slots moved): begun again too.
+        let some = || std::time::Instant::now() + std::time::Duration::from_micros(200);
+        while heap.pins_at(some(), idle_now).err().is_some_and(|s| s.at == 0) {}
+        heap.free.fetch_add(1, Relaxed);
+        assert_eq!(heap.pins_at(std::time::Instant::now(), idle_now).err().map(|s| s.at), Some(0));
+        // A busy heap's count is never carried.
+        assert!(heap.pins_at(std::time::Instant::now(), heap.last_take()).err().is_some_and(|s| !s.idle && s.at == 0));
+    }
+
+    #[test]
+    fn slot_marks_follow_who_gave_the_slots_back() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let marks = |first: u32, n: u32| -> Vec<u8> {
+            let at = (first - heap.count) as usize;
+            heap.next.lock().unwrap().2[at..at + n as usize].to_vec()
+        };
+        let a = heap.dynamic(4).unwrap();
+        let b = heap.dynamic(4).unwrap();
+        assert_eq!(marks(a, 8), [0; 8]);
+        heap.release(heap.id(), a, 4, Released::OwnerGone);
+        assert_eq!(marks(a, 8), [DEAD, DEAD, DEAD, DEAD, 0, 0, 0, 0]);
+        // Taken again: no longer dead.
+        heap.release(heap.id(), b, 4, Released::OwnerGone);
+        let all = heap.dynamic(heap.dynamic).unwrap();
+        assert_eq!(all, heap.count);
+        assert_eq!(marks(a, 8), [0; 8]);
+        // List A ran attached and gave them back; list B takes them and its snapshot gives
+        // them back: dead, but replayable still.
+        heap.release(heap.id(), a, 4, Released::Attached);
+        assert_eq!(marks(a, 4), [REPLAYABLE; 4]);
+        assert_eq!(heap.dynamic(4), Some(a));
+        assert_eq!(marks(a, 4), [REPLAYABLE; 4]);
+        heap.release(heap.id(), a, 4, Released::OwnerGone);
+        assert_eq!(marks(a, 4), [REPLAYABLE | DEAD; 4]);
+        assert!(marks(a, 4).iter().all(|&m| !unpinnable_slot(false, m, true)));
+        // Any take moves the moment of the last take (a mark no clock gives here), so the
+        // census can tell a heap that took slots while it counted them.
+        heap.last_take.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        // (A whole heap's scan takes over 1 ms in a debug build: time enough for it here.)
+        let ample = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(heap.pins(ample).ok().map(|t| t.last_take), Some(u64::MAX));
+        // (50 ms: a thread paused past a shorter wait before its first look would see Late.)
+        let soon = || std::time::Instant::now() + std::time::Duration::from_millis(50);
+        // Its slots' lock busy past the wait, or no time left: not counted, not a zero.
+        use crate::resource::Missed;
+        let held = heap.next.lock().unwrap();
+        assert_eq!(heap.pins(soon()).err().map(|s| s.why), Some(Missed::Busy));
+        drop(held);
+        assert_eq!(heap.pins(std::time::Instant::now()).err().map(|s| s.why), Some(Missed::Late));
+        assert_eq!(heap.dynamic(4), Some(a));
+        assert_ne!(heap.last_take(), u64::MAX);
+        // A release with another heap's identity marks nothing.
+        let Some(other) = HostHeap::new(false, 4) else { return };
+        heap.release(other.id(), b, 4, Released::OwnerGone);
+        assert_eq!(marks(b, 4), [0; 4]);
     }
 
     #[test]
@@ -7524,17 +7869,17 @@ mod tests {
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release(heap.id(), left, 2, Released::Attached);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release(heap.id(), left, 2, Released::Attached);
+        heap.release(heap.id(), right, 2, Released::Attached);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
+        heap.release(heap.id(), first, 1, Released::Attached);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release(heap.id(), last, 1, Released::Attached);
         assert_eq!(heap.dynamic(2), None);
     }
 

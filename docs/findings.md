@@ -77,7 +77,9 @@ in that order of size:
   code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
+  costs some, so it was off and F3 showed it. Since 2026-12-05, at the user's request, it is
+  the only counter, smaller (384 x 235 dots) and on by default; its own time on the presenting
+  thread is in the log once a minute ("fps counter's own time").
 
 ## What is next
 

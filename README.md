@@ -260,9 +260,9 @@ Most settings are read once when the game starts, so a change does not show
 at once:
 
 - A line you changed is marked `*`. It applies at the next start.
-- A line marked `LIVE` applies as you change it. These are FPS AT THE TOP,
-  STATS PANEL, and FRAME GENERATION when the game was started with frame
-  generation ready.
+- A line marked `LIVE` applies as you change it. These are FPS COUNTER,
+  and FRAME GENERATION when the game was started with frame generation
+  ready.
 
 The last four lines of the menu:
 
@@ -287,8 +287,7 @@ The lines that matter most on an AMD card:
 | AMD FSR (IN PLACE OF DLSS) | OFF, QUALITY, BALANCED, PERFORMANCE, NATIVE | Needs `Get-AMD-FSR.cmd` once; see [AMD FSR](#amd-fsr) |
 | FRAME GENERATION | OFF, 2X to 6X | With AMD FSR every value from 2X up gives 2X; the higher ones are DLSS's |
 | FRAME RATE CAP | NONE, 120, 60, 30 | |
-| FPS AT THE TOP | ON, OFF | The frame-rate line at the top of the picture. Live |
-| STATS PANEL (F3) | OFF, ON | The run's numbers in the upper left corner. Live |
+| FPS COUNTER (F3) | ON, OFF | Frame rate, frame times, lows, pipelines, card and memory in a small box in the upper left corner; F3 hides and shows it for the run, this setting is what each start does. Live |
 | FULLSCREEN (NO BORDER) | OFF, ON | |
 | MOUSE CAPTURE | OFF, ON | |
 | CONSOLE | SERIES X, SERIES S (FASTER) | With RAY TRACING, the [profile](#profiles) |

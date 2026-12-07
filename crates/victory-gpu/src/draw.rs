@@ -168,6 +168,11 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// While an operation of a snapshot frame is bound (`VICTORY_SNAP`):
+    /// the unordered access views `readable` gave it.
+    #[cfg(feature = "diagnostics")]
+    static SNAP_UAVS: std::cell::RefCell<Option<Vec<crate::capture::SnapView>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -540,6 +545,16 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    /// The frame the operation being recorded takes snapshots for
+    /// (`VICTORY_SNAP`), and whether it is a graphics one.
+    #[cfg(feature = "diagnostics")]
+    snap_frame: Option<u64>,
+    #[cfg(feature = "diagnostics")]
+    snap_graphics: bool,
+    /// The bound output-merger views as `set_targets` resolved them (with
+    /// `VICTORY_SNAP`).
+    #[cfg(feature = "diagnostics")]
+    snap_merger: crate::capture::Merger,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -584,7 +599,7 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, crate::descriptor::host::Released::OwnerGone);
         }
         self.slots_back();
     }
@@ -598,7 +613,7 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
+    pub(crate) fn tables_done(&mut self, how: crate::descriptor::host::Released) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -607,7 +622,7 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, how);
         }
         self.slots_back();
         self.fresh_tables.clear();
@@ -718,16 +733,15 @@ pub(crate) fn take_frame() -> Vec<String> {
     std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The draws dropped since [`take_dropped`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+/// The draws dropped since the start (on the presenting thread, see [`crate::host::so_far`]).
 pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    crate::host::so_far(&DROPPED_TAKEN, &DROPPED)
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    crate::host::take_for_line(&DROPPED, &DROPPED_TAKEN)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1355,6 +1369,8 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// What [`take_dropped`] took so far.
+static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1768,6 +1784,22 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        // Kept for snapshots as resolved here: the title may rewrite a slot
+        // once it is bound.
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::snap_on() {
+            let live = views
+                .iter()
+                .filter_map(|(texture, desc)| texture.is_some().then_some(*desc));
+            let rtvs: Vec<_> = live
+                .zip(&self.targets)
+                .map(|(desc, &title)| (title, desc))
+                .collect();
+            let dsv = dsv
+                .as_ref()
+                .map(|(_, record)| (record.resource as usize, record.depth_desc()));
+            self.snap_merger = crate::capture::merger(&rtvs, dsv);
+        }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -4134,6 +4166,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(feature = "diagnostics")]
+        self.snap_entry(false);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4179,7 +4213,9 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_op_in(self.snap_frame, || {
+            self.op_text(format!("dispatch {x}x{y}x{z}"), true)
+        });
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
@@ -4204,6 +4240,8 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4525,6 +4563,43 @@ impl State {
         ran
     }
 
+    /// At the entry of a draw, dispatch or indirect execution (`graphics`:
+    /// not a dispatch): the frame it takes snapshots for, if `VICTORY_SNAP`
+    /// is set and the frame being built is listed; its unordered access views
+    /// are collected from here on ([`snap_uav`]).
+    #[cfg(feature = "diagnostics")]
+    fn snap_entry(&mut self, graphics: bool) {
+        if !crate::capture::snap_on() {
+            return;
+        }
+        let frame = crate::queue::presented() + 1;
+        self.snap_frame = crate::capture::listed(frame).then_some(frame);
+        self.snap_graphics = graphics;
+        SNAP_UAVS.set(self.snap_frame.map(|_| Vec::new()));
+    }
+
+    /// Right after the host call of an operation [`State::snap_entry`] found
+    /// eligible: the textures it wrote are snapshotted
+    /// (`crate::capture::snaps_after`).
+    #[cfg(feature = "diagnostics")]
+    fn snap_after(&mut self, list: &HostList) {
+        let Some(frame) = self.snap_frame.take() else {
+            return;
+        };
+        let uavs = SNAP_UAVS.take().unwrap_or_default();
+        let views = crate::capture::written(self.snap_graphics, || self.snap_targets(), uavs);
+        crate::capture::snaps_after(list, frame, &views);
+    }
+
+    /// The views a graphics operation writes through the output merger, from
+    /// the binding `set_targets` kept (no descriptor is read again here).
+    #[cfg(feature = "diagnostics")]
+    fn snap_targets(&self) -> Vec<crate::capture::SnapView> {
+        let writes = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or((false, false), |p| p.depth_writes);
+        crate::capture::merger_views(&self.snap_merger, writes)
+    }
+
     /// What a draw or dispatch runs, for the device-removed report
     /// (diagnostics): the pipeline, then per stage the user data it gets
     /// (with the view at that heap index, if one is), the host addresses
@@ -4779,6 +4854,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        #[cfg(feature = "diagnostics")]
+        self.snap_entry(true);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -4788,7 +4865,7 @@ impl State {
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.note_op_in(self.snap_frame, || self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
@@ -4801,6 +4878,8 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    self.snap_after(list);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5341,6 +5420,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        self.snap_entry(true);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -5360,7 +5441,9 @@ impl State {
                 (vertices, first)
             };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            list.note_op_in(self.snap_frame, || {
+                self.op_text(format!("draw {count}x{instances}"), false)
+            });
             let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
@@ -5370,6 +5453,8 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            self.snap_after(list);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5535,6 +5620,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        self.snap_entry(true);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -5550,12 +5637,16 @@ impl State {
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            list.note_op_in(self.snap_frame, || {
+                self.op_text(format!("indexed {indices}x{instances}"), false)
+            });
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            self.snap_after(list);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5651,6 +5742,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // (Kind 2 is a dispatch, below.)
+        #[cfg(feature = "diagnostics")]
+        self.snap_entry(kind != 2);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5840,6 +5934,11 @@ impl State {
             step,
         };
         let joining = merge::on();
+        // A snapshot frame's executions are each their own operation: not
+        // held or joined, and the `!joined` branch below records any held
+        // one first (`list.record_held`).
+        #[cfg(feature = "diagnostics")]
+        let joining = joining && self.snap_frame.is_none();
         let verdict;
         let joined = {
             let mut run = list.indirect_run();
@@ -5883,7 +5982,7 @@ impl State {
                 return false;
             }
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| {
+            list.note_op_in(self.snap_frame, || {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
             let epoch = list.epoch();
@@ -5910,6 +6009,8 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                #[cfg(feature = "diagnostics")]
+                self.snap_after(list);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -6246,18 +6347,50 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, desc), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
+            let twin = list.twin_use(*resource as This, true, true);
+            if !twin {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            #[cfg(feature = "diagnostics")]
+            snap_uav(*resource, desc.as_ref(), twin);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = desc;
         }
         _ => {}
     }
+}
+
+/// In an operation of a snapshot frame ([`State::snap_entry`]): an unordered
+/// access view `readable` binds, kept for its snapshot (`twin`: written
+/// through the colour twin of a depth texture, left out). Only the
+/// operation's own collection (`None` unless it was found eligible at
+/// entry) decides.
+/// shortcut: textures a shader writes through views it picks from the heap
+/// by a computed index never pass here and get no snapshot; hook the
+/// bindless walk if one of those is the suspect.
+/// shortcut: a view the host could not make (`HostHeap::make_at` put a null
+/// descriptor) still counts as written, as `readable` treats it: its
+/// snapshot shows the texture unchanged by the operation and uses a number.
+#[cfg(feature = "diagnostics")]
+fn snap_uav(resource: usize, desc: Option<&[u32; 10]>, twin: bool) {
+    SNAP_UAVS.with_borrow_mut(|uavs| {
+        if let Some(uavs) = uavs {
+            uavs.push(crate::capture::SnapView {
+                title: resource,
+                sub: desc.map_or([0; 3], |d| {
+                    crate::capture::uav_sub(&crate::descriptor::host::uav_desc(d))
+                }),
+                skip: twin
+                    .then_some("written through its colour twin (a depth texture shaders write)"),
+            });
+        }
+    });
 }
 
 /// The pixel shaders whose draws get their slots listed

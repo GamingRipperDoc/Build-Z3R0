@@ -591,8 +591,9 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        let pso = create()?;
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return Ok(pso);
     };
     let began = std::time::Instant::now();
     let loaded = {

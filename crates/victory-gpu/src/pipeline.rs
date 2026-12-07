@@ -490,6 +490,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines made since the start: compiled, or loaded from the saved library.
+#[cfg(windows)]
+pub(crate) fn made() -> u64 {
+    library::MADE.load(std::sync::atomic::Ordering::Relaxed) + library::LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

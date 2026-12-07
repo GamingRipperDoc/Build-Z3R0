@@ -43,9 +43,8 @@ pub(crate) struct Shadow {
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
-    /// Whether `buffer` lies in the PC's memory ([`Shadow::in_pc_memory`]).
-    #[cfg(feature = "diagnostics")]
-    pc: std::sync::OnceLock<bool>,
+    /// Whether `buffer` lies in the PC's memory, if known ([`Shadow::location`]).
+    pc: std::sync::OnceLock<Option<bool>>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -3364,7 +3363,6 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let_go_idle_pooled();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -3376,11 +3374,7 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
+            .filter(|(_, s)| unasked(s, idle_ms) && crate::host::references(&s.buffer) == 1)
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
@@ -3398,6 +3392,70 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// [`let_go_idle`]'s test but for what holds the window's buffer: only the
+/// table of windows holds the copy, and nothing asked for it for `idle_ms`
+/// and 4 frames.
+fn unasked(s: &Arc<Shadow>, idle_ms: u64) -> bool {
+    Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 4)
+}
+
+/// For the census (`crate::resource::census_status`): the windows of title
+/// memory outside buffers that [`let_go_idle`] would let go but for other
+/// references to their buffers (descriptor slots, lists), and of them those
+/// whose every such reference is a slot in `unpinnable` (raw pointer ->
+/// such slots that keep it, `crate::descriptor::pins`): how many, and the
+/// bytes of their buffers on the card and in the PC's memory, each; and the
+/// windows left out because their bytes are not known ([`Shadow::held_bytes`]). `Err`:
+/// busy if a writer holds the map (only tried, as [`loose`] holds it while it
+/// makes a window's buffer, which can wait on the card, and the census runs
+/// on the present thread); late if `until` passes first.
+pub(crate) fn held_by_slots(
+    unpinnable: &crate::descriptor::Unpinnable,
+    until: std::time::Instant,
+) -> Result<[u64; 7], crate::resource::Missed> {
+    use windows::core::Interface;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut out = [0u64; 7];
+    let loose = match LOOSE.try_read() {
+        Ok(loose) => loose,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(crate::resource::Missed::Busy),
+    };
+    for (i, s) in loose.values().enumerate() {
+        // Asked on entry and every 64 windows, and at each idle one (it costs COM calls:
+        // references, the heap query once).
+        if i % 64 == 0 && std::time::Instant::now() >= until {
+            return Err(crate::resource::Missed::Late);
+        }
+        if !unasked(s, idle_ms) {
+            continue;
+        }
+        if std::time::Instant::now() >= until {
+            return Err(crate::resource::Missed::Late);
+        }
+        let others = crate::host::references(&s.buffer).saturating_sub(1);
+        // A lookup shares this read lock and marks a window used before it hands it out:
+        // asked again after the count, a window handed out meanwhile is no longer idle (the
+        // sweep holds the lock alone and needs no such look).
+        if others == 0 || !unasked(s, idle_ms) {
+            continue;
+        }
+        let Some([card, pc]) = s.held_bytes() else {
+            out[6] += 1;
+            continue;
+        };
+        out[0] += 1;
+        out[1] += card;
+        out[2] += pc;
+        if unpinnable.get(s.buffer.as_raw() as usize).is_some_and(|slots| slots == others) {
+            out[3] += 1;
+            out[4] += card;
+            out[5] += pc;
+        }
+    }
+    Ok(out)
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3524,19 +3582,54 @@ impl Shadow {
     /// `Host::mapped_card_buffer`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn in_pc_memory(&self) -> bool {
+        self.location().unwrap_or(false)
+    }
+
+    /// [`Shadow::in_pc_memory`], or `None` if the query fails (documented only
+    /// for reserved resources, which these buffers are not): not known, so that
+    /// a count does not take it for the card. Asked once.
+    fn location(&self) -> Option<bool> {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0,
         };
         *self.pc.get_or_init(|| {
             let mut heap = D3D12_HEAP_PROPERTIES::default();
             // SAFETY: a live buffer; a plain query into our own struct.
-            if unsafe { self.buffer.GetHeapProperties(Some(&mut heap), None) }.is_err() {
-                return false;
-            }
-            heap.Type == D3D12_HEAP_TYPE_UPLOAD
-                || heap.Type == D3D12_HEAP_TYPE_READBACK
-                || (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
+            unsafe { self.buffer.GetHeapProperties(Some(&mut heap), None) }.ok()?;
+            Some(
+                heap.Type == D3D12_HEAP_TYPE_UPLOAD
+                    || heap.Type == D3D12_HEAP_TYPE_READBACK
+                    || (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0),
+            )
         })
+    }
+
+    /// The bytes the copy holds on the card and in the PC's memory, as its
+    /// drop gives them back: the buffer shaders see, and for a copy in the
+    /// card's memory its CPU side (PC memory) and its hashes from before
+    /// (on the card) if made. `None` if where the buffer lies is not known
+    /// ([`Shadow::location`]) or `before` is busy (whether its hashes are made
+    /// is not known then).
+    fn held_bytes(&self) -> Option<[u64; 2]> {
+        if self.place.is_some() {
+            // The title's own memory in place (`Shadow::placed`): letting the window go gives none
+            // of it back, and its drop counts nothing either.
+            return Some([0, 0]);
+        }
+        let mut out = [0; 2];
+        out[usize::from(self.location()?)] += self.width();
+        if let Some(card) = &self.card {
+            out[1] += card.size;
+            let made = match card.before.try_lock() {
+                Ok(before) => before.is_some(),
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
+            if made {
+                out[0] += card_hash_bytes(card.size);
+            }
+        }
+        Some(out)
     }
 
     /// The bytes of the host buffer.
@@ -3553,7 +3646,6 @@ impl Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
-            #[cfg(feature = "diagnostics")]
             pc: Default::default(),
             buffer,
             data,

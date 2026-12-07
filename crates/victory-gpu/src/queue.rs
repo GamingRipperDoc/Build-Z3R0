@@ -209,6 +209,11 @@ fn submit_cut(this: This, lists: &[This]) {
 /// A submission to a queue that honours waits, list by list ([`split`]).
 /// shortcut: a wait still holds its whole list, not only the commands
 /// after it; and lists named twice among those held stay in one piece.
+/// shortcut: a list named both among those run at once and in a held part
+/// is not counted across the parts by snapshots (`VICTORY_SNAP`): its
+/// snapshot is taken at the first part's hand-over, not labelled
+/// `-ran<n>x`, and may hold the held part's bytes if that part ran before
+/// the hand-over (a late submission).
 #[cfg(windows)]
 fn submit_split(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
@@ -1001,12 +1006,28 @@ extern "system" fn present(
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
+            // What of this frame the line still held when its count went up:
+            // translated during the drain below, so labelled with the next
+            // frame (op files, snapshots) though it runs before the dump.
+            let queued = if behind::on() { behind::queued() } else { 0 };
+            let (drawn, dispatched) = (crate::draw::drawn(), crate::draw::dispatched());
             before_sync();
+            tracing::info!(
+                frame,
+                queued,
+                draws_in_drain = crate::draw::drawn() - drawn,
+                dispatches_in_drain = crate::draw::dispatched() - dispatched,
+                "capture: at a captured frame's present, submissions and presents still in the line, and the draws and dispatches run while it drained (labelled with the next frame)"
+            );
             crate::capture::dump_targets(frame);
         }
         if crate::capture::bakes_due() {
             before_sync();
             crate::capture::dump_bakes();
+        }
+        if crate::capture::snaps_due() {
+            before_sync();
+            crate::capture::dump_snaps();
         }
     }
     #[cfg(windows)]

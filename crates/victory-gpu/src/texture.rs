@@ -168,6 +168,9 @@ struct Through {
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+    /// Its bytes, and when [`alias`] last used it (`crate::host::moment`).
+    bytes: u64,
+    used: std::sync::atomic::AtomicU64,
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -180,6 +183,41 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// Whether a copy buffer of [`alias`] could go (the port plan's Item 4, not
+/// built yet): the map alone holds it (`strong`: no thread is in [`alias`]
+/// with it), no list keeps its buffer (`references`: the COM count), and
+/// nothing used it for a while (`idle`).
+fn trimmable(strong: usize, references: u32, idle: bool) -> bool {
+    strong == 1 && references == 1 && idle
+}
+
+/// For the census (`crate::resource::census_status`): the copy buffers of
+/// [`alias`] alive and their bytes, and of them those [`trimmable`] after 10
+/// seconds and 60 frames, and their bytes. `Err`: busy if the map is (only tried, as
+/// [`alias`] holds it while it makes a buffer, which can wait on the card, and the census
+/// runs on the present thread); late if `until` passes first.
+pub(crate) fn through_census(until: std::time::Instant) -> Result<[u64; 4], crate::resource::Missed> {
+    let map = match THROUGH.try_lock() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(crate::resource::Missed::Busy),
+    };
+    let mut out = [0u64; 4];
+    for (i, through) in map.iter().flat_map(HashMap::values).enumerate() {
+        if i % 64 == 0 && std::time::Instant::now() >= until {
+            return Err(crate::resource::Missed::Late);
+        }
+        out[0] += 1;
+        out[1] += through.bytes;
+        let idle = crate::host::long_ago(through.used.load(std::sync::atomic::Ordering::Relaxed), 10_000, 60);
+        if trimmable(Arc::strong_count(through), crate::host::references(&through.buffer), idle) {
+            out[2] += 1;
+            out[3] += through.bytes;
+        }
+    }
+    Ok(out)
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -207,7 +245,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        let through = match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
                 // SAFETY: live textures.
@@ -284,11 +322,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let through = Arc::new(Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
+                    bytes: bytes[0],
+                    used: Default::default(),
                 });
                 map.insert(placed as usize, through.clone());
                 through
             }
-        }
+        };
+        // Stamped under the map's lock: the census, holding it, sees every buffer handed out
+        // as used.
+        through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+        through
     };
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
@@ -658,6 +702,18 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
+}
+
+/// A copy of the textures the host wrote ([`host_wrote`]), taken without waiting, for the
+/// census on the present thread: `None` if the set is busy ([`forget`] holds it while it waits
+/// for `THROUGH`, which [`alias`] holds while it makes a buffer).
+pub(crate) fn host_written_now() -> Option<std::collections::HashSet<usize>> {
+    let set = match HOST_WRITTEN.try_lock() {
+        Ok(set) => set,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(set.clone().unwrap_or_default())
 }
 
 /// The title released a resource.
@@ -2480,6 +2536,19 @@ mod title_memory_tests {
 }
 
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+#[cfg(test)]
+mod through_tests {
+    /// A copy buffer could go only when the map alone holds it, no list keeps its buffer,
+    /// and it was not used for a while.
+    #[test]
+    fn a_copy_buffer_is_trimmable_only_idle_and_held_by_the_map_alone() {
+        assert!(super::trimmable(1, 1, true));
+        assert!(!super::trimmable(2, 1, true));
+        assert!(!super::trimmable(1, 2, true));
+        assert!(!super::trimmable(1, 1, false));
+    }
+}
+
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;
