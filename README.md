@@ -1,12 +1,11 @@
 # Build Z3R0
 
-Build Z3R0 (named Project VC until 7 December 2026) is a build of the VIctory
-layer for one all-AMD PC on Windows 10. VIctory runs an Xbox Series title on a
-Windows PC. This repository holds no game files, and
-none of its results include game pictures or text.
+Build Z3R0 runs an Xbox Series title on a Windows PC, set up and tuned for one
+all-AMD PC on Windows 10. This repository holds no game files, and none of its
+results include game pictures or text.
 
 It began as a personal working copy and is not a new project: almost all of
-the code is other people's work (see [Credits](#credits)). What is ours is
+the code is other people's work, under the GPL-3.0 (see [Credits](#credits)). What is ours is
 the choice of changes that make it run on this PC, a few fixes, AMD FSR, some
 diagnostic switches, and the measurements below.
 
@@ -60,28 +59,15 @@ card in about one run in five. The details are under
 
 Nothing here has been tested on any other PC.
 
-## What this tree is
+## What is ours
 
-[fxceless/victory-fork](https://github.com/fxceless/victory-fork) `main` at
-commit `2f3f399`, plus four changes that were open pull requests there on
-27 November 2026:
-
-| Change | By | What it does |
-|---|---|---|
-| [#402](https://github.com/fxceless/victory-fork/pull/402) | domints | Windows 10 loads the D3D12 Agility SDK runtime, which gives it shader model 6.6 |
-| [#317](https://github.com/fxceless/victory-fork/pull/317) | mynzjerko | A shader change that avoids a crash in AMD's shader compiler |
-| [#1213](https://github.com/fxceless/victory-fork/pull/1213) | IxMxAMAR | A second shader change that avoids a crash in AMD's shader compiler |
-| [#1216](https://github.com/fxceless/victory-fork/pull/1216) | GamingRipperDoc | A slot picked by index is read as a constant buffer only if it holds one |
-
-\#402 and #1213 did not merge cleanly onto that commit. The merges here were
-resolved by hand; any mistake in them is ours, not their authors'.
-
-On top of that are our own changes:
+The tree this build is taken from, and the pull requests it includes, are
+listed under [Credits](#credits). On top of them are our own changes:
 
 | Change | What it does |
 |---|---|
 | Ray-tracing fix (`5af636f`) | Turns off one upstream shortcut in the ray programs, which lost the card on this Radeon in every run, and adds its switch to the shader cache key. See [Open problems](#open-problems) |
-| Black beaches (`a973ff0`) | A fix from ReVIctory, ported by hand |
+| Black beaches (`a973ff0`) | A fix from another project, ported by hand (see [Credits](#credits)) |
 | `-RayTracing` launcher option (`8c5fa89`) | Starts the title's own ray tracing with the settings measured below |
 | `-Profile` launcher option and the F1 menu's RAY TRACING line | Switch between Series X and Series S, each with or without ray tracing, at the start or while playing. See [Profiles](#profiles) |
 | AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. With `-FrameGen`, AMD's frame generation too (FSR 3.1.6 on Windows 10). See [AMD FSR](#amd-fsr) |
@@ -1067,8 +1053,28 @@ your PC.
 
 ## Credits
 
-This repository is a copy of other people's work with a little on top. The
-full history is kept.
+Build Z3R0 is a modified version of other people's work, distributed under
+the GNU General Public License, version 3 or later (see [Licence](#licence)).
+GamingRipperDoc has modified it since 27 November 2026. Each change and its
+date are in the git history, which is kept in full. The repository was named
+Project VC until 7 December 2026.
+
+The tree it is taken from is
+[fxceless/victory-fork](https://github.com/fxceless/victory-fork) `main` at
+commit `2f3f399`, plus four changes that were open pull requests there on
+27 November 2026:
+
+| Change | By | What it does |
+|---|---|---|
+| [#402](https://github.com/fxceless/victory-fork/pull/402) | domints | Windows 10 loads the D3D12 Agility SDK runtime, which gives it shader model 6.6 |
+| [#317](https://github.com/fxceless/victory-fork/pull/317) | mynzjerko | A shader change that avoids a crash in AMD's shader compiler |
+| [#1213](https://github.com/fxceless/victory-fork/pull/1213) | IxMxAMAR | A second shader change that avoids a crash in AMD's shader compiler |
+| [#1216](https://github.com/fxceless/victory-fork/pull/1216) | GamingRipperDoc | A slot picked by index is read as a constant buffer only if it holds one |
+
+\#402 and #1213 did not merge cleanly onto that commit. The merges here were
+resolved by hand; any mistake in them is ours, not their authors'.
+
+The projects and people whose work it is:
 
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** by
   fxceless and its contributors: the tree this one is taken from.
@@ -1093,8 +1099,8 @@ full history is kept.
   its contributors, coil111, TreXito, k-qno1 and psy among them: five fixes
   and the Linux scripts in [linux/](linux/README.md).
 - [PROVENANCE.md](PROVENANCE.md) lists every ported piece with whose it is.
-- **domints**, **mynzjerko** and **IxMxAMAR**: the three pull requests named
-  above, which this build relies on.
+- **domints**, **mynzjerko** and **IxMxAMAR**: the three pull requests in the
+  table above, which this build relies on.
 - The other projects and people named in the upstream Credits, which are kept
   in [docs/README-victory-fork.md](docs/README-victory-fork.md).
 - The measurements here, #1216 and the ray-tracing fix were made with
