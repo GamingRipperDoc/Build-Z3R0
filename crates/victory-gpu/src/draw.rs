@@ -530,6 +530,11 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    /// Per render-target slot, the format of the view bound there (unknown:
+    /// none, or a null view), for the host pipeline made for them
+    /// ([`State::host_now`]); only collected with
+    /// [`crate::pipeline::target_variants`] on.
+    target_formats: [DXGI_FORMAT; 8],
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -692,6 +697,9 @@ fn mesh_test() -> u8 {
 /// draws whose mesh shader's hash ends in one of the first digits (and
 /// whose digit before it is one of the second, if given) are issued: a
 /// search for the shaders that stop the card.
+/// The hash comes from the title pipeline's own shaders, so the answer does
+/// not hang on which host pipeline is made yet (one made for the targets'
+/// formats may still be in the making).
 fn mesh_kept(pipeline: usize) -> bool {
     static KEEP: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
     let Some((last, before)) = KEEP.get_or_init(|| {
@@ -701,13 +709,11 @@ fn mesh_kept(pipeline: usize) -> bool {
     }) else {
         return true;
     };
-    let Some(p) = crate::pipeline::host_pipeline(pipeline as This) else {
+    let names = crate::pipeline::shader_names(pipeline as This);
+    let Some(at) = names.find("mesh:") else {
         return true;
     };
-    let Some(at) = p.name.find("mesh ") else {
-        return true;
-    };
-    let hash = p.name[at + 5..].as_bytes();
+    let hash = names[at + 5..].as_bytes();
     if hash.len() < 16 {
         return true;
     }
@@ -1808,6 +1814,21 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        // The formats of the views as `rtv` makes them, per slot (null views
+        // write nothing): a pipeline declaring others gets one made for them.
+        if crate::pipeline::target_variants() {
+            self.target_formats = [DXGI_FORMAT::default(); 8];
+            for (slot, (texture, desc)) in self.target_formats.iter_mut().zip(&views) {
+                let Some(texture) = texture else {
+                    continue;
+                };
+                *slot = match desc {
+                    Some(d) if d.Format.0 != 0 => d.Format,
+                    // SAFETY: a live resource.
+                    _ => unsafe { texture.GetDesc() }.Format,
+                };
+            }
+        }
         // Views in another family than their host texture's are logged once
         // (`crate::cast`); here, past the cache, only when views are made.
         // Live views are in the order of `self.targets`.
@@ -2091,13 +2112,23 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// The host pipeline of the pipeline set, for the targets set
+    /// ([`crate::pipeline::host_pipeline_into`]). Every lookup of a draw,
+    /// dispatch or indirect execution goes through here, so all of them ask
+    /// for the same host pipeline (each may find it made or not, as with
+    /// [`crate::pipeline::host_pipeline`] before); like its, the reference is
+    /// for that operation only.
+    fn host_now<'a>(&self) -> Option<&'a HostPipeline> {
+        crate::pipeline::host_pipeline_into(self.pipeline as This, &self.target_formats)
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -4186,7 +4217,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -4595,7 +4626,7 @@ impl State {
     /// the binding `set_targets` kept (no descriptor is read again here).
     #[cfg(feature = "diagnostics")]
     fn snap_targets(&self) -> Vec<crate::capture::SnapView> {
-        let writes = crate::pipeline::host_pipeline(self.pipeline as This)
+        let writes = self.host_now()
             .map_or((false, false), |p| p.depth_writes);
         crate::capture::merger_views(&self.snap_merger, writes)
     }
@@ -4607,7 +4638,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -4691,7 +4722,7 @@ impl State {
         const GLOBAL: u32 = 688;
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return String::new();
         };
         let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
@@ -4868,7 +4899,7 @@ impl State {
                     list.note_op_in(self.snap_frame, || self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = self.host_now() {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
@@ -4880,7 +4911,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     self.snap_after(list);
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(self.host_now());
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5389,7 +5420,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -5458,7 +5489,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(self.host_now());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5482,7 +5513,7 @@ impl State {
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return;
         };
         if p.compute || p.mesh {
@@ -5494,7 +5525,7 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        self.host_now().is_some_and(|p| p.rects)
     }
 
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
@@ -5517,7 +5548,7 @@ impl State {
         if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
             return None;
         }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let pipeline = self.host_now()?;
         if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
             || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
         {
@@ -5552,7 +5583,7 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -5647,7 +5678,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             self.snap_after(list);
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(self.host_now());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5762,7 +5793,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host_now() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

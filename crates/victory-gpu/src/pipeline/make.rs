@@ -214,6 +214,24 @@ impl Pending {
     }
 }
 
+/// Whether making `p` was tried and gave no host pipeline (a shader that
+/// does not translate, or the host refused it).
+pub(crate) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
+/// Whether `p` is left out on purpose ([`left_out`], decided by its shaders):
+/// never queued, never made.
+pub(crate) fn left_out_on_purpose(p: &Pending) -> bool {
+    p.left_out.is_some()
+}
+
+/// Leaves `p` out on purpose for `why`, as [`left_out`] does (tests).
+#[cfg(test)]
+pub(crate) fn set_left_out(p: &mut Pending, why: &'static str) {
+    p.left_out = Some(why);
+}
+
 /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
 /// ([`left_out`]), its shaders that do not translate, else "refused" or
 /// "being made"; `None` if it has one. (A pipeline left out is never made:

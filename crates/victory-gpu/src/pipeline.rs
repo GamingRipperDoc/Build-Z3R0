@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+#[cfg(windows)]
+use windows::Win32::Graphics::{Direct3D12::D3D12_RT_FORMAT_ARRAY, Dxgi::Common::DXGI_FORMAT};
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -436,8 +438,86 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Its host pipelines made for other render-target formats than it
+    /// declares ([`host_pipeline_into`]), once it has one: a pointer in
+    /// each of the tens of thousands of pipelines the title makes.
+    #[cfg(windows)]
+    variants: OnceLock<Box<Variants>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// Host pipelines of a title pipeline made for the formats of the targets
+/// its draws write ([`host_pipeline_into`]): four at hand, then more. Added
+/// in order, never removed while the title pipeline lives, and looked up
+/// without a lock.
+#[cfg(windows)]
+#[derive(Default)]
+struct Variants {
+    slots: [OnceLock<Variant>; 4],
+    more: OnceLock<Box<Variants>>,
+}
+
+#[cfg(windows)]
+struct Variant {
+    targets: D3D12_RT_FORMAT_ARRAY,
+    host: Arc<make::Pending>,
+    /// Whether its being ready was logged ([`host_pipeline_into`]).
+    logged: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+fn same_formats(a: &D3D12_RT_FORMAT_ARRAY, b: &D3D12_RT_FORMAT_ARRAY) -> bool {
+    a.NumRenderTargets == b.NumRenderTargets && a.RTFormats == b.RTFormats
+}
+
+#[cfg(windows)]
+impl Variants {
+    /// The variant for `targets`, if there is one.
+    fn find(&self, targets: &D3D12_RT_FORMAT_ARRAY) -> Option<&Variant> {
+        let mut at = self;
+        loop {
+            for slot in &at.slots {
+                // Slots fill in order: past an empty one there is none.
+                let v = slot.get()?;
+                if same_formats(&v.targets, targets) {
+                    return Some(v);
+                }
+            }
+            at = at.more.get()?;
+        }
+    }
+
+    /// The variant for `targets`, added with the host pipeline `make` gives
+    /// if there is none yet; whether it was added here. Of two threads adding
+    /// at once, one fills the slot and the other finds it filled and looks at
+    /// what it holds (its own pending pipeline is dropped, never queued).
+    fn get_or_add(
+        &self,
+        targets: &D3D12_RT_FORMAT_ARRAY,
+        make: impl Fn() -> Arc<make::Pending>,
+    ) -> (&Variant, bool) {
+        let mut at = self;
+        loop {
+            for slot in &at.slots {
+                let added = slot.get().is_none()
+                    && slot
+                        .set(Variant {
+                            targets: *targets,
+                            host: make(),
+                            logged: std::sync::atomic::AtomicBool::new(false),
+                        })
+                        .is_ok();
+                let Some(v) = slot.get() else {
+                    continue;
+                };
+                if added || same_formats(&v.targets, targets) {
+                    return (v, added);
+                }
+            }
+            at = at.more.get_or_init(Box::default);
+        }
+    }
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -473,6 +553,17 @@ pub(crate) fn shader_names(this: This) -> String {
     p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>().join(" ")
 }
 
+/// A title pipeline's shader hashes joined by "+" (diagnostics). Unlike
+/// [`host_pipeline`] it starts and waits for nothing: the host pipeline a
+/// draw uses may be one made for its targets ([`host_pipeline_into`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shader_hashes(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    make::hashes(&pipeline(this).host)
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -482,6 +573,131 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Whether draws get host pipelines made for the formats of the targets
+/// bound where their pipeline declares others ([`host_pipeline_into`]).
+/// `VICTORY_TARGET_VARIANTS=0`: the declared formats, as before (and the
+/// draw path collects no formats).
+#[cfg(windows)]
+pub(crate) fn target_variants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_none_or(|v| v != "0"))
+}
+
+/// The render-target formats a draw into `bound` needs of a pipeline of
+/// `shaders` and state `g` where they differ from the declared ones
+/// ([`host::retarget`]); `None`: the declared ones. Compute pipelines are
+/// told by their stages, as [`host::HostPipeline::new`] does: streams give
+/// them a graphics state too.
+#[cfg(windows)]
+fn wanted(
+    shaders: &[Arc<Shader>],
+    g: &host::GraphicsState,
+    bound: &[DXGI_FORMAT; 8],
+) -> Option<D3D12_RT_FORMAT_ARRAY> {
+    if shaders.iter().any(|s| s.stage == "compute") {
+        return None;
+    }
+    match host::retarget(&g.targets, bound) {
+        host::Retarget::Same => None,
+        host::Retarget::Into(t) => Some(t),
+        host::Retarget::Refused => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let count = (g.targets.NumRenderTargets as usize).min(8);
+                tracing::warn!(
+                    shaders = ?shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>(),
+                    declared = ?&g.targets.RTFormats[..count],
+                    bound = ?&bound[..count],
+                    "a pipeline draws into integer targets of other formats than it declares (or the reverse): kept as declared"
+                );
+            });
+            None
+        }
+    }
+}
+
+/// The variant of `p` a draw into `bound` uses, and whether it was added
+/// here; `None`: the title pipeline's own host pipeline. With `add` false
+/// only an existing variant is found.
+#[cfg(windows)]
+fn variant<'p>(p: &'p Pipeline, bound: &[DXGI_FORMAT; 8], add: bool) -> Option<(&'p Variant, bool)> {
+    variant_if(target_variants(), p, bound, add)
+}
+
+/// [`variant`] with the switch given: `on` false, none. A pipeline left out
+/// on purpose has none either: its variants would be left out as well (its
+/// shaders decide that), and its own host pipeline counts and names the
+/// draws left out.
+#[cfg(windows)]
+fn variant_if<'p>(on: bool, p: &'p Pipeline, bound: &[DXGI_FORMAT; 8], add: bool) -> Option<(&'p Variant, bool)> {
+    if !on || make::left_out_on_purpose(&p.host) {
+        return None;
+    }
+    let g = p.host.graphics.as_deref()?;
+    let targets = wanted(&p.shaders, g, bound)?;
+    if !add {
+        return p.variants.get()?.find(&targets).map(|v| (v, false));
+    }
+    Some(p.variants.get_or_init(Box::default).get_or_add(&targets, || {
+        Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g.retargeted(targets)))))
+    }))
+}
+
+/// The host pipeline of a title pipeline for a draw into views of the
+/// formats `bound` (per slot; unknown: no live view): one made with those
+/// formats where the title's pipeline declares others ([`host::retarget`]),
+/// else [`host_pipeline`]'s. A variant is made on its first use (the bound
+/// formats are not known before): until it is made the draw is dropped, as
+/// for any pipeline, and one the host refuses gives way to the declared one.
+/// The saved pipeline library keeps it for later launches.
+///
+/// As with [`host_pipeline`], the reference is for the operation the title
+/// makes with this pipeline set on its list: the title keeps a pipeline a
+/// list refers to alive (D3D12's rule), and its variants live as long.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_into<'a>(this: This, bound: &[DXGI_FORMAT; 8]) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let Some((v, added)) = variant(p, bound, true) else {
+        #[cfg(feature = "diagnostics")]
+        LOOKED.set(Looked::Declared);
+        return host_pipeline(this);
+    };
+    if added {
+        known::note(v.host.key(), &p.shaders, v.host.graphics.as_deref());
+    }
+    let made = make::ready(&v.host);
+    if made.is_none() && make::refused(&v.host) {
+        #[cfg(feature = "diagnostics")]
+        LOOKED.set(Looked::Declared);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                shaders = %shader_names(this),
+                "the host refused a pipeline made for the formats of the targets bound: drawn with the declared formats"
+            );
+        });
+        return host_pipeline(this);
+    }
+    #[cfg(feature = "diagnostics")]
+    looked(this, made.is_some());
+    if made.is_some() && !v.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let declared = p.host.graphics.as_deref().map_or(v.targets, |g| g.targets);
+        let count = (v.targets.NumRenderTargets as usize).min(8);
+        tracing::info!(
+            frame = crate::frame::current(),
+            shaders = %shader_names(this),
+            declared = ?&declared.RTFormats[..count],
+            bound = ?&bound[..count],
+            made_with = ?&v.targets.RTFormats[..count],
+            "a pipeline is used with targets of other formats than it declares: one made with theirs is ready"
+        );
+    }
+    made
 }
 
 /// Host pipelines queued and not made yet.
@@ -550,19 +766,72 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// What the last lookups of a title pipeline on a thread saw
+/// ([`host_pipeline_into`]), for [`drop_reason`] (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Looked {
+    /// Its declared host pipeline (none since the last drop).
+    Declared,
+    /// Its variant for the targets bound, made.
+    Made(usize),
+    /// Its variant for the targets bound, still being made.
+    BeingMade(usize),
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+thread_local! {
+    /// See [`Looked`]; [`drop_reason`] takes it.
+    static LOOKED: std::cell::Cell<Looked> = const { std::cell::Cell::new(Looked::Declared) };
+}
+
+/// Why a drop is put down to a variant still being made (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+const VARIANT_BEING_MADE: &str = "being made (for the formats of the targets bound)";
+
+/// Notes that a lookup of the variant of `this` found it `made` or not
+/// (diagnostics). Not made stays noted over later lookups of the same
+/// operation that find it made (a rectangle draw asks again after its
+/// preparation failed): the drop is put down to what decided it.
+/// shortcut: an operation whose first lookup waits in vain and a later one
+/// finds the variant made is not dropped, and leaves "being made" noted
+/// until the next drop or lookup without a variant on this thread.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn looked(this: This, made: bool) {
+    let at = this as usize;
+    if !made {
+        LOOKED.set(Looked::BeingMade(at));
+    } else if LOOKED.get() != Looked::BeingMade(at) {
+        LOOKED.set(Looked::Made(at));
+    }
+}
+
+/// Why a draw or dispatch of `this` was dropped, from what its lookups saw
+/// (and taken: the next drop starts afresh); `None` if not for want of its
+/// host pipeline (diagnostics). A variant that was made leaves the drop to
+/// something else, even if the declared pipeline was never asked for.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn drop_reason(this: This) -> Option<String> {
+    let looked = LOOKED.replace(Looked::Declared);
+    if this.is_null() {
+        return Some("no pipeline set".to_owned());
+    }
+    let p = pipeline(this);
+    if let Some(hash) = skipped_shader(p) {
+        return Some(format!("skipped shader {hash}"));
+    }
+    match looked {
+        Looked::BeingMade(at) if at == this as usize => Some(VARIANT_BEING_MADE.to_owned()),
+        Looked::Made(at) if at == this as usize => None,
+        _ => make::missing(&p.host),
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
+    if let Some(why) = drop_reason(this) {
         note_why(why);
     }
 }
@@ -626,6 +895,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        variants: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -955,5 +1226,140 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// A pipeline from a stream of the given shader subobjects (kind,
+    /// bytecode) and one render target of format `format`.
+    #[cfg(windows)]
+    fn stream_pipeline(stages: &[(u32, &[u8])], format: u32) -> This {
+        let mut stream = vec![0u8; 24 * stages.len() + 40];
+        let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        for (i, (kind, code)) in stages.iter().enumerate() {
+            put(24 * i, u64::from(*kind));
+            put(24 * i + 8, code.as_ptr() as u64);
+            put(24 * i + 16, code.len() as u64);
+        }
+        let at = 24 * stages.len();
+        put(at, 15 | u64::from(format) << 32);
+        // NumRenderTargets, after the eight formats.
+        put(at + 0x20, 1 << 32);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        p
+    }
+
+    #[cfg(windows)]
+    fn bound(format: i32) -> [DXGI_FORMAT; 8] {
+        let mut b = [DXGI_FORMAT(0); 8];
+        b[0] = DXGI_FORMAT(format);
+        b
+    }
+
+    /// Streams give compute pipelines a graphics state too, formats and all:
+    /// targets left bound by earlier draws must not make variants of them.
+    #[cfg(windows)]
+    #[test]
+    fn compute_pipelines_keep_their_own_host_pipeline() {
+        let cs = [7u8; 9];
+        let p = stream_pipeline(&[(6, &cs)], 24);
+        let title = pipeline(p);
+        assert_eq!(title.host.graphics.as_deref().unwrap().targets.RTFormats[0].0, 24);
+        assert!(variant_if(true, title, &bound(28), true).is_none());
+        assert!(title.variants.get().is_none());
+    }
+
+    /// The binoculars' case: declared R10G10B10A2_UNORM (24), drawn into
+    /// R8G8B8A8_UNORM (28).
+    #[cfg(windows)]
+    #[test]
+    fn draws_into_other_formats_get_one_variant_each() {
+        let (vs, ps) = ([1u8, 5, 3], [4u8, 6]);
+        let p = stream_pipeline(&[(1, &vs), (2, &ps)], 24);
+        let title = pipeline(p);
+        assert!(variant_if(true, title, &bound(24), true).is_none());
+        assert!(variant_if(true, title, &bound(0), true).is_none());
+        // Switched off (`VICTORY_TARGET_VARIANTS=0`): the declared formats.
+        assert!(variant_if(false, title, &bound(28), true).is_none());
+        // Nothing allocated for pipelines that need no variant.
+        assert!(title.variants.get().is_none());
+        let (v, added) = variant_if(true, title, &bound(28), true).unwrap();
+        assert!(added);
+        assert_eq!(v.host.graphics.as_deref().unwrap().targets.RTFormats[0].0, 28);
+        let (again, added) = variant_if(true, title, &bound(28), true).unwrap();
+        assert!(!added && std::ptr::eq(v, again));
+        assert!(variant_if(true, title, &bound(28), false).is_some_and(|(found, _)| std::ptr::eq(found, v)));
+        assert!(variant_if(false, title, &bound(28), false).is_none());
+        assert_eq!(title.host.graphics.as_deref().unwrap().targets.RTFormats[0].0, 24);
+    }
+
+    /// A pipeline left out on purpose gets no variant (it would be left out
+    /// too): its own host pipeline counts its draws and names why.
+    #[cfg(windows)]
+    #[test]
+    fn pipelines_left_out_get_no_variant() {
+        let (vs, ps) = ([2u8, 5, 3], [4u8, 7]);
+        let p = stream_pipeline(&[(1, &vs), (2, &ps)], 24);
+        // SAFETY: the test's own pipeline; no other reference to it is held.
+        let title = unsafe { &mut *p.cast_mut().cast::<Pipeline>() };
+        let g = title.host.graphics.as_deref().unwrap();
+        let mut host = make::Pending::new(title.shaders.clone(), Some(Box::new(g.retargeted(g.targets))));
+        make::set_left_out(&mut host, "left out for the test");
+        title.host = Arc::new(host);
+        let title = pipeline(p);
+        assert!(variant_if(true, title, &bound(28), true).is_none());
+        assert!(title.variants.get().is_none());
+    }
+
+    /// Drops are put down to what the lookups of their operation saw: none
+    /// when the variant was made (the declared pipeline never asked for),
+    /// "being made" when one lookup found it so, even if a later one found it
+    /// made; taken by the drop.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn drops_are_put_down_to_the_pipeline_looked_up() {
+        let (vs, ps, other_ps) = ([3u8, 5, 3], [4u8, 8], [4u8, 9]);
+        let p = stream_pipeline(&[(1, &vs), (2, &ps)], 24);
+        let other = stream_pipeline(&[(1, &vs), (2, &other_ps)], 24);
+        looked(p, true);
+        assert_eq!(drop_reason(p), None);
+        looked(p, false);
+        looked(p, true);
+        assert_eq!(drop_reason(p).as_deref(), Some(VARIANT_BEING_MADE));
+        assert_ne!(drop_reason(p).as_deref(), Some(VARIANT_BEING_MADE));
+        looked(other, false);
+        assert_ne!(drop_reason(p).as_deref(), Some(VARIANT_BEING_MADE));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn variants_are_kept_past_the_first_four() {
+        let variants = Variants::default();
+        let targets = |f: i32| {
+            let mut t = D3D12_RT_FORMAT_ARRAY {
+                NumRenderTargets: 1,
+                ..Default::default()
+            };
+            t.RTFormats[0] = DXGI_FORMAT(f);
+            t
+        };
+        let new = || Arc::new(make::Pending::new(Vec::new(), None));
+        let first: Vec<*const Variant> = (1..=6)
+            .map(|f| {
+                let (v, added) = variants.get_or_add(&targets(f), new);
+                assert!(added);
+                std::ptr::from_ref(v)
+            })
+            .collect();
+        for f in [5, 6, 1] {
+            let (v, added) = variants.get_or_add(&targets(f), new);
+            assert!(!added);
+            assert!(std::ptr::eq(v, first[f as usize - 1]));
+            assert!(variants.find(&targets(f)).is_some_and(|found| std::ptr::eq(found, v)));
+        }
+        assert!(variants.find(&targets(7)).is_none());
     }
 }

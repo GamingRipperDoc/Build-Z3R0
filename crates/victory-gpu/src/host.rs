@@ -3637,9 +3637,9 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
             let shaders = match pipeline {
                 0 => "a view in a table".into(),
                 1 => "a raw address".into(),
-                p => crate::pipeline::host_pipeline(p as crate::object::This).map_or_else(String::new, |p| {
-                    p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join("+")
-                }),
+                // The title's shaders: asking for the declared host pipeline
+                // would queue and wait for one the draw may not use.
+                p => crate::pipeline::shader_hashes(p as crate::object::This),
             };
             (0, shaders)
         });

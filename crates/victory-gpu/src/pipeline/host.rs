@@ -150,6 +150,46 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// What a draw's bound render targets ask of its pipeline's declared formats
+/// ([`retarget`]).
+#[derive(Debug)]
+pub(crate) enum Retarget {
+    /// Every live target has the declared format (or one side is unknown).
+    Same,
+    /// The declared formats, with the bound ones in the slots that differ.
+    Into(D3D12_RT_FORMAT_ARRAY),
+    /// A differing slot holds an integer format: the shader's outputs may
+    /// not fit the other format (float against integer, or UINT against
+    /// SINT), so the draw keeps the declared formats.
+    Refused,
+}
+
+/// The render-target formats a draw's host pipeline needs for the views
+/// bound (`bound`, per slot; unknown: no live view). D3D12 requires a
+/// pipeline's formats to be those of the views in its slots. The console
+/// fits each pixel shader's export to the bound target when the draw runs,
+/// and titles rely on that: the binoculars' passes declare R10G10B10A2_UNORM
+/// and draw into the R8G8B8A8_UNORM back buffer. On the host the packed
+/// 10-bit words then land in 8-bit texels: wrong colours (an RX 9070 XT
+/// probe: off by up to 235 of 255 per channel).
+pub(crate) fn retarget(declared: &D3D12_RT_FORMAT_ARRAY, bound: &[DXGI_FORMAT; 8]) -> Retarget {
+    let count = (declared.NumRenderTargets as usize).min(8);
+    let mut into = *declared;
+    let mut changed = false;
+    for (i, &b) in bound.iter().enumerate().take(count) {
+        let d = declared.RTFormats[i];
+        if d == DXGI_FORMAT_UNKNOWN || b == DXGI_FORMAT_UNKNOWN || d == b {
+            continue;
+        }
+        if integer_format(d) || integer_format(b) {
+            return Retarget::Refused;
+        }
+        into.RTFormats[i] = b;
+        changed = true;
+    }
+    if changed { Retarget::Into(into) } else { Retarget::Same }
+}
+
 impl GraphicsState {
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
@@ -160,6 +200,36 @@ impl GraphicsState {
                 || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
+    /// A copy with the render-target formats `targets` ([`retarget`]). Every
+    /// field is named, so one added later must be copied here too; the input
+    /// elements point at the copy's own names.
+    pub(crate) fn retargeted(&self, targets: D3D12_RT_FORMAT_ARRAY) -> GraphicsState {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -1553,5 +1623,128 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    fn formats(declared: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: declared.len() as u32,
+            ..Default::default()
+        };
+        t.RTFormats[..declared.len()].copy_from_slice(declared);
+        t
+    }
+
+    fn bound(slots: &[DXGI_FORMAT]) -> [DXGI_FORMAT; 8] {
+        let mut b = [DXGI_FORMAT_UNKNOWN; 8];
+        b[..slots.len()].copy_from_slice(slots);
+        b
+    }
+
+    /// The binoculars' passes: declared R10G10B10A2_UNORM, drawn into the
+    /// R8G8B8A8_UNORM back buffer.
+    #[test]
+    fn a_pipeline_takes_the_formats_of_the_targets_bound() {
+        let declared = formats(&[DXGI_FORMAT_R10G10B10A2_UNORM]);
+        let Retarget::Into(t) = retarget(&declared, &bound(&[DXGI_FORMAT_R8G8B8A8_UNORM])) else {
+            panic!("not retargeted");
+        };
+        assert_eq!(t.NumRenderTargets, 1);
+        assert_eq!(t.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(t.RTFormats[1..], declared.RTFormats[1..]);
+
+        // Two slots that differ: both taken; the matching one kept.
+        let declared = formats(&[
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        ]);
+        let b = bound(&[
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ]);
+        let Retarget::Into(t) = retarget(&declared, &b) else {
+            panic!("not retargeted");
+        };
+        assert_eq!(t.RTFormats[..3], b[..3]);
+    }
+
+    #[test]
+    fn matching_unbound_and_undeclared_slots_change_nothing() {
+        let declared = formats(&[DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN]);
+        let same = |b: &[DXGI_FORMAT]| matches!(retarget(&declared, &bound(b)), Retarget::Same);
+        assert!(same(&[DXGI_FORMAT_R10G10B10A2_UNORM]));
+        // A null view, or none.
+        assert!(same(&[]));
+        // Declared unknown in slot 1.
+        assert!(same(&[DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]));
+        // Past NumRenderTargets (2).
+        assert!(same(&[
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ]));
+    }
+
+    #[test]
+    fn integer_targets_are_never_retargeted() {
+        for (d, b) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT),
+            (DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT),
+            (DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT),
+        ] {
+            assert!(
+                matches!(retarget(&formats(&[d]), &bound(&[b])), Retarget::Refused),
+                "{d:?} into {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retargeted_state_differs_only_in_its_formats() {
+        let mut g = GraphicsState {
+            sample_mask: 7,
+            depth_bounds: true,
+            ..Default::default()
+        };
+        g.rasterizer.DepthBias = -3;
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.targets = formats(&[DXGI_FORMAT_R10G10B10A2_UNORM]);
+        g.names = vec![
+            CString::new("POSITION").unwrap(),
+            CString::new("T".repeat(300)).unwrap(),
+        ];
+        g.inputs = g
+            .names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: n as u32 + 1,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                InputSlot: 2,
+                AlignedByteOffset: 8 * n as u32,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 4,
+            })
+            .collect();
+        let copy = g.retargeted(formats(&[DXGI_FORMAT_R8G8B8A8_UNORM]));
+        assert_eq!(copy.targets.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_ne!(copy.describe(), g.describe());
+        assert_eq!(copy.retargeted(g.targets).describe(), g.describe());
+        for ((e, name), (o, own)) in copy.inputs.iter().zip(&copy.names).zip(g.inputs.iter().zip(&g.names)) {
+            assert_eq!(e.SemanticName.0, name.as_ptr().cast());
+            assert_ne!(e.SemanticName.0, own.as_ptr().cast());
+            assert_eq!(name, own);
+            assert_eq!(
+                (e.SemanticIndex, e.Format, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass, e.InstanceDataStepRate),
+                (o.SemanticIndex, o.Format, o.InputSlot, o.AlignedByteOffset, o.InputSlotClass, o.InstanceDataStepRate)
+            );
+        }
+        assert_eq!(copy.names[1].as_bytes().len(), 300);
+        let key = |g: GraphicsState| crate::pipeline::make::Pending::new(Vec::new(), Some(Box::new(g))).key().to_owned();
+        let copy_key = key(g.retargeted(copy.targets));
+        assert_ne!(key(g), copy_key);
     }
 }
