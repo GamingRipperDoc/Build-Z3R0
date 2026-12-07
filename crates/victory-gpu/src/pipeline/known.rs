@@ -20,9 +20,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -56,11 +57,18 @@ static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 
 fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
+        let started = Instant::now();
+        let Some(dir) = super::library::folder().filter(|_| on()) else {
+            keep_snapshot(started, (closed(on()), [0; 4], HashSet::new()));
+            return None;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            keep_snapshot(started, ("read_error", [0; 4], HashSet::new()));
+            return None;
+        }
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
-        let ends = [
+        let walks = [
             walk_shaders(&dir, |_, hash, _, _| {
                 shaders.insert(hash);
             }),
@@ -68,13 +76,19 @@ fn book() -> Option<&'static Mutex<Book>> {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-            let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
-            }
+        keep_snapshot(started, snapshot_of(&dir, &walks[1], &keys, super::library::EARLY_MAX));
+        // In order, up to the first that fails (a file before it may have
+        // been cut at its torn end already).
+        let mut files = [SHADERS, PIPELINES].into_iter().zip(&walks);
+        if let Some((file, walk)) = files.find(|(file, walk)| !settle(&dir.join(file), walk)) {
+            tracing::warn!(
+                file,
+                failed = if walk.is_err() { "read" } else { "cut at its torn end" },
+                ?walk,
+                "a book file of title pipelines known from earlier runs could not be settled: \
+                 nothing is written down in this run"
+            );
+            return None;
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(|| {
@@ -92,10 +106,7 @@ fn book() -> Option<&'static Mutex<Book>> {
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };
-    let mut id = [0u8; 16];
-    for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
-    }
+    let id = id_of(key);
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
@@ -148,31 +159,109 @@ fn flush() {
     tracing::info!(pipelines = added, "title pipelines written down");
 }
 
+/// A key as the book keeps it: its first 16 bytes, from hex.
+fn id_of(key: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
+    }
+    id
+}
+
+/// [`id_of`] a key written as the layer writes keys (32 lowercase hex
+/// digits, nothing else); `None` for any other line.
+fn exact_id(key: &str) -> Option<[u8; 16]> {
+    (key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| id_of(key))
+}
+
+/// Where a walk of a book file stopped: after its last whole entry (`end`),
+/// in a file of `len` bytes as the walk read it. `end < len`: a torn end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Walk {
+    end: u64,
+    len: u64,
+}
+
+/// Whether the book file at `path`, walked as `walk` (`None`: not there when
+/// opened), may be added to in this run: absent, whole (never cut, whatever
+/// its length is now), or torn and cut off at `end` while it is still as long
+/// as the walk read it. Anything else, a failed walk of any kind among them,
+/// leaves the file as it is.
+// shortcut: one game per cache folder (as for the library and the early list
+// beside it); a second instance repairing or appending meanwhile is not
+// guarded against. Coordinate the processes if two ever share a folder.
+fn settle(path: &Path, walk: &std::io::Result<Option<Walk>>) -> bool {
+    match walk {
+        Err(_) => false,
+        Ok(None) => true,
+        Ok(Some(w)) if w.end == w.len => true,
+        Ok(Some(w)) => std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .is_ok_and(|f| f.metadata().is_ok_and(|m| m.len() == w.len) && f.set_len(w.end).is_ok()),
+    }
+}
+
+/// `path` opened to read; `None` only if opening it found nothing there (an
+/// error after the open is an error, whatever its kind).
+fn open_if_there(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Calls `f` with each container's stage, hash, place and length; where the
-/// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
-    let len = file.metadata().map_or(0, |m| m.len());
+/// last whole one ends (`None`: no file), or the first failure to open,
+/// measure, read or seek.
+fn walk_shaders(dir: &Path, f: impl FnMut(u8, [u8; 32], u64, u32)) -> std::io::Result<Option<Walk>> {
+    let Some(file) = open_if_there(&dir.join(SHADERS))? else {
+        return Ok(None);
+    };
+    let len = file.metadata().map(|m| m.len());
+    walk_shaders_in(file, len, f).map(Some)
+}
+
+/// [`walk_shaders`] over `file`, whose length query gave `len`: only the end
+/// of the file (at an entry's head, or an entry running past `len`) ends it
+/// without an error.
+fn walk_shaders_in(
+    file: impl Read + Seek,
+    len: std::io::Result<u64>,
+    mut f: impl FnMut(u8, [u8; 32], u64, u32),
+) -> std::io::Result<Walk> {
+    let len = len?;
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
-    while file.read_exact(&mut head).is_ok() {
+    loop {
+        match file.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        if at + 37 + u64::from(size) > len {
             break;
         }
+        file.seek_relative(i64::from(size))?;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..33]);
         f(head[0], hash, at + 37, size);
         at += 37 + u64::from(size);
     }
-    at
+    Ok(Walk { end: at, len })
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
-/// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+/// ends (`None`: no file), or the failure to open or read the file.
+fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> std::io::Result<Option<Walk>> {
+    let Some(mut file) = open_if_there(&dir.join(PIPELINES))? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -180,13 +269,140 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    Ok(Some(Walk { end: at as u64, len: bytes.len() as u64 }))
+}
+
+/// The slow-wait screen's startup snapshot (`make`): the early list's keys a
+/// start of the early list at the title's start could have made before a
+/// draw asked, taken once, at the book's first opening.
+pub(super) struct Snapshot {
+    status: &'static str,
+    eligible: HashSet<String>,
+}
+
+static SNAPSHOT: OnceLock<Snapshot> = OnceLock::new();
+
+/// Whether `key` is in the startup snapshot's eligible set.
+pub(super) fn eligible(key: &str) -> bool {
+    SNAPSHOT.get().is_some_and(|s| s.eligible.contains(key))
+}
+
+/// The startup snapshot's status: `ok`, `book_off`, `missing`, `read_error`,
+/// or `not_taken` before the title's first pipeline creation.
+pub(super) fn snapshot_status() -> &'static str {
+    status_of(SNAPSHOT.get())
+}
+
+pub(super) fn status_of(snapshot: Option<&Snapshot>) -> &'static str {
+    snapshot.map_or("not_taken", |s| s.status)
+}
+
+/// The snapshot's status when no book is opened: switched off, or no folder
+/// for it.
+fn closed(on: bool) -> &'static str {
+    if on { "missing" } else { "book_off" }
+}
+
+/// A file's text; `None` if it is not there (as [`open_if_there`]).
+fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    let Some(mut file) = open_if_there(path)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// A snapshot from the files in `dir`, read here (the early list, required;
+/// `warm-bad.txt` and the slow list, optional), and the book's own read of its
+/// pipelines (`book`, whose keys are `known`): its status; the counts listed,
+/// named bad, known slow and not in the book; the eligible keys.
+fn snapshot_of(
+    dir: &Path,
+    book: &std::io::Result<Option<Walk>>,
+    known: &HashSet<[u8; 16]>,
+    max: usize,
+) -> (&'static str, [usize; 4], HashSet<String>) {
+    let early = read_optional(&dir.join(super::library::early_file()));
+    let bad = read_optional(&dir.join("warm-bad.txt"));
+    let slow = read_optional(&dir.join(super::library::SLOW_FILE));
+    let status = if early.is_err() || bad.is_err() || slow.is_err() || book.is_err() {
+        "read_error"
+    } else if matches!(book, Ok(None)) || matches!(early, Ok(None)) {
+        "missing"
+    } else {
+        "ok"
+    };
+    let text = |read: std::io::Result<Option<String>>| read.ok().flatten().unwrap_or_default();
+    let (counts, eligible) = screen(&text(early), &text(bad), &text(slow), known, max);
+    (status, counts, eligible)
+}
+
+/// The keys of the early list `early` (non-empty lines, the first `max`)
+/// less those named in `bad` (as `warm-bad.txt`), listed in `slow` (as
+/// `slow-pipelines.txt`) or not in `known`, each counted under the first of
+/// these that applies (a line that is not exactly a key is not in the book);
+/// and the counts listed, bad, slow, not in the book.
+fn screen(early: &str, bad: &str, slow: &str, known: &HashSet<[u8; 16]>, max: usize) -> ([usize; 4], HashSet<String>) {
+    let mut listed = HashSet::new();
+    for key in early.lines().filter(|l| !l.is_empty()) {
+        if listed.len() == max {
+            break;
+        }
+        listed.insert(key);
+    }
+    let bad: HashSet<&str> = bad.lines().filter_map(bad_line_key).collect();
+    // As `library::slow_ones` reads it.
+    let slow: HashSet<&str> = slow
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, ms)| ms.parse::<u64>().is_ok())
+        .map(|(key, _)| key)
+        .collect();
+    let mut counts = [listed.len(), 0, 0, 0];
+    let mut eligible = HashSet::new();
+    for key in listed {
+        let out = if bad.contains(key) {
+            1
+        } else if slow.contains(key) {
+            2
+        } else if !exact_id(key).is_some_and(|id| known.contains(&id)) {
+            3
+        } else {
+            eligible.insert(key.to_owned());
+            continue;
+        };
+        counts[out] += 1;
+    }
+    (counts, eligible)
+}
+
+/// Keeps the startup snapshot (the first only; nothing eligible unless `ok`)
+/// and logs it.
+fn keep_snapshot(started: Instant, (status, counts, eligible): (&'static str, [usize; 4], HashSet<String>)) {
+    let eligible = if status == "ok" { eligible } else { HashSet::new() };
+    let mut sorted: Vec<&str> = eligible.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let digest = blake3::hash(sorted.join("\n").as_bytes()).to_hex();
+    let [listed, bad, slow, not_in_book] = counts;
+    tracing::info!(
+        status,
+        listed,
+        bad,
+        slow,
+        not_in_book,
+        eligible = eligible.len(),
+        digest = &digest[..16],
+        ms = started.elapsed().as_millis() as u64,
+        "slow-wait screen: early-list pipelines a start at the title's start could have made"
+    );
+    let _ = SNAPSHOT.set(Snapshot { status, eligible });
 }
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
+    let _ = walk_pipelines(dir, |_, _| n += 1);
     n
 }
 
@@ -226,7 +442,7 @@ pub fn bad_line_key(line: &str) -> Option<&str> {
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    let _ = walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
@@ -256,13 +472,13 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| {
+    let _ = walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    let _ = walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -521,7 +737,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| ()).unwrap(), Some(Walk { end: 48, len: 67 }));
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -530,8 +746,189 @@ mod tests {
         shader.extend_from_slice(&shader.clone()[..20]);
         std::fs::write(dir.join(SHADERS), &shader).unwrap();
         let mut seen = Vec::new();
-        assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
+        assert_eq!(
+            walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))).unwrap(),
+            Some(Walk { end: one, len: one + 20 })
+        );
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty folder of this test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-known-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key(n: u8) -> String {
+        format!("{n:02x}").repeat(16)
+    }
+
+    fn failed(kind: ErrorKind) -> std::io::Result<Option<Walk>> {
+        Err(kind.into())
+    }
+
+    /// From the files it reads itself: keys named bad (by a compiler's end
+    /// only), listed slow or not in the book are left out, each counted once,
+    /// and the list is capped.
+    #[test]
+    fn the_snapshot_leaves_out_bad_slow_and_unknown_keys() {
+        let dir = folder("screen");
+        let early = [key(1), key(2), key(3), key(4), String::new(), key(1), key(5), key(6)];
+        std::fs::write(dir.join(super::super::library::early_file()), early.join("\n")).unwrap();
+        std::fs::write(dir.join("warm-bad.txt"), format!("{} exit code: 0xc0000005\n{} exit code: 2\n", key(2), key(5)))
+            .unwrap();
+        std::fs::write(dir.join(super::super::library::SLOW_FILE), format!("{} 1500\n", key(3))).unwrap();
+        let known: HashSet<[u8; 16]> = [1, 2, 3, 5, 6].map(|n| id_of(&key(n))).into();
+        let (status, counts, eligible) = snapshot_of(&dir, &Ok(Some(Walk { end: 0, len: 0 })), &known, 5);
+        assert_eq!(status, "ok");
+        // Listed 1 to 5 (6 is past the cap); 2 bad, 3 slow, 4 not in the book.
+        assert_eq!(counts, [5, 1, 1, 1]);
+        assert_eq!(eligible, [key(1), key(5)].into());
+        // Only a key written exactly as the layer writes keys is looked up:
+        // with a trailing space, in capitals or cut short it is not in the book.
+        let known: HashSet<[u8; 16]> = [id_of(&key(10))].into();
+        let early = [format!("{} ", key(10)), key(10).to_uppercase(), key(10)[..31].to_owned(), key(10)];
+        let (counts, eligible) = screen(&early.join("
+"), "", "", &known, 9);
+        assert_eq!((counts, eligible), ([4, 0, 0, 3], [key(10)].into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshot_tells_its_statuses_apart() {
+        let dir = folder("status");
+        let whole = Ok(Some(Walk { end: 0, len: 0 }));
+        let none = HashSet::new();
+        assert_eq!(snapshot_of(&dir, &whole, &none, 9).0, "missing", "no early list");
+        std::fs::write(dir.join(super::super::library::early_file()), key(1)).unwrap();
+        assert_eq!(snapshot_of(&dir, &Ok(None), &none, 9).0, "missing", "no book");
+        assert_eq!(snapshot_of(&dir, &failed(ErrorKind::NotFound), &none, 9).0, "read_error", "past the open");
+        assert_eq!(snapshot_of(&dir, &failed(ErrorKind::PermissionDenied), &none, 9).0, "read_error");
+        // Read, and nothing eligible (the one key is not in the book): still ok.
+        let (status, counts, eligible) = snapshot_of(&dir, &whole, &none, 9);
+        assert_eq!((status, counts, eligible.len()), ("ok", [1, 0, 0, 1], 0));
+        assert_eq!(closed(false), "book_off");
+        assert_eq!(closed(true), "missing");
+        assert_eq!(status_of(None), "not_taken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `warm-bad.txt` and the slow list may be absent; one that is there and
+    /// can't be read makes the snapshot a read error, as an early list does.
+    #[test]
+    fn optional_files_may_be_absent_but_not_unreadable() {
+        let dir = folder("optional");
+        let early = dir.join(super::super::library::early_file());
+        std::fs::write(&early, key(1)).unwrap();
+        let known: HashSet<[u8; 16]> = [id_of(&key(1))].into();
+        let whole = Ok(Some(Walk { end: 0, len: 0 }));
+        let (status, counts, eligible) = snapshot_of(&dir, &whole, &known, 9);
+        assert_eq!((status, counts, eligible.len()), ("ok", [1, 0, 0, 0], 1));
+        for name in ["warm-bad.txt", super::super::library::SLOW_FILE] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            assert_eq!(snapshot_of(&dir, &whole, &known, 9).0, "read_error", "{name}");
+            std::fs::remove_dir(dir.join(name)).unwrap();
+        }
+        std::fs::remove_file(&early).unwrap();
+        std::fs::create_dir(&early).unwrap();
+        assert_eq!(snapshot_of(&dir, &whole, &known, 9).0, "read_error", "early list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader that fails its reads from one place on, and its seeks once
+    /// past another.
+    struct Faulty {
+        bytes: std::io::Cursor<Vec<u8>>,
+        reads_fail_from: u64,
+        seeks_fail_past: u64,
+    }
+
+    impl Read for Faulty {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.bytes.position() >= self.reads_fail_from {
+                return Err(ErrorKind::Other.into());
+            }
+            self.bytes.read(buf)
+        }
+    }
+
+    impl Seek for Faulty {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            if self.bytes.position() > self.seeks_fail_past {
+                return Err(ErrorKind::Other.into());
+            }
+            self.bytes.seek(to)
+        }
+    }
+
+    /// A failure to open, measure, read or seek is an error, never an end to
+    /// cut the file at; what was walked before it was still passed on.
+    #[test]
+    fn a_walk_that_fails_is_an_error_not_an_end() {
+        let dir = folder("walks");
+        assert_eq!(walk_pipelines(&dir, |_, _| ()).unwrap(), None, "absent");
+        assert_eq!(walk_shaders(&dir, |_, _, _, _| ()).unwrap(), None, "absent");
+        std::fs::create_dir(dir.join(PIPELINES)).unwrap();
+        std::fs::create_dir(dir.join(SHADERS)).unwrap();
+        assert!(walk_pipelines(&dir, |_, _| ()).is_err());
+        assert!(walk_shaders(&dir, |_, _, _, _| ()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Two entries, each longer than the walk's buffer, so that the second
+        // head is read and the second seek is made through the reader.
+        let mut entry = vec![5u8];
+        entry.extend([9; 32]);
+        entry.extend(10_000u32.to_le_bytes());
+        entry.extend([1; 10_000]);
+        let one = entry.len() as u64;
+        let two = [entry.clone(), entry].concat();
+        let walk = |reads_fail_from, seeks_fail_past, len: std::io::Result<u64>| {
+            let file = Faulty { bytes: std::io::Cursor::new(two.clone()), reads_fail_from, seeks_fail_past };
+            let mut seen = 0;
+            let walked = walk_shaders_in(file, len, |_, _, _, _| seen += 1);
+            (walked.map_err(|e| e.kind()), seen)
+        };
+        assert_eq!(walk(u64::MAX, u64::MAX, Ok(2 * one)), (Ok(Walk { end: 2 * one, len: 2 * one }), 2));
+        assert_eq!(walk(u64::MAX, u64::MAX, Err(ErrorKind::Other.into())), (Err(ErrorKind::Other), 0));
+        // Not found once open (the length query here): an error, not absence.
+        assert_eq!(walk(u64::MAX, u64::MAX, Err(ErrorKind::NotFound.into())), (Err(ErrorKind::NotFound), 0));
+        assert_eq!(walk(one, u64::MAX, Ok(2 * one)), (Err(ErrorKind::Other), 1), "the second head's read");
+        assert_eq!(walk(u64::MAX, one, Ok(2 * one)), (Err(ErrorKind::Other), 1), "the second seek");
+    }
+
+    /// Only a torn end is ever cut off, and only from a file still as the walk
+    /// read it; any other case keeps no book and leaves the bytes alone.
+    #[test]
+    fn a_book_is_cut_only_at_a_torn_end_it_read() {
+        let dir = folder("settle");
+        let path = dir.join(PIPELINES);
+        let bytes = |path: &Path| std::fs::read(path).unwrap();
+        assert!(settle(&path, &Ok(None)), "absent: a fresh start");
+        std::fs::write(&path, [7u8; 10]).unwrap();
+        assert!(!settle(&path, &failed(ErrorKind::PermissionDenied)));
+        assert_eq!(bytes(&path), [7u8; 10]);
+        assert!(!settle(&path, &failed(ErrorKind::NotFound)), "not found past the open: an error");
+        assert_eq!(bytes(&path), [7u8; 10]);
+        // Whole when walked, added to since: never cut.
+        assert!(settle(&path, &Ok(Some(Walk { end: 6, len: 6 }))));
+        assert_eq!(bytes(&path), [7u8; 10]);
+        // Torn, grown since the walk: left alone, no book.
+        assert!(!settle(&path, &Ok(Some(Walk { end: 4, len: 8 }))));
+        assert_eq!(bytes(&path), [7u8; 10]);
+        // Torn, and it can't be opened to cut: left alone, no book.
+        let mut read_only = std::fs::metadata(&path).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only.clone()).unwrap();
+        assert!(!settle(&path, &Ok(Some(Walk { end: 4, len: 10 }))));
+        assert_eq!(bytes(&path), [7u8; 10]);
+        #[allow(clippy::permissions_set_readonly_false)]
+        read_only.set_readonly(false);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        // Torn, as walked: cut off.
+        assert!(settle(&path, &Ok(Some(Walk { end: 4, len: 10 }))));
+        assert_eq!(bytes(&path), [7u8; 4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -310,7 +310,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
+        let before = ask(p);
         if p.no_wait {
             let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
@@ -321,10 +321,163 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 );
             }
         } else {
-            wait(p, crate::frame::current());
+            wait(p, crate::frame::current(), before);
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Queues `p` for a draw, or promotes it; the queue state it held before
+/// (for the slow-wait line).
+fn ask(p: &Arc<Pending>) -> u8 {
+    let before = p.queue_state.load(Ordering::Relaxed);
+    start(p, REQUESTED);
+    before
+}
+
+/// Slow waits (50 ms or more) since the start: how many and how long, for
+/// pipelines in the startup snapshot ([`super::known::eligible`]) and for the
+/// others. The time is exact, never rounded per wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SlowWaits {
+    eligible: (u64, Duration),
+    other: (u64, Duration),
+}
+
+impl SlowWaits {
+    /// Counts one; how many there are now.
+    fn add(&mut self, eligible: bool, waited: Duration) -> u64 {
+        let of = if eligible { &mut self.eligible } else { &mut self.other };
+        of.0 += 1;
+        of.1 += waited;
+        self.eligible.0 + self.other.0
+    }
+}
+
+static SLOW_WAITS: Mutex<SlowWaits> =
+    Mutex::new(SlowWaits { eligible: (0, Duration::ZERO), other: (0, Duration::ZERO) });
+
+/// Whether the `n`th slow wait gets its line.
+// shortcut: past 1,000 slow waits only some are logged (the totals stay
+// exact); a run with that many has a bigger problem than which ones they were.
+fn logged(n: u64) -> bool {
+    n <= 1000 || n.is_power_of_two() || n.is_multiple_of(64)
+}
+
+/// Waits from `started` up to `left` for `p` to be made or refused: how the
+/// wait ended, from the same read of `made` that ended it, and how long it
+/// took (whole: it may run past `left`).
+fn wait_for(p: &Pending, started: Instant, left: Duration) -> (&'static str, Duration) {
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let ended = loop {
+        let made = p.made.get();
+        let rest = left.saturating_sub(started.elapsed());
+        if made.is_some() || rest.is_zero() {
+            break outcome(made);
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    };
+    drop(held);
+    (ended, started.elapsed())
+}
+
+/// After a wait of `elapsed` with `left` of the frame's budget: what it takes
+/// of the budget (no more than was left); and if it was slow (50 ms or more),
+/// counted whole in `all` (the time the frame stood still, past the budget
+/// too), its number, whether `eligible`, and the totals then.
+fn after_wait(
+    all: &Mutex<SlowWaits>,
+    elapsed: Duration,
+    left: Duration,
+    eligible: impl FnOnce() -> bool,
+) -> (Duration, Option<(u64, bool, SlowWaits)>) {
+    let slow = (elapsed >= Duration::from_millis(50)).then(|| {
+        let eligible = eligible();
+        let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+        (all.add(eligible, elapsed), eligible, *all)
+    });
+    (elapsed.min(left), slow)
+}
+
+/// What became of a pipeline waited for, from one read of its `made`: made,
+/// refused by the host (its draws are dropped), or still being made.
+fn outcome(made: Option<&Option<HostPipeline>>) -> &'static str {
+    match made {
+        Some(Some(_)) => "ready",
+        Some(None) => "refused",
+        None => "pending",
+    }
+}
+
+fn state_name(state: u8) -> &'static str {
+    match state {
+        NOT_QUEUED => "not_queued",
+        EARLY => "early",
+        REQUESTED => "requested",
+        _ => "making",
+    }
+}
+
+/// How the run ended, and the eligible share of the slow waits' time
+/// (`none` without one).
+fn final_fields(suspended: bool, all: &SlowWaits) -> (&'static str, String) {
+    let total = all.eligible.1 + all.other.1;
+    let share = if total.is_zero() {
+        "none".to_owned()
+    } else {
+        format!("{:.1}%", all.eligible.1.as_secs_f64() / total.as_secs_f64() * 100.0)
+    };
+    (if suspended { "suspended" } else { "deadline" }, share)
+}
+
+/// Waits begun and not yet past their count in [`SLOW_WAITS`] (for the final
+/// line: the recording threads are not stopped before it).
+static IN_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// `f`, a wait and its count, counted in `in_wait` while it runs.
+fn counted<T>(in_wait: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    in_wait.fetch_add(1, Ordering::SeqCst);
+    let done = f();
+    in_wait.fetch_sub(1, Ordering::SeqCst);
+    done
+}
+
+/// The totals, and how many waits had begun and were not yet past their count
+/// (read while the totals are held: a wait is in one or the other, or both).
+fn final_totals(all: &Mutex<SlowWaits>, in_wait: &AtomicU64) -> (SlowWaits, u64) {
+    let all = all.lock().unwrap_or_else(|e| e.into_inner());
+    (*all, in_wait.load(Ordering::SeqCst))
+}
+
+/// The slow-wait screen's final line, at the end of a run: `suspended` if the
+/// title suspended in time, else its deadline ran out.
+pub(crate) fn session_end(suspended: bool) {
+    let (all, in_flight) = final_totals(&SLOW_WAITS, &IN_WAIT);
+    final_line(suspended, &all, in_flight, super::known::snapshot_status());
+}
+
+/// The final line from its inputs (`status`: the snapshot's). A summary, to be
+/// read against the per-wait lines: with `in_flight` above 0 the totals may be
+/// short by an unknown amount, and at 0 they may still miss a wait.
+// shortcut: no cutoff at the end of a run (the recording threads run on past
+// this line; inspection 3, END-03/END-04). Build one if a session's figure
+// lands near the Stage 2 threshold.
+fn final_line(suspended: bool, all: &SlowWaits, in_flight: u64, status: &'static str) {
+    let (outcome, share) = final_fields(suspended, all);
+    tracing::info!(
+        outcome,
+        status,
+        in_flight,
+        eligible_n = all.eligible.0,
+        eligible_us = all.eligible.1.as_micros() as u64,
+        eligible_ms = all.eligible.1.as_millis() as u64,
+        other_n = all.other.0,
+        other_us = all.other.1.as_micros() as u64,
+        other_ms = all.other.1.as_millis() as u64,
+        share = %share,
+        "slow-wait screen: the run's pipeline waits of 50 ms or more"
+    );
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -363,8 +516,9 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
-/// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+/// Waits for `p` while frame `frame` has budget left (`before`: its queue
+/// state before the draw asked, for the slow-wait line).
+fn wait(p: &Pending, frame: u64, before: u8) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -396,35 +550,32 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
-    let waited = started.elapsed().min(left);
-    if waited >= Duration::from_millis(50) {
-        // Which pipeline a frame's wait went on, in every build.
-        static LONG: AtomicU64 = AtomicU64::new(0);
-        static LONG_MS: AtomicU64 = AtomicU64::new(0);
-        let ms = waited.as_millis() as u64;
-        let all_ms = LONG_MS.fetch_add(ms, Ordering::Relaxed) + ms;
-        let n = LONG.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() || n.is_multiple_of(64) {
-            tracing::info!(
-                n,
-                all_ms,
-                ms,
-                made = p.made.get().is_some(),
-                being_made = WAITING.load(Ordering::Relaxed),
-                shaders = ?p.shaders,
-                "a host pipeline was waited for 50 ms or more"
-            );
-        }
+    // Which pipeline a frame's wait went on, in every build, and whether
+    // starting the early list at the title's start could have saved it (the
+    // slow-wait screen; [`session_end`] gives the share).
+    let (ended, elapsed, waited, slow) = counted(&IN_WAIT, || {
+        let (ended, elapsed) = wait_for(p, started, left);
+        let (waited, slow) = after_wait(&SLOW_WAITS, elapsed, left, || super::known::eligible(&p.key));
+        (ended, elapsed, waited, slow)
+    });
+    if let Some((n, eligible, all)) = slow
+        && logged(n)
+    {
+        tracing::info!(
+            n,
+            key = %p.key,
+            ms = elapsed.as_millis() as u64,
+            outcome = ended,
+            eligible,
+            before = state_name(before),
+            eligible_n = all.eligible.0,
+            eligible_ms = all.eligible.1.as_millis() as u64,
+            other_n = all.other.0,
+            other_ms = all.other.1.as_millis() as u64,
+            being_made = WAITING.load(Ordering::Relaxed),
+            shaders = ?p.shaders,
+            "a host pipeline was waited for 50 ms or more"
+        );
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -834,5 +985,185 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// Slow waits are counted, eligible or not, exactly, past the lines'
+    /// limit too, and never rounded per wait.
+    #[test]
+    fn slow_waits_are_counted_exactly() {
+        let wait = |n: u64| Duration::from_micros(50_000 + n * 37);
+        let mut all = SlowWaits::default();
+        for n in 0..1500 {
+            assert_eq!(all.add(n % 3 == 0, wait(n)), n + 1);
+        }
+        let sum = |eligible: bool| {
+            (0..1500).filter(|n| (n % 3 == 0) == eligible).fold((0, Duration::ZERO), |(c, d), n| (c + 1, d + wait(n)))
+        };
+        assert_eq!((all.eligible, all.other), (sum(true), sum(false)));
+        assert!(logged(1000) && !logged(1001) && logged(1024) && logged(1088) && !logged(1089));
+        // 19 waits of 52.7 ms are more than a second; whole milliseconds each would not be.
+        let mut all = SlowWaits::default();
+        for _ in 0..19 {
+            all.add(true, Duration::from_micros(52_700));
+        }
+        assert!(all.eligible.1 > Duration::from_secs(1));
+        assert!(19 * Duration::from_micros(52_700).as_millis() < 1000);
+    }
+
+    /// The state named is the one the queue held before the draw asked:
+    /// queued at the title's creation and not yet claimed, or not queued.
+    #[test]
+    fn a_wait_names_the_queue_state_before_the_draw() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        assert!(!early.scene_input && !early.screen);
+        // Queued at the title's creation: counted as waiting, as `start`
+        // counts it (the worker that makes it counts it off).
+        early.queue_state.store(EARLY, Ordering::Relaxed);
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(state_name(ask(&early)), "early");
+        assert!(early.queue_state.load(Ordering::Relaxed) >= REQUESTED);
+        let fresh = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(state_name(ask(&fresh)), "not_queued");
+        assert_eq!(state_name(MAKING), "making");
+    }
+
+    /// A pipeline the host refused is not called made.
+    #[test]
+    fn a_refused_pipeline_is_named_so() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(outcome(p.made.get()), "pending");
+        assert!(p.made.set(None).is_ok());
+        assert_eq!(outcome(p.made.get()), "refused");
+    }
+
+    /// A slow wait is counted whole, though it ran past what the frame's
+    /// budget had left; only the budget's share is capped.
+    #[test]
+    fn a_slow_wait_is_counted_whole_and_only_the_budget_capped() {
+        let ms = Duration::from_millis;
+        let all = Mutex::new(SlowWaits::default());
+        let (taken, slow) = after_wait(&all, ms(65), ms(45), || true);
+        assert_eq!(taken, ms(45));
+        let one = SlowWaits { eligible: (1, ms(65)), other: (0, Duration::ZERO) };
+        assert_eq!(slow, Some((1, true, one)));
+        let (taken, slow) = after_wait(&all, ms(65), ms(55), || false);
+        assert_eq!(taken, ms(55));
+        let two = SlowWaits { eligible: (1, ms(65)), other: (1, ms(65)) };
+        assert_eq!(slow, Some((2, false, two)));
+        let (taken, slow) = after_wait(&all, ms(49), ms(500), || panic!("not asked below 50 ms"));
+        assert_eq!((taken, slow), (ms(49), None));
+        assert_eq!(*all.lock().unwrap(), two);
+    }
+
+    /// A wait that has begun and is not yet counted is named in flight by the
+    /// totals the final line reads, and is counted once it is past.
+    #[test]
+    fn a_wait_not_yet_counted_is_named_in_flight() {
+        let all = Mutex::new(SlowWaits::default());
+        let in_wait = AtomicU64::new(0);
+        let slow = counted(&in_wait, || {
+            // Paused before its count: not in the totals, in flight.
+            assert_eq!(final_totals(&all, &in_wait), (SlowWaits::default(), 1));
+            after_wait(&all, Duration::from_millis(60), Duration::from_millis(500), || true).1
+        });
+        let one = SlowWaits { eligible: (1, Duration::from_millis(60)), other: (0, Duration::ZERO) };
+        assert_eq!(slow, Some((1, true, one)));
+        assert_eq!(final_totals(&all, &in_wait), (one, 0));
+    }
+
+    /// The events sent on a thread while it is the default subscriber: each
+    /// one's fields, by name, as text.
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<Vec<(String, String)>>>>);
+
+    struct Fields(Vec<(String, String)>);
+
+    impl tracing::field::Visit for Fields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    impl tracing::Subscriber for Events {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The final line as sent: it names a snapshot never taken (the session
+    /// ended before the title's first pipeline creation) and waits in flight.
+    #[test]
+    fn the_final_line_names_a_snapshot_never_taken() {
+        let events = Events::default();
+        let mut all = SlowWaits::default();
+        all.add(true, Duration::from_millis(60));
+        let status = super::super::known::status_of(None);
+        tracing::subscriber::with_default(events.clone(), || final_line(true, &all, 2, status));
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one event sent");
+        let field = |name: &str| sent[0].iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        assert_eq!(field("status").as_deref(), Some("not_taken"));
+        assert_eq!(field("in_flight").as_deref(), Some("2"));
+        assert_eq!(field("outcome").as_deref(), Some("suspended"));
+        assert_eq!(field("eligible_us").as_deref(), Some("60000"));
+        assert_eq!(field("share").as_deref(), Some("100.0%"));
+    }
+
+    /// A wait names how it ended as it ended: still pending when its time ran
+    /// out, though the pipeline is refused just after; refused when that came
+    /// within its time.
+    #[test]
+    fn a_wait_names_how_it_ended_as_it_ended() {
+        let late = Pending::new(Vec::new(), None);
+        let (ended, elapsed) = wait_for(&late, Instant::now(), Duration::from_millis(20));
+        assert!(elapsed >= Duration::from_millis(20));
+        assert!(late.made.set(None).is_ok());
+        assert_eq!((ended, outcome(late.made.get())), ("pending", "refused"));
+        let refused = Arc::new(Pending::new(Vec::new(), None));
+        let maker = {
+            let refused = refused.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(refused.made.set(None).is_ok());
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            })
+        };
+        let (ended, elapsed) = wait_for(&refused, Instant::now(), Duration::from_secs(30));
+        maker.join().unwrap();
+        assert_eq!(ended, "refused");
+        assert!(elapsed < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_final_line_says_how_the_run_ended_and_a_share_only_with_waits() {
+        assert_eq!(final_fields(false, &SlowWaits::default()), ("deadline", "none".to_owned()));
+        let mut all = SlowWaits::default();
+        all.add(true, Duration::from_secs(1));
+        all.add(false, Duration::from_secs(3));
+        assert_eq!(final_fields(true, &all), ("suspended", "25.0%".to_owned()));
     }
 }

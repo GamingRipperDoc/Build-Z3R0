@@ -505,12 +505,12 @@ fn next_file() -> &'static str {
 }
 
 /// See [`library_file`] and [`EARLY_FILE`].
-fn early_file() -> &'static str {
+pub(super) fn early_file() -> &'static str {
     if crate::feedback::on() { "early-pipelines-feedback.txt" } else { EARLY_FILE }
 }
 
 /// Title pipelines listed for an early start, at most.
-const EARLY_MAX: usize = 100_000;
+pub(super) const EARLY_MAX: usize = 100_000;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -771,7 +771,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// How long each title pipeline that took long to make took, in ms (beside
 /// the early list; a key may be there more than once).
-const SLOW_FILE: &str = "slow-pipelines.txt";
+pub(super) const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);

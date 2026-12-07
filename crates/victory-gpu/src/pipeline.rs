@@ -831,6 +831,13 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+/// The slow-wait screen's final line (`make`), at the end of a run:
+/// `suspended` if the title suspended in time, else its deadline ran out.
+#[cfg(windows)]
+pub fn session_end(suspended: bool) {
+    make::session_end(suspended);
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]

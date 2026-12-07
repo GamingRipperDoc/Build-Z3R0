@@ -413,24 +413,24 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move |how: &str, suspended: bool| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("{how}; ending the title");
         if let Some(then) = then.take() {
             then();
         }
-        end();
+        end(suspended);
     };
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         constrain_then_suspend(&constrain, &suspend);
-        finish("title suspended");
+        finish("title suspended", true);
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("title did not finish suspending in time");
+        late("title did not finish suspending in time", false);
     });
 }
 
@@ -500,10 +500,14 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
+/// `suspended`: the title suspended in time (else its deadline ran out).
+fn end(suspended: bool) {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
+    // The slow-wait screen's final line, then the compiled host pipelines
+    // kept for the next run.
+    #[cfg(windows)]
+    victory_gpu::pipeline::session_end(suspended);
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
