@@ -1,7 +1,8 @@
-# Project VC
+# Build Z3R0
 
-A build of the VIctory layer for one all-AMD PC on Windows 10. VIctory runs an
-Xbox Series title on a Windows PC. This repository holds no game files, and
+Build Z3R0 (named Project VC until 7 December 2026) is a build of the VIctory
+layer for one all-AMD PC on Windows 10. VIctory runs an Xbox Series title on a
+Windows PC. This repository holds no game files, and
 none of its results include game pictures or text.
 
 It began as a personal working copy and is not a new project: almost all of
@@ -9,9 +10,9 @@ the code is other people's work (see [Credits](#credits)). What is ours is
 the choice of changes that make it run on this PC, a few fixes, AMD FSR, some
 diagnostic switches, and the measurements below.
 
-Since 29 November 2026 the repository is public. Fork it, try it on your own
-PC and send pull requests: see [Contributing](#contributing) for the rules
-and for where help is wanted most.
+Forks, tests on other PCs and pull requests are welcome: see
+[Contributing](#contributing) for the rules and for where help is wanted
+most.
 
 ## Where it stands
 
@@ -86,6 +87,10 @@ On top of that are our own changes:
 | AMD FSR (`-Fsr`, the F1 menu's AMD FSR line, `Get-AMD-FSR.cmd`) | AMD's own FSR library for Windows takes the title's upscaling, as DLSS does on NVIDIA cards: FSR 4.1.2 on this card. With `-FrameGen`, AMD's frame generation too (FSR 3.1.6 on Windows 10). See [AMD FSR](#amd-fsr) |
 | Launcher window (`VIctory-Launcher.cmd`) | Looks at the PC and at what a start needs, with buttons to build, to fetch AMD's or NVIDIA's files, to preload the shaders and to play. See [The launcher window](#the-launcher-window) |
 | Diagnostic switches | `VICTORY_LOOK_AUDIT`, `VICTORY_LOOK_SPREAD`, `VICTORY_LOOK_WHOLE`, `VICTORY_DUMP_BAKES` and `VICTORY_VERIFY_COPIES`: test aids for the wrong colours, all off by default |
+| Compact FPS counter (`3934cd3`) | One small box in the upper left corner, on by default: frame rate, frame times, lows, pipelines, card and memory. F3 hides and shows it; `VICTORY_PANEL=0` or the F1 menu's FPS COUNTER line turns it off |
+| Sound in phone calls and on the police radio (`bea6d4c`) | The audio DSP's mono convolutions are computed, after upstream `eca45ac` and `9b712a6`; before, every DSP output was silent. `VICTORY_DSP_CONVOLVE=0` gives the old behaviour |
+| Binocular colours (`c877e9f`) | A pipeline that declares other render-target formats than the ones bound is drawn with a variant made for the bound formats, as D3D12 needs them equal. Likely the death screen's colours too. `VICTORY_TARGET_VARIANTS=0` gives the old behaviour |
+| Slow pipeline waits in the log (`23db14e`) | A log line for every pipeline wait of 50 ms or more, and a snapshot of the early pipeline list at the start. Measurement only |
 | Texture blocks that hold little (`54d14ef`, `6c8555f`, `1d1b2d3`) | Such blocks get Windows' lowest residency priority, and with hardware ray tracing their textures are moved into fuller blocks so they empty and go back to the card (0.2 to 0.5 GB). See [Frame times and the 1% and 0.1% lows](#frame-times-and-the-1-and-01-lows) |
 
 ## How to run it
@@ -100,8 +105,8 @@ repository, double-click `VIctory-Launcher.cmd`, and press its buttons from
 top to bottom. By hand it is:
 
 ```powershell
-git clone https://github.com/GamingRipperDoc/Project-VC
-cd Project-VC
+git clone https://github.com/GamingRipperDoc/Build-Z3R0
+cd Build-Z3R0
 copy victory.example.toml victory.toml
 cargo xtask agility
 scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Dlss off

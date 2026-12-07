@@ -43,7 +43,7 @@ if ($Job) {
     try {
         $j = Get-Content -LiteralPath $Job -Raw | ConvertFrom-Json
         Remove-Item -LiteralPath $Job -Force -ErrorAction SilentlyContinue
-        $Host.UI.RawUI.WindowTitle = "Project VC: $($j.title)"
+        $Host.UI.RawUI.WindowTitle = "Build Z3R0: $($j.title)"
         $cargo = Find-Cargo
         if ($cargo) { $env:PATH = (Split-Path $cargo) + ';' + $env:PATH }
         switch ($j.kind) {
@@ -100,7 +100,7 @@ $ErrorActionPreference = 'Stop'
 trap {
     $said = "The launcher stopped: $_ (scripts\launcher.ps1, line $($_.InvocationInfo.ScriptLineNumber))"
     if ($Check -or $Picture) { Write-Host $said }
-    else { try { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($said, 'Project VC launcher') } catch { } }
+    else { try { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($said, 'Build Z3R0 launcher') } catch { } }
     exit 1
 }
 
@@ -443,7 +443,7 @@ Add-Type -Namespace VictoryLauncher -Name Dpi -MemberDefinition '[DllImport("use
 [void][VictoryLauncher.Dpi]::SetProcessDPIAware()
 [Windows.Forms.Application]::EnableVisualStyles()
 
-$caption = 'Project VC launcher'
+$caption = 'Build Z3R0 launcher'
 $font = New-Object Drawing.Font('Segoe UI', 9)
 $bold = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
 $green = [Drawing.Color]::FromArgb(0, 120, 40)
@@ -497,7 +497,7 @@ function Add-Tick($parent, [string]$text, [int]$x, [int]$y, [int]$w, [bool]$on) 
     $parent.Controls.Add($t); $t
 }
 
-$head = Add-Label $form 'Project VC' 14 10 400 30
+$head = Add-Label $form 'Build Z3R0' 14 10 400 30
 $head.Font = New-Object Drawing.Font('Segoe UI', 15, [Drawing.FontStyle]::Bold)
 $sub = Add-Label $form 'Runs your own copy of the title. This holds no game files.' 16 40 600
 $sub.ForeColor = $grey
@@ -742,7 +742,7 @@ $logs.Add_Click({
     New-Item -ItemType Directory -Force $dir | Out-Null
     Start-Process explorer.exe -ArgumentList ('"{0}"' -f $dir)
 })
-$help.Add_Click({ Start-Process 'https://github.com/GamingRipperDoc/Project-VC#readme' })
+$help.Add_Click({ Start-Process 'https://github.com/GamingRipperDoc/Build-Z3R0#readme' })
 $again.Add_Click({ Read-Menu; Update-Window })
 $forget.Add_Click({
     $file = Join-Path $repo 'victory-settings.txt'
