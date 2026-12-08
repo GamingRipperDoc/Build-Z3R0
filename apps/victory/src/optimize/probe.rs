@@ -1,5 +1,7 @@
 //! What Windows says about this PC. Each question stands alone: one that fails leaves its fact unknown.
 
+use std::path::PathBuf;
+
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -94,9 +96,15 @@ fn monitor() -> Option<(u32, u32, u32)> {
         .then_some((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
 }
 
+/// Windows' own `tasklist`, by its full path: a bare name is also looked for beside this program.
+fn tasklist() -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windows).join("System32").join("tasklist.exe")
+}
+
 /// Another `victory.exe` than this one. Windows not saying counts as one: nothing is written then.
 pub fn game_running() -> bool {
-    let asked = std::process::Command::new("tasklist")
+    let asked = std::process::Command::new(tasklist())
         .args(["/FI", "IMAGENAME eq victory.exe", "/NH", "/FI", &format!("PID ne {}", std::process::id())])
         .output();
     !asked.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).to_lowercase().contains("victory.exe"))
@@ -112,5 +120,13 @@ pub fn facts(adapter: Option<&str>, running: bool) -> Facts {
         agility: std::env::current_exe().ok().map(|exe| exe.with_file_name("D3D12").join("D3D12Core.dll").is_file()),
         game_running: running,
         ..Facts::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_process_list_can_be_asked_for() {
+        assert!(super::tasklist().is_file());
     }
 }

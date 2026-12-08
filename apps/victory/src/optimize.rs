@@ -49,6 +49,11 @@ pub fn run(o: &Optimize) -> Result<()> {
         );
         // The running game's menu writes the file at every change.
         ensure!(!running, "the game is running, or Windows would not say; close it first (a plain preview is fine)");
+        ensure!(
+            !target.symlink_metadata().is_ok_and(|m| m.is_symlink()),
+            "{}: this is a link; nothing is changed through it",
+            target.display()
+        );
         Some(lock(&target)?)
     } else {
         None
@@ -60,7 +65,7 @@ pub fn run(o: &Optimize) -> Result<()> {
         look(&target, own, o.apply, |adapter| {
             let mut facts = probe::facts(adapter, running);
             let (dlss, fsr) = upscaler_files(&target, own);
-            (facts.dlss_files, facts.fsr_files) = (Some(dlss), Some(fsr));
+            (facts.dlss_files, facts.fsr_files, facts.play_file) = (Some(dlss), Some(fsr), own);
             facts
         })?
     };
@@ -113,7 +118,10 @@ fn look(target: &Path, own: bool, apply: bool, facts: impl FnOnce(Option<&str>) 
 
     let written: &[rules::Choice] = if own { &choices } else { &[] };
     let head = format!("{RECORD_HEAD}\r\n");
+    let mut changed = false;
     if own {
+        // Before the record claims anything: a file saved since it was read stops the run here.
+        unchanged(target, &before)?;
         // While the file is replaced the record names old and new lines, so whichever the file ends up with can be
         // undone. (Each key has one value we ever write.)
         let mut both = owned.clone();
@@ -121,17 +129,18 @@ fn look(target: &Path, own: bool, apply: bool, facts: impl FnOnce(Option<&str>) 
         let both: String = both.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
         write(&record_file, &format!("{head}{both}"))?;
         let after = rules::with_choices(&kept, written);
-        if after != before {
+        changed = after != before;
+        if changed {
             replace(target, &before, &after)?;
         }
     }
     write(&presets_file, &presets)?;
     let comments: String = lines.iter().map(|l| format!("# {l}").trim_end().to_owned() + "\r\n").collect();
     write(&record_file, &rules::with_choices(&format!("{head}{comments}"), written))?;
-    lines.push(if written.is_empty() {
-        format!("Done: presets and reasons written beside {}; its settings are as they were.", target.display())
+    lines.push(if changed {
+        format!("Done: {} changed (reasons: {RECORD} beside it). Applies at the next start.", target.display())
     } else {
-        format!("Done: {} (reasons: {RECORD} beside it). Applies at the next start.", target.display())
+        format!("Done: presets and reasons written beside {}; its settings are as they were.", target.display())
     });
     Ok(lines)
 }
@@ -230,12 +239,16 @@ fn write(file: &Path, text: &str) -> Result<()> {
     // A name of this run's own, made anew: never over a file that is there.
     let mut beside = file.as_os_str().to_owned();
     beside.push(format!(".{}.tmp", std::process::id()));
-    File::options()
+    let mut new = File::options()
         .write(true)
         .create_new(true)
         .open(&beside)
-        .and_then(|mut new| new.write_all(text.as_bytes()))
+        .with_context(|| Path::new(&beside).display().to_string())?;
+    let written = new.write_all(text.as_bytes());
+    drop(new);
+    written
         .and_then(|()| std::fs::rename(&beside, file))
+        .inspect_err(|_| drop(std::fs::remove_file(&beside)))
         .with_context(|| file.display().to_string())
 }
 
@@ -428,6 +441,19 @@ mod tests {
             std::fs::write(amd.join(name), "x").unwrap();
         }
         assert_eq!(upscaler_files(&file, false), (false, true));
+    }
+
+    #[test]
+    fn a_save_during_the_look_leaves_no_claim_on_it() {
+        let folder = Folder::new("meanwhile");
+        let file = folder.0.join(SETTINGS);
+        let applied = look(&file, true, true, |_| {
+            std::fs::write(&file, "VICTORY_MENU_RT=off\r\n").unwrap();
+            rules::Facts::default()
+        });
+        assert!(applied.is_err());
+        undo(&file, true).unwrap();
+        assert_eq!(read(&file).unwrap(), "VICTORY_MENU_RT=off\r\n");
     }
 
     #[test]

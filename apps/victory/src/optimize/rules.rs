@@ -39,6 +39,8 @@ pub struct Facts {
     /// Whether NVIDIA's and AMD's upscaler files are where a start looks; `None`: not looked.
     pub dlss_files: Option<bool>,
     pub fsr_files: Option<bool>,
+    /// The settings file is `victory play`'s own (what fetches the files differs).
+    pub play_file: bool,
     pub game_running: bool,
 }
 
@@ -180,8 +182,16 @@ pub fn warnings(f: &Facts) -> Vec<String> {
         );
     }
     let missing = match upscaler(f) {
-        Some(DLSS) if f.dlss_files == Some(false) => Some("NVIDIA's DLSS files (`victory get-dlss`)"),
-        Some(FSR) if f.fsr_files == Some(false) => Some("AMD's FSR files (`scripts\\get-amd-fsr.ps1`)"),
+        Some(DLSS) if f.dlss_files == Some(false) => Some(if f.play_file {
+            "NVIDIA's DLSS files (`victory get-dlss`)"
+        } else {
+            "NVIDIA's DLSS files (Get-NVIDIA-DLSS.cmd in the repository folder)"
+        }),
+        Some(FSR) if f.fsr_files == Some(false) => Some(if f.play_file {
+            r"AMD's FSR files (`scripts\get-amd-fsr.ps1 -To %LOCALAPPDATA%\victory\amd-sdk`)"
+        } else {
+            "AMD's FSR files (Get-AMD-FSR.cmd in the repository folder)"
+        }),
         _ => None,
     };
     if let Some(files) = missing {
