@@ -31,55 +31,76 @@ function Test-Inside([string]$Path, [string]$Folder) {
 $DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
 $backups = Join-Path (Split-Path $DataDir -Parent) 'save-backups'
 $sets = Join-Path $backups (Split-Path $DataDir -Leaf)
+function Get-Titles([string]$Folder) {
+    @(Get-ChildItem -LiteralPath $Folder -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' })
+}
+# A finished automatic copy: our name, a folder, our marker file.
+function Test-Copy([string]$Path) {
+    (Split-Path $Path -Leaf) -match '^auto-\d+-\d{8}-\d{6}$' -and (Test-Path -LiteralPath (Join-Path $Path $marker) -PathType Leaf)
+}
+if ($Title -and $Title -notmatch '^[0-9A-Fa-f]{8}$') { throw "-Title is 8 hex digits, not '$Title'." }
+
+if (-not $From) {
+    $found = 0
+    $titles = if ($Title) { @($Title) } else { @(Get-Titles $sets | ForEach-Object Name) }
+    foreach ($t in $titles) {
+        $copies = @(Get-ChildItem -LiteralPath (Join-Path $sets $t) -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Copy $_.FullName } | Sort-Object Name)
+        if ($copies.Count -eq 0) { continue }
+        $found += $copies.Count
+        Write-Host "Copies in $(Join-Path $sets $t) (oldest first; times are UTC):"
+        $copies | ForEach-Object { Write-Host "  $($_.Name)" }
+    }
+    if ($found) { Write-Host 'Restore one with: .\scripts\restore-save.ps1 -From <name>' } else { Write-Host "No automatic copies in $sets." }
+    return
+}
+
 if (-not $Title) {
-    $titles = @(Get-ChildItem -LiteralPath $sets -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' })
-    if ($titles.Count -eq 0) { $titles = @(Get-ChildItem -LiteralPath $DataDir -Directory | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' }) }
+    $titles = Get-Titles $sets
+    if ($titles.Count -eq 0) { $titles = Get-Titles $DataDir }
     if ($titles.Count -ne 1) { throw "Name the title with -Title (found $($titles.Count))." }
     $Title = $titles[0].Name
 }
-if ($Title -notmatch '^[0-9A-Fa-f]{8}$') { throw "-Title is 8 hex digits, not '$Title'." }
 $set = Join-Path $sets $Title
 $live = Join-Path $DataDir $Title
-
-if (-not $From) {
-    $copies = @(Get-ChildItem -LiteralPath $set -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^auto-\d+-\d{8}-\d{6}$' -and (Test-Path -LiteralPath (Join-Path $_.FullName $marker)) } | Sort-Object Name)
-    if ($copies.Count -eq 0) { Write-Host "No automatic copies in $set."; return }
-    Write-Host "Copies in $set (oldest first; times are UTC):"
-    $copies | ForEach-Object { Write-Host "  $($_.Name)" }
-    Write-Host 'Restore one with: .\scripts\restore-save.ps1 -From <name>'
-    return
-}
 
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game is running: close it first.' }
 $source = if ([IO.Path]::IsPathRooted($From)) { $From } else { Join-Path $set $From }
 $source = [IO.Path]::GetFullPath($source).TrimEnd('\')
 if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "No folder $source." }
 Assert-NoLink $source
-if (Test-Path -LiteralPath (Join-Path $source $marker)) {
+if ((Split-Path $source -Leaf) -like 'auto-*') {
+    if (-not (Test-Copy $source)) { throw "$source is not a finished copy." }
+    Assert-NoLink (Split-Path $source -Parent)
     $of = Split-Path (Split-Path $source -Parent) -Leaf
     if ($of -ne $Title) { throw "$source is a copy of title $of, not of $Title." }
 } else {
     # A manual backup is a copy of the data folder: <title>\saves and <title>\storage.
     $source = Join-Path $source $Title
-    if (-not (Test-Path -LiteralPath $source)) { throw "No $source in that backup." }
+    if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "No folder $source in that backup." }
+    Assert-NoLink $source
 }
 $have = @($roots | Where-Object { Test-Path -LiteralPath (Join-Path $source $_) })
 if ($have.Count -eq 0) { throw "$source has neither saves nor storage." }
+foreach ($r in $have) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $r) -PathType Container)) { throw "$(Join-Path $source $r) is not a folder." }
+}
 if ((Test-Inside $source $live) -or (Test-Inside $live $source)) { throw 'The backup and the save overlap.' }
-foreach ($folder in $backups, $sets, $set, $live) { Assert-NoLink $folder }
-foreach ($r in $roots) { Assert-NoLinkInside (Join-Path $source $r); Assert-NoLinkInside (Join-Path $live $r) }
-for ($up = $set; $up; $up = Split-Path $up -Parent) {
-    if (Test-Path -LiteralPath (Join-Path $up '.victory-root')) { throw "$set is inside the repository." }
+# Neither the save nor where it is moved to may be reached through a link or lie in a checkout.
+foreach ($end in $live, $set) {
+    for ($up = $end; $up; $up = Split-Path $up -Parent) {
+        Assert-NoLink $up
+        if (Test-Path -LiteralPath (Join-Path $up '.victory-root')) { throw "$end is inside the repository." }
+    }
 }
 if (Test-Inside $set $live) { throw "$set is inside the save's folder." }
+foreach ($r in $roots) { Assert-NoLinkInside (Join-Path $source $r); Assert-NoLinkInside (Join-Path $live $r) }
 
 # Copied in full first; the live folders are only renamed once that has worked.
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $staging = Join-Path $live "restore-$stamp.partial"
 $aside = Join-Path $set "before-restore-$stamp\$Title"
 New-Item -ItemType Directory -Path $staging | Out-Null
-foreach ($r in $have) { Copy-Item -LiteralPath (Join-Path $source $r) -Destination (Join-Path $staging $r) -Recurse }
+foreach ($r in $have) { Copy-Item -LiteralPath (Join-Path $source $r) -Destination (Join-Path $staging $r) -Recurse -Force }
 New-Item -ItemType Directory -Path $aside | Out-Null
 $moved = @(); $installed = @()
 try {
@@ -95,11 +116,16 @@ try {
         $installed += $r
     }
 } catch {
-    foreach ($r in $installed) { Move-Item -LiteralPath (Join-Path $live $r) -Destination (Join-Path $staging $r) }
-    foreach ($r in $moved) { Move-Item -LiteralPath (Join-Path $aside $r) -Destination (Join-Path $live $r) }
-    Write-Host "Restore failed; the save is as it was. (The copy made for it is in $staging.)"
-    throw
+    $why = $_
+    # Each step on its own: one that fails must not keep the others from being undone.
+    $left = @()
+    foreach ($r in $installed) { try { Move-Item -LiteralPath (Join-Path $live $r) -Destination (Join-Path $staging $r) } catch { $left += "$r : $_" } }
+    foreach ($r in $moved) { try { Move-Item -LiteralPath (Join-Path $aside $r) -Destination (Join-Path $live $r) } catch { $left += "$r : $_" } }
+    if ($left) { Write-Host "Restore failed and could not be fully undone. Your save is in $aside"; $left | ForEach-Object { Write-Host "  $_" } }
+    else { Write-Host "Restore failed; the save is as it was. (The copy made for it is in $staging.)" }
+    throw $why
 }
 Remove-Item -LiteralPath $staging
 Write-Host "Restored $($have -join ' and ') from $source"
 Write-Host "The save that was there is in $aside"
+Write-Host "To undo: .\scripts\restore-save.ps1 -DataDir `"$DataDir`" -Title $Title -From `"$(Split-Path $aside -Parent)`""

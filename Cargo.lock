@@ -734,6 +734,7 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
+ "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",

@@ -37,19 +37,35 @@ pub(crate) fn at_start(data_dir: &Path, title: u32) {
     match done {
         Ok((Outcome::Nothing, _)) => {}
         Ok((Outcome::Unchanged(at), _)) => {
-            println!("save backup    unchanged since {} ({ms:.0} ms)", at.display());
+            tracing::info!("save backup: unchanged since {} ({ms:.0} ms)", at.display());
         }
         Ok((Outcome::Copied(at), data)) => {
-            println!("save backup    {} ({ms:.0} ms)", at.display());
-            let script = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap_or(Path::new("."));
-            println!(
-                "               restore, with the game closed: powershell -ExecutionPolicy Bypass -File \"{}\" -DataDir \"{}\" -From \"{}\"",
-                script.join("scripts").join("restore-save.ps1").display(),
+            tracing::info!(
+                "save backup: {} ({ms:.0} ms). To restore it, with the game closed: powershell -ExecutionPolicy Bypass -File \"{}\" -DataDir \"{}\" -Title {title:08X} -From \"{}\"",
+                at.display(),
+                restore_script().display(),
                 data.display(),
                 at.display()
             );
         }
-        Err(e) => println!("save backup    FAILED, the save was NOT backed up: {e:#}"),
+        Err(e) => tracing::error!("save backup FAILED, the save was NOT backed up: {e:#}"),
+    }
+}
+
+/// `scripts\restore-save.ps1` of the checkout this program runs from.
+fn restore_script() -> PathBuf {
+    let script = Path::new("scripts").join("restore-save.ps1");
+    let program = std::env::current_exe().unwrap_or_default();
+    program.ancestors().map(|a| a.join(&script)).find(|p| p.is_file()).unwrap_or(script)
+}
+
+/// Whether something is there. Only "not found" is absence: a folder that cannot be read must
+/// not be left out of a copy.
+fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -79,7 +95,9 @@ fn read_into(base: &Path, rel: &Path, tree: &mut Tree, left: &mut u64) -> Result
 fn read_tree(folder: &Path, cap: u64) -> Result<Tree> {
     let (mut tree, mut left) = (Tree::new(), cap);
     for root in ROOTS {
-        if folder.join(root).symlink_metadata().is_ok() {
+        let path = folder.join(root);
+        if present(&path)? {
+            anyhow::ensure!(not_a_link(&path)?.is_dir(), "{} is not a folder", path.display());
             read_into(folder, Path::new(root), &mut tree, &mut left)?;
         }
     }
@@ -97,9 +115,13 @@ fn number(name: &str) -> Option<(u64, bool)> {
 }
 
 /// Our finished copies in `set`, oldest first, and the next free number.
-fn copies(set: &Path) -> (Vec<PathBuf>, u64) {
+fn copies(set: &Path) -> Result<(Vec<PathBuf>, u64)> {
     let (mut found, mut next) = (Vec::new(), 1);
-    for entry in std::fs::read_dir(set).into_iter().flatten().flatten() {
+    if !present(set)? {
+        return Ok((Vec::new(), next));
+    }
+    for entry in std::fs::read_dir(set).with_context(|| format!("listing {}", set.display()))? {
+        let entry = entry.with_context(|| format!("listing {}", set.display()))?;
         let Some((n, whole)) = number(&entry.file_name().to_string_lossy()) else { continue };
         next = next.max(n.saturating_add(1));
         let path = entry.path();
@@ -108,14 +130,17 @@ fn copies(set: &Path) -> (Vec<PathBuf>, u64) {
         }
     }
     found.sort();
-    (found.into_iter().map(|(_, p)| p).collect(), next)
+    Ok((found.into_iter().map(|(_, p)| p).collect(), next))
 }
 
 fn prune(set: &Path, keep: usize) {
-    let (found, _) = copies(set);
+    let found = match copies(set) {
+        Ok((found, _)) => found,
+        Err(e) => return tracing::error!("save backup: old copies not removed: {e:#}"),
+    };
     for old in found.iter().rev().skip(keep) {
         if let Err(e) = std::fs::remove_dir_all(old) {
-            println!("save backup    could not remove the old copy {}: {e}", old.display());
+            tracing::error!("save backup: could not remove the old copy {}: {e}", old.display());
         }
     }
 }
@@ -134,7 +159,7 @@ fn write(staging: &Path, tree: &Tree) -> Result<()> {
 
 fn backup(data_dir: &Path, title: &str, keep: usize, cap: u64) -> Result<Outcome> {
     let source = data_dir.join(title);
-    if keep == 0 || source.symlink_metadata().is_err() {
+    if keep == 0 || !present(&source)? {
         return Ok(Outcome::Nothing);
     }
     not_a_link(&source)?;
@@ -148,11 +173,11 @@ fn backup(data_dir: &Path, title: &str, keep: usize, cap: u64) -> Result<Outcome
     let set = backups.join(name).join(title);
     victory_core::ensure_outside_repo(&set)?;
     for folder in [backups.as_path(), &backups.join(name), &set] {
-        if folder.symlink_metadata().is_ok() {
+        if present(folder)? {
             not_a_link(folder)?;
         }
     }
-    let (found, next) = copies(&set);
+    let (found, next) = copies(&set)?;
     if let Some(newest) = found.last()
         && read_tree(newest, cap).is_ok_and(|old| old == tree)
     {
@@ -232,6 +257,10 @@ mod tests {
         let data = dir.join("data");
         std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"12345").unwrap();
         assert!(backup(&data, ID, 5, 4).is_err());
+        // a root that is a file is not a save
+        std::fs::write(data.join(ID).join("storage"), b"x").unwrap();
+        assert!(backup(&data, ID, 5, CAP).is_err());
+        std::fs::remove_file(data.join(ID).join("storage")).unwrap();
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let link = data.join(ID).join("storage");
