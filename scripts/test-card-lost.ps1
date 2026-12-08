@@ -8,6 +8,8 @@ function Check([string]$what, $got, $want) {
     if ("$got" -ne "$want") { $script:failed++; Write-Host "FAILED: $what`: got '$got', want '$want'" }
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) "card-lost-test-$PID"
+# The caller's own switches come back as they were.
+$callers = @(Get-ChildItem Env:VICTORY_*, Env:STANDIN_*)
 New-Item -ItemType Directory -Force $root | Out-Null
 . (Join-Path $PSScriptRoot 'card-lost.ps1')
 
@@ -88,24 +90,29 @@ class StandIn {
         string report = Environment.GetEnvironmentVariable("VICTORY_CARD_REPORT");
         if (first && report != null) {
             long at = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
-            File.WriteAllText(report, "at=" + at + "\r\ncode=0x887A0006 x\r\nmode=" + Environment.GetEnvironmentVariable("STANDIN_MODE") + "\r\n");
+            File.WriteAllText(report, "at=" + at + "\r\ncode=0x887A0006 x\r\nmode=" + Environment.GetEnvironmentVariable("STANDIN_MODE") + "\r\n"
+                + "switches=VICTORY_MENU_FRAMEGEN=" + Environment.GetEnvironmentVariable("STANDIN_FRAMEGEN") + "\r\n");
             File.AppendAllText(Environment.GetEnvironmentVariable("VICTORY_MENU_FILE"), "VICTORY_MENU_RT=off\r\nVICTORY_THIN=0\r\n");
         }
     }
 }
 '@
 $title = Join-Path $tree 'title.exe'; '' | Set-Content $title
+# Empty stand-ins for AMD's files, so that the launcher makes frame generation ready.
+$ffx = Join-Path $tree 'ffx'; New-Item -ItemType Directory $ffx | Out-Null
+foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
 $keep = $env:LOCALAPPDATA
 function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker) {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
-    $env:STANDIN_ANSWER = $say; $env:STANDIN_MODE = 'game-rt'
+    $env:STANDIN_ANSWER = $say; $env:STANDIN_MODE = 'game-rt'; $env:STANDIN_FRAMEGEN = '0'
+    $env:VICTORY_FSR_DIR = $ffx
     $cards = Join-Path $env:LOCALAPPDATA 'victory\card-lost'
     if ($earlier -or $Marker) { New-Item -ItemType Directory -Force $cards | Out-Null }
     if ($earlier) { "at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $earlier)`r`nmode=game-rt" | Set-Content (Join-Path $cards 'card-lost-old.txt') }
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
     'VICTORY_KEYS_FILE=keys.txt' | Set-Content (Join-Path $tree 'victory-settings.txt')
-    & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -More $more *> $null
+    & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more *> $null
     @{ starts = @(Get-Content $env:STANDIN_RECORD); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt') }
 }
@@ -120,10 +127,13 @@ try {
     Check 'restart: second has no keys and no test loss' ($r.starts[1] -match 'VICTORY_KEYS|TEST_CARD_LOSS') $false
     Check 'restart: same mode, the saved change not applied' ($r.starts[1] -match '\|VICTORY_BVH_BUILDER=1\|' -and $r.starts[1] -match '\|VICTORY_THIN=1\|' -and $r.starts[1] -match 'MENU_RT=on') $true
     Check 'restart: frame times kept apart' ($r.starts[1] -match 'VICTORY_FRAME_TIMES=f\.csv\.after-card-loss\.csv\|') $true
+    Check 'restart: frame generation switched off while playing stays off, ready' ($r.starts[0] -match '\|VICTORY_FSR_FRAMEGEN=1\|' -and $r.starts[1] -match '\|VICTORY_FSR_FRAMEGEN=0\|' -and $r.starts[1] -match '\|VICTORY_MENU_FRAMEGEN=0\|') $true
 
-    $r = Start-Tree 'safer' $asked '6' 1000
+    $own = $asked.Clone(); $own.VICTORY_DYNAMIC_WAIT = '1'
+    $r = Start-Tree 'safer' $own '6' 1000
     Check 'safer: box' $r.boxes '3/60'
-    Check 'safer: second without ray tracing' ($r.starts[1] -match 'BVH_BUILDER|DYNAMIC_WAIT|TEXTURE_ROOM') $false
+    Check 'safer: second without ray tracing' ($r.starts[1] -match 'BVH_BUILDER|TEXTURE_ROOM|WINDOWS_LATE') $false
+    Check 'safer: a switch given by hand stays' ($r.starts[1] -match '\|VICTORY_DYNAMIC_WAIT=1\|') $true
     Check 'safer: menu says off' ($r.starts[1] -match '\|VICTORY_MENU_RT=off\|') $true
 
     $r = Start-Tree 'quick' $asked '6' 60
@@ -135,12 +145,21 @@ try {
     Check 'next time: without ray tracing' ($r.starts[0] -match 'BVH_BUILDER') $false
     Check 'next time: choice used up' $r.marker $false
 
+    Push-Location $root
+    try { $rel = $asked.Clone(); $rel.VICTORY_CARD_DIR = 'rel-cards'; $r = Start-Tree 'relative' $rel } finally { Pop-Location }
+    Check 'relative report folder: recovered' $r.starts.Count 2
+
+    $r = Start-Tree 'empty' @{ VICTORY_KEYS = '' }
+    Check 'empty key schedule: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
+    Check 'report name does not stay in the window' ([bool]$env:VICTORY_CARD_REPORT) $false
+
     $r = Start-Tree 'unattended' $unattended
     Check 'unattended: starts' $r.starts.Count 1
     Check 'unattended: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
 } finally {
     $env:LOCALAPPDATA = $keep
-    Get-ChildItem Env:VICTORY_*, Env:STANDIN_* | Where-Object { $_.Name -notin 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    Get-ChildItem Env:VICTORY_*, Env:STANDIN_* | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    foreach ($e in $callers) { Set-Item "Env:$($e.Name)" $e.Value }
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($failed) { Write-Host "$failed failed"; exit 1 }

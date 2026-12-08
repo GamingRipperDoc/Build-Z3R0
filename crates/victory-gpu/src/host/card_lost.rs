@@ -21,7 +21,8 @@ const SHOWN: &[&str] = &[
     "ALLOCATOR_TRIM", "AMBIENT", "AMBIENT_AIR", "AMBIENT_SPECULAR", "BUDGET_PACK", "BVH_BUILDER", "CARD_AWAKE",
     "CARD_BUFFERS_MIN_KB", "CARD_REHASH_RUNS", "CARD_STEPS", "CARD_WINDOWS_MB", "DLSS", "DLSS_MODE", "DLSS_PRESET",
     "DYNAMIC_WAIT", "EARLY_DEPTH", "FRAMEGEN", "FRAMEGEN_X", "FRAME_INTERVAL_US", "FSR", "FSR_FRAMEGEN", "FSR_MODE",
-    "FULLSCREEN", "HEAP_SYNC_AT_SUBMIT", "HEAP_SYNC_FIRST", "HW_RT", "HW_RT_REFIT", "INDIRECT_BATCH",
+    "FULLSCREEN", "HEAP_SYNC_AT_SUBMIT", "HEAP_SYNC_FIRST", "HW_RT", "HW_RT_BUDGET_MB", "HW_RT_EVICT",
+    "HW_RT_IDLE_S", "HW_RT_REFIT", "IME_ENGLISH", "INDIRECT_BATCH", "MOUSE_CAPTURE",
     "INDIRECT_WINDOW", "JOIN_COPIES", "JOIN_PARTS", "LEVELS_ON_DEMAND", "MAP_THREADS", "MENU_CONSOLE", "MENU_DLSS",
     "MENU_FPS", "MENU_FRAMEGEN", "MENU_FSR", "MENU_RES", "MENU_RT", "NATIVE_1440P", "PANEL", "PIPELINE_BOOK",
     "POOL_FULLEST", "POOL_SMALL", "PORT_CONSTANTS", "PRELUDE_UPLOADS", "QUEUE_HOST_TEXTURES", "RELAY", "RELAY_COPY",
@@ -120,16 +121,26 @@ pub(super) fn report() {
 }
 
 /// The `VICTORY_` switches of `vars` on one line: `NAME=value` for those in [`SHOWN`] whose value is a short
-/// number or word, the name alone for every other.
+/// number or word (so no file name: a dot only in a number), the name alone for every other. A variable whose
+/// name is not a switch's (a space, a line break) is left out.
 fn switches(vars: impl Iterator<Item = (String, String)>) -> String {
     let mut all: Vec<String> = vars
         .filter_map(|(name, value)| {
             let short = name.strip_prefix("VICTORY_")?;
-            let plain = !value.is_empty()
-                && value.len() <= 24
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if !short
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            let word = value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            let number = value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'.')
+                && value.parse::<f64>().is_ok();
+            let plain = !value.is_empty() && value.len() <= 24 && (word || number);
             Some(if SHOWN.contains(&short) && plain {
                 format!("{name}={value}")
             } else {
@@ -208,12 +219,15 @@ mod tests {
             ("VICTORY_XMA_DUMP", "dump"),
             ("VICTORY_CONFIG", "personal"),
             ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+            ("VICTORY_AMBIENT_AIR", "private.txt"),
+            ("VICTORY_AMBIENT_SPECULAR", "1.5"),
+            ("VICTORY_A\nmode=off", "1"),
             ("PATH", "C:\\bin"),
         ];
         let line = switches(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(
             line,
-            "VICTORY_AMBIENT VICTORY_CONFIG VICTORY_DYNAMIC_WAIT=alt VICTORY_FAULT_BOOK VICTORY_FRAME_TIMES \
+            "VICTORY_AMBIENT VICTORY_AMBIENT_AIR VICTORY_AMBIENT_SPECULAR=1.5 VICTORY_CONFIG VICTORY_DYNAMIC_WAIT=alt VICTORY_FAULT_BOOK VICTORY_FRAME_TIMES \
              VICTORY_LEAVE_OUT VICTORY_RECORD VICTORY_RELAY VICTORY_SHADER_SAVE VICTORY_THIN=1 VICTORY_XMA_DUMP"
         );
     }

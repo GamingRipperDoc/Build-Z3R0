@@ -263,10 +263,15 @@ $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory
 # A lost graphics card is recovered (scripts\card-lost.ps1), except in unattended runs.
 . (Join-Path $PSScriptRoot 'card-lost.ps1')
 $cardDir = if ($settings.VICTORY_CARD_DIR) { $settings.VICTORY_CARD_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\card-lost' }
+# (An empty key schedule is still a scripted run.)
 $recovery = $settings.VICTORY_CARD_RECOVERY -ne '0' -and
-    ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.VICTORY_KEYS -or $settings.VICTORY_KEYS_FILE))
+    ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.ContainsKey('VICTORY_KEYS') -or $settings.ContainsKey('VICTORY_KEYS_FILE')))
+# The report's name is this script's alone to give.
+$settings.Remove('VICTORY_CARD_REPORT')
+Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue
 if ($recovery) {
-    try { New-Item -ItemType Directory -Force $cardDir -ErrorAction Stop | Out-Null }
+    # (In full: the program runs from the repository's folder, not from where this script was called.)
+    try { $cardDir = (New-Item -ItemType Directory -Force $cardDir -ErrorAction Stop).FullName }
     catch { Write-Host "No ${cardDir}, so a lost graphics card will not be recovered: $($_.Exception.Message)"; $recovery = $false }
 }
 # Once, and again after a lost card: with the same switches, not read anew, so a restart is in the mode that was
@@ -295,7 +300,7 @@ while ($true) {
     Write-Host "Log: $log"
     Push-Location $repo   # victory.toml is read from here
     try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
-    finally { Pop-Location; $writer.Dispose() }
+    finally { Pop-Location; $writer.Dispose(); Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue }
 
     if (-not ($report -and (Test-Path -LiteralPath $report))) { break }
     Write-Host "The graphics card was lost. Report: $report"
