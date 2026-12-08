@@ -94,12 +94,12 @@ fn monitor() -> Option<(u32, u32, u32)> {
         .then_some((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
 }
 
-/// Another `victory.exe` than this one.
+/// Another `victory.exe` than this one. Windows not saying counts as one: nothing is written then.
 pub fn game_running() -> bool {
-    std::process::Command::new("tasklist")
+    let asked = std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq victory.exe", "/NH", "/FI", &format!("PID ne {}", std::process::id())])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("victory.exe"))
+        .output();
+    !asked.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).to_lowercase().contains("victory.exe"))
 }
 
 pub fn facts(adapter: Option<&str>, running: bool) -> Facts {

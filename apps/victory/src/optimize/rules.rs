@@ -207,7 +207,10 @@ pub fn held(text: &str) -> BTreeMap<String, String> {
         Some((k, v)) => format!("{}={v}", k.to_ascii_uppercase()),
         None => String::new(),
     };
-    pairs(&text.lines().map(|l| upper(l) + "\n").collect::<String>())
+    let mut out = pairs(&text.lines().map(|l| upper(l) + "\n").collect::<String>());
+    // A switch `victory play` reads as on counts as on, whatever a line in other letters says after it.
+    out.extend(pairs(text).into_iter().filter(|(_, v)| v == "1"));
+    out
 }
 
 /// The lines a record says are ours.
@@ -312,6 +315,7 @@ mod tests {
             assert_eq!(written(&f, file), ["VICTORY_MENU_RT=off"], "{file}");
         }
         assert_eq!(written(&f, "VICTORY_NATIVE_1440P=\n").len(), 2);
+        assert_eq!(written(&f, "VICTORY_NATIVE_1440P=1\nvictory_native_1440p=\n"), ["VICTORY_MENU_RT=off"]);
     }
 
     #[test]
@@ -364,7 +368,7 @@ mod tests {
         assert_eq!(written(&f, "VICTORY_HW_RT=1\n"), Vec::<String>::new());
         assert!(!presets(&f, &held("VICTORY_HW_RT=1\n")).contains(RT));
         assert_eq!(written(&f, "VICTORY_HW_RT=\n"), ["VICTORY_MENU_RT=off"]);
-        for file in ["victory_hw_rt=1\n", "\u{feff}VICTORY_HW_RT=1\r\n"] {
+        for file in ["victory_hw_rt=1\n", "\u{feff}VICTORY_HW_RT=1\r\n", "VICTORY_HW_RT=1\nvictory_hw_rt=\n"] {
             assert_eq!(written(&f, file), Vec::<String>::new(), "{file}");
             assert!(!presets(&f, &held(file)).contains(RT), "{file}");
         }

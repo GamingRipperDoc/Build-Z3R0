@@ -10,7 +10,7 @@ mod rules;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -48,7 +48,7 @@ pub fn run(o: &Optimize) -> Result<()> {
             target.display()
         );
         // The running game's menu writes the file at every change.
-        ensure!(!running, "the game is running; close it first (without --apply or --undo is fine)");
+        ensure!(!running, "the game is running, or Windows would not say; close it first (a plain preview is fine)");
         Some(lock(&target)?)
     } else {
         None
@@ -148,7 +148,7 @@ fn undo(target: &Path, own: bool) -> Result<Vec<String>> {
         let after = rules::without_ours(&before, &rules::ours(&record));
         if after != before {
             if after.is_empty() {
-                std::fs::remove_file(target).with_context(|| target.display().to_string())?;
+                remove(target, &before)?;
             } else {
                 replace(target, &before, &after)?;
             }
@@ -160,7 +160,7 @@ fn undo(target: &Path, own: bool) -> Result<Vec<String>> {
     }
     for (file, text) in [(record_file, record), (presets_file, presets)] {
         if !text.is_empty() {
-            std::fs::remove_file(&file).with_context(|| file.display().to_string())?;
+            remove(&file, &text)?;
             said.push(format!("Removed {}.", file.display()));
         }
     }
@@ -207,19 +207,36 @@ fn ours_to_write(file: &Path, head: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Writes `text` over `file` unless it no longer reads `expected` (the F1 menu or the launcher saved meanwhile).
-// shortcut: a save between this look and the rename is lost; the game, the usual writer, is refused before.
-fn replace(file: &Path, expected: &str, text: &str) -> Result<()> {
+/// Stops unless `file` still reads `expected` (the F1 menu or the launcher may have saved meanwhile).
+// shortcut: a save between this look and the change is lost; the game, the usual writer, is refused before.
+fn unchanged(file: &Path, expected: &str) -> Result<()> {
     ensure!(read(file)? == expected, "{} changed while this ran; run it again", file.display());
+    Ok(())
+}
+
+fn replace(file: &Path, expected: &str, text: &str) -> Result<()> {
+    unchanged(file, expected)?;
     write(file, text)
+}
+
+fn remove(file: &Path, expected: &str) -> Result<()> {
+    unchanged(file, expected)?;
+    std::fs::remove_file(file).with_context(|| file.display().to_string())
 }
 
 /// Written beside and renamed over, so a stop half way leaves the old file.
 fn write(file: &Path, text: &str) -> Result<()> {
     make_folder(file)?;
+    // A name of this run's own, made anew: never over a file that is there.
     let mut beside = file.as_os_str().to_owned();
-    beside.push(".tmp");
-    std::fs::write(&beside, text).and_then(|()| std::fs::rename(&beside, file)).with_context(|| file.display().to_string())
+    beside.push(format!(".{}.tmp", std::process::id()));
+    File::options()
+        .write(true)
+        .create_new(true)
+        .open(&beside)
+        .and_then(|mut new| new.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&beside, file))
+        .with_context(|| file.display().to_string())
 }
 
 /// Whether the two paths name one file (which need not be there). Not sure counts as no.
@@ -386,9 +403,13 @@ mod tests {
         assert_eq!(read(&file).unwrap(), "");
         std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
         assert!(read(&file).is_err());
+        let theirs = folder.0.join(format!("{SETTINGS}.tmp"));
+        std::fs::write(&theirs, "theirs").unwrap();
         write(&file, "VICTORY_MENU_FPS=60\r\n").unwrap();
+        assert_eq!(read(&theirs).unwrap(), "theirs");
         // A file saved by another since it was read is left as it is.
         assert!(replace(&file, "", "x").is_err());
+        assert!(remove(&file, "").is_err());
         assert_eq!(read(&file).unwrap(), "VICTORY_MENU_FPS=60\r\n");
     }
 
