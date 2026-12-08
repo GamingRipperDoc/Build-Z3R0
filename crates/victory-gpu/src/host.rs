@@ -12099,12 +12099,17 @@ impl Host {
                     p.leave_failed = true;
                     p.seen_pending = crate::display::pending();
                     crate::display::not_left();
-                // Without the focus it is no refusal: the activation tries again.
-                // SAFETY: a plain query.
-                } else if unsafe { GetForegroundWindow() } == p.hwnd {
-                    crate::display::refuse(crate::display::DXGI_SAID_NO, window);
                 } else {
-                    p.seen_pending = crate::display::pending();
+                    // Counted before the focus is looked at: one coming back between
+                    // the two is then still to be seen.
+                    let seen = crate::display::pending();
+                    // SAFETY: a plain query.
+                    if unsafe { GetForegroundWindow() } == p.hwnd {
+                        crate::display::refuse(crate::display::DXGI_SAID_NO, window);
+                    } else {
+                        // Without the focus it is no refusal: the activation tries again.
+                        p.seen_pending = seen;
+                    }
                 }
             }
         }
