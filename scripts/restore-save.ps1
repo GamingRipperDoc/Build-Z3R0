@@ -1,0 +1,140 @@
+# Puts a backed-up save back. Nothing runs this on its own.
+#
+#   .\scripts\restore-save.ps1                     lists the automatic copies, changes nothing
+#   .\scripts\restore-save.ps1 -From <name|path>   restores that copy, or a manual backup of the data folder
+#
+# The save there now is not deleted: it is moved to save-backups\...\before-restore-<time>.
+param(
+    [string]$From,
+    [string]$DataDir = (Join-Path $env:LOCALAPPDATA 'victory\data'),
+    # The title's folder (8 hex digits); needed only with more than one.
+    [string]$Title
+)
+$ErrorActionPreference = 'Stop'
+$roots = 'saves', 'storage'
+$marker = 'victory-auto-backup'
+
+function Assert-NoLink([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link: not restoring." }
+}
+function Assert-NoLinkInside([string]$Path) {
+    Assert-NoLink $Path
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        foreach ($child in Get-ChildItem -LiteralPath $Path -Force) { Assert-NoLinkInside $child.FullName }
+    }
+}
+function Test-Inside([string]$Path, [string]$Folder) {
+    "$Path\".StartsWith("$Folder\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+$DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
+$backups = Join-Path (Split-Path $DataDir -Parent) 'save-backups'
+$sets = Join-Path $backups (Split-Path $DataDir -Leaf)
+function Get-Titles([string]$Folder) {
+    @(Get-ChildItem -LiteralPath $Folder -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' })
+}
+# A finished automatic copy: our name, a folder, our marker file.
+function Test-Copy([string]$Path) {
+    $file = Get-Item -LiteralPath (Join-Path $Path $marker) -Force -ErrorAction SilentlyContinue
+    (Split-Path $Path -Leaf) -match '^auto-\d{6,12}-\d{8}-\d{6}$' -and $file -and -not $file.PSIsContainer -and $file.Length -eq 0
+}
+if ($Title -and $Title -notmatch '^[0-9A-Fa-f]{8}$') { throw "-Title is 8 hex digits, not '$Title'." }
+
+if (-not $From) {
+    $found = 0
+    $titles = if ($Title) { @($Title) } else { @(Get-Titles $sets | ForEach-Object Name) }
+    foreach ($t in $titles) {
+        $copies = @(Get-ChildItem -LiteralPath (Join-Path $sets $t) -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Copy $_.FullName } | Sort-Object Name)
+        if ($copies.Count -eq 0) { continue }
+        $found += $copies.Count
+        Write-Host "Copies in $(Join-Path $sets $t) (oldest first; times are UTC):"
+        $copies | ForEach-Object { Write-Host "  $($_.Name)" }
+    }
+    if ($found) { Write-Host 'Restore one with: .\scripts\restore-save.ps1 -From <name>' } else { Write-Host "No automatic copies in $sets." }
+    return
+}
+
+if (-not $Title) {
+    $titles = Get-Titles $sets
+    if ($titles.Count -eq 0) { $titles = Get-Titles $DataDir }
+    if ($titles.Count -ne 1) { throw "Name the title with -Title (found $($titles.Count))." }
+    $Title = $titles[0].Name
+}
+$set = Join-Path $sets $Title
+$live = Join-Path $DataDir $Title
+
+if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game is running: close it first.' }
+$source = if ([IO.Path]::IsPathRooted($From)) { $From } else { Join-Path $set $From }
+$source = [IO.Path]::GetFullPath($source).TrimEnd('\')
+if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "No folder $source." }
+Assert-NoLink $source
+if ((Split-Path $source -Leaf) -like 'auto-*') {
+    if (-not (Test-Copy $source)) { throw "$source is not a finished copy." }
+    Assert-NoLink (Split-Path $source -Parent)
+    $of = Split-Path (Split-Path $source -Parent) -Leaf
+    if ($of -ne $Title) { throw "$source is a copy of title $of, not of $Title." }
+} else {
+    # A manual backup is a copy of the data folder: <title>\saves and <title>\storage.
+    $source = Join-Path $source $Title
+    if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "No folder $source in that backup." }
+    Assert-NoLink $source
+}
+$have = @($roots | Where-Object { Test-Path -LiteralPath (Join-Path $source $_) })
+if ($have.Count -eq 0) { throw "$source has neither saves nor storage." }
+foreach ($r in $have) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $r) -PathType Container)) { throw "$(Join-Path $source $r) is not a folder." }
+}
+if ((Test-Inside $source $live) -or (Test-Inside $live $source)) { throw 'The backup and the save overlap.' }
+# Neither the save nor where it is moved to may be reached through a link or lie in a checkout.
+foreach ($end in $live, $set, $source) {
+    for ($up = $end; $up; $up = Split-Path $up -Parent) {
+        Assert-NoLink $up
+        if (Test-Path -LiteralPath (Join-Path $up '.victory-root')) { throw "$end is inside the repository." }
+    }
+}
+if (Test-Inside $set $live) { throw "$set is inside the save's folder." }
+foreach ($r in $roots) { Assert-NoLinkInside (Join-Path $source $r); Assert-NoLinkInside (Join-Path $live $r) }
+
+# Copied in full first; the live folders are only renamed once that has worked.
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$staging = Join-Path $live "restore-$stamp.partial"
+$aside = Join-Path $set "before-restore-$stamp\$Title"
+New-Item -ItemType Directory -Path $staging | Out-Null
+foreach ($r in $have) { Copy-Item -LiteralPath (Join-Path $source $r) -Destination (Join-Path $staging $r) -Recurse -Force }
+# (Neither may be there already.)
+New-Item -ItemType Directory -Path (Split-Path $aside -Parent) | Out-Null
+New-Item -ItemType Directory -Path $aside | Out-Null
+# Move-Item would put a folder inside one that is already there.
+function Move-Folder([string]$Source, [string]$To) {
+    if (Test-Path -LiteralPath $To) { throw "$To is already there." }
+    Move-Item -LiteralPath $Source -Destination $To
+}
+$moved = @(); $installed = @()
+try {
+    # (Both, also one the copy lacks, so that the result is exactly what was copied.)
+    foreach ($r in $roots) {
+        if (Test-Path -LiteralPath (Join-Path $live $r)) {
+            Move-Folder (Join-Path $live $r) (Join-Path $aside $r)
+            $moved += $r
+        }
+    }
+    foreach ($r in $have) {
+        Move-Folder (Join-Path $staging $r) (Join-Path $live $r)
+        $installed += $r
+    }
+} catch {
+    $why = $_
+    # Each step on its own: one that fails must not keep the others from being undone.
+    $left = @()
+    foreach ($r in $installed) { try { Move-Folder (Join-Path $live $r) (Join-Path $staging $r) } catch { $left += "$r : $_" } }
+    foreach ($r in $moved) { try { Move-Folder (Join-Path $aside $r) (Join-Path $live $r) } catch { $left += "$r : $_" } }
+    if ($left) { Write-Host "Restore failed and could not be fully undone. Your save is in $aside"; $left | ForEach-Object { Write-Host "  $_" } }
+    else { Write-Host "Restore failed; the save is as it was. (The copy made for it is in $staging.)" }
+    throw $why
+}
+Remove-Item -LiteralPath $staging
+Write-Host "Restored $($have -join ' and ') from $source"
+if (-not $moved) { Write-Host 'There was no save before it.'; return }
+Write-Host "The save that was there is in $aside"
+Write-Host "To undo: .\scripts\restore-save.ps1 -DataDir `"$DataDir`" -Title $Title -From `"$(Split-Path $aside -Parent)`""
