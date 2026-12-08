@@ -148,7 +148,9 @@ fn write_settings(path: &std::path::Path, changed: &[(&str, &str)]) -> std::io::
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    // (A file saved by Notepad as UTF-8 may start with a byte order mark: its first line is kept too.)
     let mut kept: Vec<(&str, &str)> = old
+        .trim_start_matches('\u{feff}')
         .lines()
         .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim(), v.trim())))
         .filter(|(k, _)| k.starts_with("VICTORY_"))
@@ -931,20 +933,23 @@ mod tests {
 
     #[test]
     fn an_unreadable_settings_file_is_left_alone() {
-        let dir = std::env::temp_dir().join(format!("victory-menu-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("victory-settings.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
         // Not there yet: made.
         write_settings(&path, &[("VICTORY_A", "1")]).unwrap();
         write_settings(&path, &[("VICTORY_B", "2")]).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("VICTORY_A=1") && text.contains("VICTORY_B=2"), "{text}");
+        // A byte order mark before the first line: that line is kept.
+        std::fs::write(&path, "\u{feff}VICTORY_THIN=0\r\n").unwrap();
+        write_settings(&path, &[("VICTORY_B", "2")]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("VICTORY_THIN=0") && text.contains("VICTORY_B=2"), "{text}");
         // A read that fails for another reason than a missing file (here: not text).
         let held = b"VICTORY_A=1\r\n\xff\r\n";
         std::fs::write(&path, held).unwrap();
         assert!(write_settings(&path, &[("VICTORY_B", "3")]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), held);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -959,16 +964,14 @@ mod tests {
 
     #[test]
     fn a_temp_file_in_the_way_fails_the_save() {
-        let dir = std::env::temp_dir().join(format!("victory-menu-partial-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("victory-settings.txt");
-        let partial = dir.join(format!("victory-settings.txt.{}.partial", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        let partial = dir.path().join(format!("victory-settings.txt.{}.partial", std::process::id()));
         std::fs::write(&path, "VICTORY_A=1\r\n").unwrap();
         std::fs::write(&partial, "theirs").unwrap();
         assert!(write_settings(&path, &[("VICTORY_B", "2")]).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "VICTORY_A=1\r\n");
         assert_eq!(std::fs::read_to_string(&partial).unwrap(), "theirs");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

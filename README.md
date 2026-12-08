@@ -292,8 +292,10 @@ What the menu saves goes to `victory-settings.txt` in the repository's folder
 (git ignores it). The launcher applies that file at every start, over its own
 options: once the menu has saved RAY TRACING ON, `-Profile series-x` on the
 command line no longer turns it off. Delete the file, or pick RESET ALL TO
-PLAY DEFAULTS, to get the command line's options back. The menu can save only
-when the game was started with the launcher.
+PLAY DEFAULTS, to get the command line's options back. `victory play` keeps
+its own file, `%LOCALAPPDATA%\victory\victory-settings.txt`, and applies it the
+same way. Started any other way, the menu saves there too (or in the folder
+`VICTORY_HOME` names).
 
 The lines that matter most on an AMD card:
 

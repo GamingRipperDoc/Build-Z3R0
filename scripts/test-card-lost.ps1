@@ -152,7 +152,8 @@ try {
     Check 'menu keys: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
     $menu = $asked.Clone(); $menu.VICTORY_MENU_KEYS = '5:f1'
     $r = Start-Tree 'menu-keys-restart' $menu
-    Check 'menu keys: dropped on the restart' ($r.starts[0] -match '\|VICTORY_MENU_KEYS=5:f1\|' -and $r.starts[1] -notmatch 'MENU_KEYS') $true
+    Check 'menu keys: restarted' $r.starts.Count 2
+    Check 'menu keys: dropped on the restart' ($r.starts.Count -eq 2 -and $r.starts[0] -match '\|VICTORY_MENU_KEYS=5:f1\|' -and $r.starts[1] -notmatch 'MENU_KEYS') $true
 
     $r = Start-Tree 'quick' $asked '6' 60
     Check 'quick: starts' $r.starts.Count 1

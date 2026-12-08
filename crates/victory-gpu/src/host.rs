@@ -12127,6 +12127,9 @@ impl Host {
             Err(e) => {
                 tracing::warn!(error = %e, entering = enter, "full screen not changed");
                 if !enter {
+                    // Counted before the chain is asked: a focus change after the answer is then
+                    // still to be seen.
+                    let seen = crate::display::pending();
                     let mut full = windows::core::BOOL(0);
                     // SAFETY: our swap chain, which the switching thread is done with.
                     let state = unsafe { p.swap_chain.GetFullscreenState(Some(&mut full), None) };
@@ -12142,7 +12145,7 @@ impl Host {
                     p.leave_failed = true;
                     // Not read: nothing is said of it, and the next present looks again.
                     if state.is_ok() {
-                        p.seen_pending = crate::display::pending();
+                        p.seen_pending = seen;
                         crate::display::not_left();
                     }
                 } else {
