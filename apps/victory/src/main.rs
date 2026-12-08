@@ -11,6 +11,8 @@ mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+#[cfg(windows)]
+mod save_backup;
 mod shader;
 mod translate;
 #[cfg(windows)]
