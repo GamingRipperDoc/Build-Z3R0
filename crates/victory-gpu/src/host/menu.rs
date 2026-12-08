@@ -131,6 +131,14 @@ const ITEMS: &[Item] = &[
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
+/// A row takes what is so now. A change not saved yet stays one to save.
+fn follow(value: &mut String, started: &mut String, now: &str) {
+    if value == started {
+        now.clone_into(started);
+    }
+    now.clone_into(value);
+}
+
 /// Writes `changed` over what the settings file holds. A file that is there but cannot be
 /// read is left alone (writing would drop the rest of it), and the new text takes its
 /// place whole, by a rename.
@@ -153,13 +161,16 @@ fn write_settings(path: &std::path::Path, changed: &[(&str, &str)]) -> std::io::
     for (k, v) in &kept {
         text.push_str(&format!("{k}={v}\r\n"));
     }
+    // shortcut: one writer at a time (one game; the launcher's Clear-MenuChoices runs before the game starts); two games saving at once can lose a key.
     let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    std::fs::write(&partial, text)
-        .and_then(|()| std::fs::rename(&partial, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&partial);
-        })
+    partial.push(format!(".{}.partial", std::process::id()));
+    // Never over a file that is there; removed on failure only once it is ours.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+    let written = std::io::Write::write_all(&mut file, text.as_bytes());
+    drop(file);
+    written.and_then(|()| std::fs::rename(&partial, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })
 }
 
 fn get(var: &str) -> String {
@@ -423,8 +434,7 @@ impl Menu {
                 if var == PANEL && (self.values[i] == "0") == (now == "0") {
                     continue;
                 }
-                self.values[i] = now.to_owned();
-                self.started[i] = now.to_owned();
+                follow(&mut self.values[i], &mut self.started[i], now);
             }
         }
     }
@@ -716,9 +726,11 @@ impl Menu {
         if let Some(why) = crate::display::take_refusal() {
             if let Some(i) = ITEMS.iter().position(|x| x.var == DISPLAY) {
                 crate::display::value_of(crate::display::wanted()).clone_into(&mut self.values[i]);
-                self.save();
             }
-            self.note = why.to_owned();
+            // A save that fails says so instead.
+            if self.save() {
+                self.note = why.to_owned();
+            }
             self.changed = true;
         }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
@@ -932,6 +944,30 @@ mod tests {
         std::fs::write(&path, held).unwrap();
         assert!(write_settings(&path, &[("VICTORY_B", "3")]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unsaved_change_stays_one_to_save() {
+        let (mut value, mut started) = ("1".to_owned(), "1".to_owned());
+        follow(&mut value, &mut started, "exclusive");
+        assert_eq!((value.as_str(), started.as_str()), ("exclusive", "exclusive"));
+        value = String::new();
+        follow(&mut value, &mut started, "1");
+        assert_eq!((value.as_str(), started.as_str()), ("1", "exclusive"));
+    }
+
+    #[test]
+    fn a_temp_file_in_the_way_fails_the_save() {
+        let dir = std::env::temp_dir().join(format!("victory-menu-partial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("victory-settings.txt");
+        let partial = dir.join(format!("victory-settings.txt.{}.partial", std::process::id()));
+        std::fs::write(&path, "VICTORY_A=1\r\n").unwrap();
+        std::fs::write(&partial, "theirs").unwrap();
+        assert!(write_settings(&path, &[("VICTORY_B", "2")]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "VICTORY_A=1\r\n");
+        assert_eq!(std::fs::read_to_string(&partial).unwrap(), "theirs");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
