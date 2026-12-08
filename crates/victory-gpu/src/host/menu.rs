@@ -131,6 +131,37 @@ const ITEMS: &[Item] = &[
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
+/// Writes `changed` over what the settings file holds. A file that is there but cannot be
+/// read is left alone (writing would drop the rest of it), and the new text takes its
+/// place whole, by a rename.
+fn write_settings(path: &std::path::Path, changed: &[(&str, &str)]) -> std::io::Result<()> {
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut kept: Vec<(&str, &str)> = old
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim(), v.trim())))
+        .filter(|(k, _)| k.starts_with("VICTORY_"))
+        .collect();
+    for &(var, value) in changed {
+        kept.retain(|(k, _)| *k != var);
+        kept.push((var, value));
+    }
+    let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
+    for (k, v) in &kept {
+        text.push_str(&format!("{k}={v}\r\n"));
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    std::fs::write(&partial, text)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&partial);
+        })
+}
+
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
@@ -584,24 +615,13 @@ impl Menu {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
+        let changed: Vec<(&str, &str)> = ITEMS
+            .iter()
+            .enumerate()
+            .filter(|&(i, item)| item.var != PRESET && self.values[i] != self.started[i])
+            .map(|(i, item)| (item.var, self.values[i].as_str()))
             .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if item.var == PRESET || self.values[i] == self.started[i] {
-                continue;
-            }
-            kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
-        }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
-        match std::fs::write(&path, text) {
+        match write_settings(&path, &changed) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -895,6 +915,24 @@ mod tests {
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
         menu.change(s, 2);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("victory-menu-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("victory-settings.txt");
+        // Not there yet: made.
+        write_settings(&path, &[("VICTORY_A", "1")]).unwrap();
+        write_settings(&path, &[("VICTORY_B", "2")]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("VICTORY_A=1") && text.contains("VICTORY_B=2"), "{text}");
+        // A read that fails for another reason than a missing file (here: not text).
+        let held = b"VICTORY_A=1\r\n\xff\r\n";
+        std::fs::write(&path, held).unwrap();
+        assert!(write_settings(&path, &[("VICTORY_B", "3")]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), held);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
