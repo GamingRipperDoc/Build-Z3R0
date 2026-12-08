@@ -82,6 +82,11 @@ if ($Job) {
                     Write-Host 'Built.'
                 } finally { Pop-Location }
             }
+            'auto' {
+                # Writes the F1 menu's quality presets and its reasons; the choices of this window stay as they are.
+                & $program optimize --apply --file (Join-Path $repo 'victory-settings.txt')
+                if ($LASTEXITCODE -ne 0) { throw 'victory optimize did not finish; what went wrong is above.' }
+            }
             'fsr' { & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1') }
             'dlss' { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
             default { throw "Unknown work: $($j.kind)" }
@@ -586,7 +591,8 @@ $preload.Font = New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bol
 $play.Font = $preload.Font
 $logs = Add-Button $form 'Logs' 596 $top 92 24
 $help = Add-Button $form 'Help' 696 $top 92 24
-$again = Add-Button $form 'Look again' 596 ($top + 28) 192 24
+$again = Add-Button $form 'Look again' 596 ($top + 28) 92 24
+$auto = Add-Button $form 'Auto settings' 696 ($top + 28) 92 24
 $status = Add-Label $form '' 14 ($top + 62) 772 52
 $status.AutoEllipsis = $false
 $form.ClientSize = New-Object Drawing.Size(800, ($top + 122))
@@ -670,6 +676,7 @@ function Update-Window {
     $ready = $script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
     $preload.Enabled = $ready -and -not $busy
     $play.Enabled = $ready -and -not $busy
+    $auto.Enabled = $built -and -not $busy
     $say = @()
     if ($busy) { $say += "$($script:workName): running in its own window. This window waits for it." }
     elseif ($script:needs.game.state -ne 'ok') { $say += 'First: show where your copy of the title is (Browse or Search).' }
@@ -698,6 +705,8 @@ function Start-Work([string]$kind, [string]$title, $options) {
     try {
         $script:work = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -PassThru
         $script:workName = $title
+        # (Auto settings saves no choice of the F1 menu's: reading the file again would undo one made here.)
+        $script:keepChoices = $kind -eq 'auto'
     } catch {
         [void][Windows.Forms.MessageBox]::Show("Could not start it: $_", $caption)
     }
@@ -744,6 +753,7 @@ $logs.Add_Click({
 })
 $help.Add_Click({ Start-Process 'https://github.com/GamingRipperDoc/Build-Z3R0#readme' })
 $again.Add_Click({ Read-Menu; Update-Window })
+$auto.Add_Click({ Start-Work 'auto' 'Auto settings' $null })
 $forget.Add_Click({
     $file = Join-Path $repo 'victory-settings.txt'
     $ask = [Windows.Forms.MessageBox]::Show('Delete everything the in-game F1 menu saved (victory-settings.txt)?', $caption, 'YesNo')
@@ -756,7 +766,11 @@ foreach ($t in $rayTracing, $unified) { $t.Add_CheckedChanged({ Update-Window })
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 1000
 $timer.Add_Tick({
-    if ($script:work -and $script:work.HasExited) { $script:work = $null; Read-Menu; Update-Window }
+    if ($script:work -and $script:work.HasExited) {
+        $script:work = $null
+        if (-not $script:keepChoices) { Read-Menu }
+        Update-Window
+    }
 })
 $timer.Start()
 $form.Add_FormClosing({ Save-State })

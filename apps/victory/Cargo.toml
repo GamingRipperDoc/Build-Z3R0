@@ -22,6 +22,18 @@ clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# What `victory optimize` asks Windows about the PC.
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+] }
+
 [features]
 mimalloc = ["victory-hle/mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
