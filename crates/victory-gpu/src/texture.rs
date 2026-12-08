@@ -171,6 +171,74 @@ struct Through {
     /// Its bytes, and when [`alias`] last used it (`crate::host::moment`).
     bytes: u64,
     used: std::sync::atomic::AtomicU64,
+    /// Let go by [`trim_through`]: counted as released when it drops.
+    trimmed: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Through {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.trimmed.load(Relaxed) {
+            TRIM_COUNTS[2].fetch_add(1, Relaxed);
+            TRIM_COUNTS[3].fetch_add(self.bytes, Relaxed);
+        }
+    }
+}
+
+/// Copy buffers [`trim_through`] let go and their bytes; of them those
+/// released (dropped, past the submissions running when they were let go).
+static TRIM_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_TRIM_THROUGH=1` (the port plan's Item 4, after ReVIctory `a64e958`
+/// `trim_through`, see PROVENANCE.md): copy buffers of [`alias`] idle for 10
+/// seconds and 60 frames, held by nothing but the map, are let go once a
+/// second. The next read of the view makes a new one (a list's first read
+/// copies anyway). Off by default.
+fn trim_through_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_THROUGH").is_some_and(|v| v == "1"))
+}
+
+/// Once a second (`crate::host::sweep`), with `VICTORY_TRIM_THROUGH=1`: lets
+/// go of the copy buffers of [`alias`] that are [`trimmable`]. Tested under the
+/// map's lock, which [`alias`] clones an entry under, so no thread is in it with
+/// one taken out; each goes past the submissions running now.
+pub(crate) fn trim_through() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !trim_through_on() {
+        return;
+    }
+    let gone: Vec<Arc<Through>> = {
+        // Only tried, as the census: `alias` holds the map while it makes a buffer, which can wait
+        // on the card, and this runs in the submission's sweep. Busy: the next second's sweep.
+        let mut map = match THROUGH.try_lock() {
+            Ok(map) => map,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let Some(map) = map.as_mut() else { return };
+        let keys: Vec<usize> = map
+            .iter()
+            .filter(|(_, t)| {
+                let idle = crate::host::long_ago(t.used.load(Relaxed), 10_000, 60);
+                trimmable(Arc::strong_count(t), idle, || crate::host::references(&t.buffer))
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        keys.iter().filter_map(|k| map.remove(k)).collect()
+    };
+    for through in &gone {
+        through.trimmed.store(true, Relaxed);
+        TRIM_COUNTS[0].fetch_add(1, Relaxed);
+        TRIM_COUNTS[1].fetch_add(through.bytes, Relaxed);
+    }
+    crate::host::retire_shared(gone);
+}
+
+/// With `VICTORY_TRIM_THROUGH=1`: copy buffers let go since the start and
+/// their bytes, and of them those released and their bytes.
+pub(crate) fn trim_counts() -> Option<[u64; 4]> {
+    trim_through_on().then(|| TRIM_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -186,10 +254,10 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Whether a copy buffer of [`alias`] could go (the port plan's Item 4, not
 /// built yet): the map alone holds it (`strong`: no thread is in [`alias`]
-/// with it), no list keeps its buffer (`references`: the COM count), and
-/// nothing used it for a while (`idle`).
-fn trimmable(strong: usize, references: u32, idle: bool) -> bool {
-    strong == 1 && references == 1 && idle
+/// with it), nothing used it for a while (`idle`), and no list keeps its buffer
+/// (`references`: the COM count, asked last and only if the rest hold).
+fn trimmable(strong: usize, idle: bool, references: impl FnOnce() -> u32) -> bool {
+    strong == 1 && idle && references() == 1
 }
 
 /// For the census (`crate::resource::census_status`): the copy buffers of
@@ -211,7 +279,7 @@ pub(crate) fn through_census(until: std::time::Instant) -> Result<[u64; 4], crat
         out[0] += 1;
         out[1] += through.bytes;
         let idle = crate::host::long_ago(through.used.load(std::sync::atomic::Ordering::Relaxed), 10_000, 60);
-        if trimmable(Arc::strong_count(through), crate::host::references(&through.buffer), idle) {
+        if trimmable(Arc::strong_count(through), idle, || crate::host::references(&through.buffer)) {
             out[2] += 1;
             out[3] += through.bytes;
         }
@@ -324,6 +392,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                     bytes: bytes[0],
                     used: Default::default(),
+                    trimmed: Default::default(),
                 });
                 map.insert(placed as usize, through.clone());
                 through
@@ -2542,10 +2611,13 @@ mod through_tests {
     /// and it was not used for a while.
     #[test]
     fn a_copy_buffer_is_trimmable_only_idle_and_held_by_the_map_alone() {
-        assert!(super::trimmable(1, 1, true));
-        assert!(!super::trimmable(2, 1, true));
-        assert!(!super::trimmable(1, 2, true));
-        assert!(!super::trimmable(1, 1, false));
+        assert!(super::trimmable(1, true, || 1));
+        assert!(!super::trimmable(2, true, || 1));
+        assert!(!super::trimmable(1, true, || 2));
+        assert!(!super::trimmable(1, false, || 1));
+        // The COM count is not asked of one in use.
+        assert!(!super::trimmable(2, true, || unreachable!()));
+        assert!(!super::trimmable(1, false, || unreachable!()));
     }
 }
 

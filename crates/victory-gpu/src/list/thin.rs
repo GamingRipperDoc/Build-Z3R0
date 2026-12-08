@@ -613,7 +613,7 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
 }
@@ -1128,6 +1128,26 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// A 32-bit wait keeps its mask in a stream (larp 7f6b7a3).
+    #[test]
+    fn a_wait_keeps_its_mask_in_a_stream() {
+        // The recorder at slot 71, run on a thin list (no host list, so no device), with reference,
+        // mask and flags all different: each must land in its own place. The call made of it later
+        // takes the same five (it fails to build otherwise).
+        // shortcut: no replay run, which needs the host device (not in a test process on Windows 10
+        // here); run it in a device test where SM 6.6 is there.
+        assert!(MINE.iter().any(|&(slot, f)| slot == 71 && f == wait_value as *const ()));
+        let _replayed: extern "system" fn(This, u64, u32, u32, u32, u32) = super::super::wait_value;
+        let list: This = Box::into_raw(super::super::boxed(0, std::ptr::null(), true)).cast_const().cast();
+        front(list).recording = Some(Arc::new(Recording::new(0)));
+        wait_value(list, 0x1000, 3, 0x0000_00ff, 0x0000_ff00, 1);
+        let s = std::mem::take(&mut front(list).words);
+        assert_eq!((s[0] & 0xffff, s[0] >> 16), (Plain::WAIT_VALUE as u64, 5));
+        assert_eq!(&s[1..6], &[0x1000, 3, 0xff, 0xff00, 1]);
+        // SAFETY: made just above by `Box::into_raw`; nothing else holds it.
+        drop(unsafe { Box::from_raw(list.cast_mut().cast::<super::super::List>()) });
     }
 
     /// Work of ours written down in a stream is taken out of it once: run

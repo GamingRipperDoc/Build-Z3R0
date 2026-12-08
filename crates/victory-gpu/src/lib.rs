@@ -61,6 +61,8 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 #[cfg(windows)]
 pub mod hwrt;
 #[cfg(windows)]
+pub mod hwrt_title;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

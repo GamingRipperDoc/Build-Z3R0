@@ -105,5 +105,23 @@ to this GPL-3.0 code line and name the commits of the author's public fork
 they were taken from; what was re-made from them here is under GPL-3.0
 like the rest. VIctory-xmem is GPL-3.0-or-later.
 
+## 7 December 2026: larp and ReVIctory
+
+Neither shares history with this tree, so each piece was re-made here by
+reading it. All three are off unless their switch is set.
+
+| What | Switch | From |
+|---|---|---|
+| A 32-bit GPU wait compares its value under the title's mask | `VICTORY_WAIT_MASK` | [larp](https://github.com/larpcity/larp) (was `gamingwithhomie/larp`), `7f6b7a3` |
+| Detours of title functions that stay callable, and the two sites of the title's ray-tracing structure memory (offsets and a hash of the displaced bytes, never the bytes), observed only | `VICTORY_HW_RT_TITLE_MEMORY=observe` | larp, `larp-loader/src/detour.rs` and its hook table at `459db13` |
+| Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH` | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), `a64e958` |
+
+What was changed on the way: the detour table holds a hash of the displaced
+bytes, not the bytes (docs/asset-policy.md); each detour call takes its own
+relay pages and puts everything back, or stops before the title runs, if a
+step fails. larp hands the title its own buffers at the two memory
+functions; here the hooks only record what the title holds. larp is
+GPL-3.0-or-later, ReVIctory GPL-3.0.
+
 The ports were done with Claude Code (Anthropic's AI coding assistant) on
 the repository owner's PC at their direction.

@@ -2998,7 +2998,7 @@ pub(crate) fn census_status(memory: Option<[u64; 4]>) {
         "memory census, descriptor slots: {slots}; {windows}; idle heaps that took or gave back slots during the \
          census: {woken} (if any or not known, the unpinnable slots and windows of this sample do not count)"
     );
-    let copies = through.map_or_else(
+    let mut copies = through.map_or_else(
         |m| format!("not counted, {}", why_not(m, "their map was busy")),
         |[n, bytes, trim, trim_bytes]| {
             format!(
@@ -3008,6 +3008,17 @@ pub(crate) fn census_status(memory: Option<[u64; 4]>) {
             )
         },
     );
+    if let Some([trimmed, trimmed_bytes, released, released_bytes]) = crate::texture::trim_counts() {
+        copies += &format!(
+            "; let go since the start (VICTORY_TRIM_THROUGH=1): {trimmed} ({} MB), released {released} ({} MB), \
+             pending {} ({} MB)",
+            trimmed_bytes >> 20,
+            released_bytes >> 20,
+            // (Read apart: the released counts may be seen ahead of the trimmed ones.)
+            trimmed.saturating_sub(released),
+            trimmed_bytes.saturating_sub(released_bytes) >> 20
+        );
+    }
     tracing::info!(
         "memory census, format-copy buffers: {copies}; the census took {:.2} ms (slots {slots_ms:.2}, windows and copy \
          buffers {others_ms:.2}, blocks {walk_ms:.2})",
