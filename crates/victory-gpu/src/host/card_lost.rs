@@ -83,11 +83,6 @@ pub(super) fn report() {
             switches(vars),
             super::submitting_phase(),
         );
-        // On disk before anything else is asked: the script needs no more than this.
-        if let Err(e) = std::fs::write(&path, head) {
-            tracing::error!(error = %e, "the card-loss report could not be written");
-            return;
-        }
         std::thread::spawn(|| {
             std::thread::sleep(END_AFTER);
             // SAFETY: ends our own process, its device already gone.
@@ -96,6 +91,11 @@ pub(super) fn report() {
                 TerminateProcess(GetCurrentProcess(), 0x887A_0005);
             }
         });
+        // On disk before anything else is asked: the script needs no more than this.
+        if let Err(e) = std::fs::write(&path, head) {
+            tracing::error!(error = %e, "the card-loss report could not be written");
+            return;
+        }
         let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) else {
             return;
         };
@@ -142,7 +142,7 @@ fn switches(vars: impl Iterator<Item = (String, String)>) -> String {
                 && value.parse::<f64>().is_ok();
             let plain = !value.is_empty() && value.len() <= 24 && (word || number);
             Some(if SHOWN.contains(&short) && plain {
-                format!("{name}={value}")
+                format!("{name}={}", masked(&value))
             } else {
                 name
             })
@@ -222,12 +222,13 @@ mod tests {
             ("VICTORY_AMBIENT_AIR", "private.txt"),
             ("VICTORY_AMBIENT_SPECULAR", "1.5"),
             ("VICTORY_A\nmode=off", "1"),
+            ("VICTORY_ALLOCATOR_TRIM", "0x20012000"),
             ("PATH", "C:\\bin"),
         ];
         let line = switches(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(
             line,
-            "VICTORY_AMBIENT VICTORY_AMBIENT_AIR VICTORY_AMBIENT_SPECULAR=1.5 VICTORY_CONFIG VICTORY_DYNAMIC_WAIT=alt VICTORY_FAULT_BOOK VICTORY_FRAME_TIMES \
+            "VICTORY_ALLOCATOR_TRIM=# VICTORY_AMBIENT VICTORY_AMBIENT_AIR VICTORY_AMBIENT_SPECULAR=1.5 VICTORY_CONFIG VICTORY_DYNAMIC_WAIT=alt VICTORY_FAULT_BOOK VICTORY_FRAME_TIMES \
              VICTORY_LEAVE_OUT VICTORY_RECORD VICTORY_RELAY VICTORY_SHADER_SAVE VICTORY_THIN=1 VICTORY_XMA_DUMP"
         );
     }

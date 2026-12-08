@@ -238,6 +238,8 @@ function Set-Switches {
     Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
     foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 }
+# The card-loss report's name is this script's alone to give, to a title run only.
+$settings.Remove('VICTORY_CARD_REPORT')
 Set-Switches
 
 if ($Precache) {
@@ -266,9 +268,6 @@ $cardDir = if ($settings.VICTORY_CARD_DIR) { $settings.VICTORY_CARD_DIR } else {
 # (An empty key schedule is still a scripted run.)
 $recovery = $settings.VICTORY_CARD_RECOVERY -ne '0' -and
     ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.ContainsKey('VICTORY_KEYS') -or $settings.ContainsKey('VICTORY_KEYS_FILE')))
-# The report's name is this script's alone to give.
-$settings.Remove('VICTORY_CARD_REPORT')
-Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue
 if ($recovery) {
     # (In full: the program runs from the repository's folder, not from where this script was called.)
     try { $cardDir = (New-Item -ItemType Directory -Force $cardDir -ErrorAction Stop).FullName }
@@ -282,6 +281,7 @@ while ($true) {
     $report = $null
     if ($recovery) {
         # A start without ray tracing, chosen after a lost card: used once, by whoever takes the file.
+        # shortcut: used up by a start that then fails, too.
         $noRt = Join-Path $cardDir 'next-start-without-rt.txt'
         if (Test-Path -LiteralPath $noRt) {
             try {
@@ -304,14 +304,18 @@ while ($true) {
 
     if (-not ($report -and (Test-Path -LiteralPath $report))) { break }
     Write-Host "The graphics card was lost. Report: $report"
+    # A clean exit is the player's own (the window closed, or a restart from the F1 menu, which has started the game
+    # already): nothing to start.
+    if ($LASTEXITCODE -eq 0) { break }
     $choice = Resolve-CardLoss $report
     if ($choice -eq 'stop') { break }
     if ($choice -eq 'restart-without-rt') { Set-NoRayTracing $settings $rtOwned }
     Set-LiveFrameGen $settings (Read-CardReport $report).framegen
     # The player picks their save: no scripted keys. And no second test loss.
     foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_TEST_CARD_LOSS') { $settings.Remove($k) }
-    # The lost run's frame times are not written over.
+    # The lost run's frame times and sound recording are not written over.
     if ($settings.VICTORY_FRAME_TIMES) { $settings.VICTORY_FRAME_TIMES += '.after-card-loss.csv' }
+    if ($settings.VICTORY_AUDIO_CAPTURE) { $settings.VICTORY_AUDIO_CAPTURE += '.after-card-loss.wav' }
     Set-Switches
     Start-Sleep -Seconds 3
 }

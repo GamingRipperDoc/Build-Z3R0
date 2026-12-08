@@ -7,10 +7,10 @@ $failed = 0
 function Check([string]$what, $got, $want) {
     if ("$got" -ne "$want") { $script:failed++; Write-Host "FAILED: $what`: got '$got', want '$want'" }
 }
-$root = Join-Path ([IO.Path]::GetTempPath()) "card-lost-test-$PID"
+$root = Join-Path ([IO.Path]::GetTempPath()) "card-lost-test-$([guid]::NewGuid().ToString('n'))"
 # The caller's own switches come back as they were.
 $callers = @(Get-ChildItem Env:VICTORY_*, Env:STANDIN_*)
-New-Item -ItemType Directory -Force $root | Out-Null
+New-Item -ItemType Directory $root | Out-Null
 . (Join-Path $PSScriptRoot 'card-lost.ps1')
 
 # --- The choices ------------------------------------------------------------------------------------------------
@@ -79,7 +79,7 @@ Add-Content (Join-Path $tree 'scripts\card-lost.ps1') 'function Show-CardLossBox
 Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $tree 'target\release\victory.exe') -TypeDefinition @'
 using System; using System.Collections; using System.Collections.Generic; using System.IO;
 class StandIn {
-    static void Main() {
+    static int Main() {
         string record = Environment.GetEnvironmentVariable("STANDIN_RECORD");
         bool first = !File.Exists(record);
         var all = new List<string>();
@@ -93,7 +93,10 @@ class StandIn {
             File.WriteAllText(report, "at=" + at + "\r\ncode=0x887A0006 x\r\nmode=" + Environment.GetEnvironmentVariable("STANDIN_MODE") + "\r\n"
                 + "switches=VICTORY_MENU_FRAMEGEN=" + Environment.GetEnvironmentVariable("STANDIN_FRAMEGEN") + "\r\n");
             File.AppendAllText(Environment.GetEnvironmentVariable("VICTORY_MENU_FILE"), "VICTORY_MENU_RT=off\r\nVICTORY_THIN=0\r\n");
+            // Ends as the layer does on a lost card, or cleanly, as on a restart from the F1 menu.
+            return Environment.GetEnvironmentVariable("STANDIN_CLEAN") == "1" ? 0 : unchecked((int)0x887A0005);
         }
+        return 0;
     }
 }
 '@
@@ -152,6 +155,17 @@ try {
     $r = Start-Tree 'empty' @{ VICTORY_KEYS = '' }
     Check 'empty key schedule: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
     Check 'report name does not stay in the window' ([bool]$env:VICTORY_CARD_REPORT) $false
+
+    $env:STANDIN_CLEAN = '1'
+    $r = Start-Tree 'clean' $asked
+    Check 'clean exit: no second start' $r.starts.Count 1
+    Check 'clean exit: no box' $r.boxes ''
+    Remove-Item Env:STANDIN_CLEAN
+
+    $sound = $asked.Clone(); $sound.VICTORY_AUDIO_CAPTURE = 's.wav'; $sound.VICTORY_CARD_REPORT = 'given.txt'
+    $r = Start-Tree 'sound' $sound
+    Check 'restart: sound recording kept apart' ($r.starts[1] -match '\|VICTORY_AUDIO_CAPTURE=s\.wav\.after-card-loss\.wav\|') $true
+    Check 'a report name given by hand is not used' ($r.starts[0] -match 'given\.txt') $false
 
     $r = Start-Tree 'unattended' $unattended
     Check 'unattended: starts' $r.starts.Count 1
