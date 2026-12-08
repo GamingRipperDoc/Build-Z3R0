@@ -78,6 +78,11 @@ listed under [Credits](#credits). On top of them are our own changes:
 | Binocular colours (`c877e9f`) | A pipeline that declares other render-target formats than the ones bound is drawn with a variant made for the bound formats, as D3D12 needs them equal. Likely the death screen's colours too. `VICTORY_TARGET_VARIANTS=0` gives the old behaviour |
 | Slow pipeline waits in the log (`23db14e`) | A log line for every pipeline wait of 50 ms or more, and a snapshot of the early pipeline list at the start. Measurement only |
 | Texture blocks that hold little (`54d14ef`, `6c8555f`, `1d1b2d3`) | Such blocks get Windows' lowest residency priority, and with hardware ray tracing their textures are moved into fuller blocks so they empty and go back to the card (0.2 to 0.5 GB). See [Frame times and the 1% and 0.1% lows](#frame-times-and-the-1-and-01-lows) |
+| Shaders prepared before the game starts | A start that is missing 100 or more of the pipelines you have drawn with makes them first, with progress; Esc skips. See [Filling the shader caches before you play](#filling-the-shader-caches-before-you-play) |
+| Display modes and more live lines in the F1 menu | Window, borderless or exclusive full screen, VSync, the frame rate cap and mouse capture change while you play; Alt+Enter switches between window and borderless. See [The F1 menu](#the-f1-menu) |
+| Save copied before each start | The newest 5 copies are kept; `scripts\restore-save.ps1` puts one back. See [Your save](#your-save) |
+| Recovery after a lost graphics card | A short report, and the game starts again; after a second loss with ray tracing, a start without it is offered. See [When the graphics card is lost](#when-the-graphics-card-is-lost) |
+| Auto settings (`victory optimize`, the launcher's **Auto settings** button) | Looks at the PC, names the few settings there is a reason for, and writes quality presets for the F1 menu. Runs only when asked. See [docs/optimize.md](docs/optimize.md) |
 
 ## How to run it
 
@@ -151,6 +156,12 @@ generation, frame rate, ray tracing, unified memory) and two large buttons:
 - **PRELOAD SHADERS** fills the shader caches for the choices made, without
   starting the game. It is `-Precache`, described in the next section.
 - **PLAY** starts the game with them.
+
+**Auto settings**, beside Look again, runs `victory optimize --apply` on the
+menu's file: it looks at the PC, prints the settings there is a reason for and
+why, and writes quality presets that the F1 menu's QUALITY PRESET line offers.
+It changes none of the window's choices; [docs/optimize.md](docs/optimize.md)
+says what it picks and how to take it back.
 
 What to know about it:
 
@@ -247,20 +258,25 @@ middle of the picture, and the game goes on behind it.
 | F1 | Opens and closes the menu |
 | Up, Down | Move to another line |
 | Left, Right | Change the value of the line (Enter also steps to the next value) |
-| Enter | On one of the last four lines: does what the line says |
-| Esc | Closes the menu |
+| Enter | On one of the last four lines: does what the line says. On DISPLAY MODE: switches to the mode shown |
+| Esc | Closes the menu (and switches to the DISPLAY MODE shown) |
 | F3 | Shows and hides the stats panel, with the menu open or closed |
+| Alt+Enter | Switches between window and borderless full screen, with the menu open or closed |
 
 While the menu is open the title gets no keyboard input, so the arrow keys
 move nothing in the game. A controller still reaches the game.
 
-Most settings are read once when the game starts, so a change does not show
-at once:
+Each line ends with a mark that says when a change shows:
 
-- A line you changed is marked `*`. It applies at the next start.
-- A line marked `LIVE` applies as you change it. These are FPS COUNTER,
-  and FRAME GENERATION when the game was started with frame generation
-  ready.
+- `LIVE` applies as you change it: FRAME RATE CAP, FPS COUNTER, VSYNC, MOUSE
+  CAPTURE, and FRAME GENERATION when the game was started with frame
+  generation ready. DISPLAY MODE applies on Enter or when the menu closes.
+- `RST` applies at the next start; most lines are read once when the game
+  starts.
+- `FIXED`, on FRAME RATE CAP: `VICTORY_FRAME_INTERVAL_MS` is set and wins.
+  `N/A`: VSYNC while frame generation shows frames of its own, or MOUSE
+  CAPTURE without a title window.
+- A `*` after the mark: changed since the game started.
 
 The last four lines of the menu:
 
@@ -284,10 +300,12 @@ The lines that matter most on an AMD card:
 |---|---|---|
 | AMD FSR (IN PLACE OF DLSS) | OFF, QUALITY, BALANCED, PERFORMANCE, NATIVE | Needs `Get-AMD-FSR.cmd` once; see [AMD FSR](#amd-fsr) |
 | FRAME GENERATION | OFF, 2X to 6X | With AMD FSR every value from 2X up gives 2X; the higher ones are DLSS's |
-| FRAME RATE CAP | NONE, 120, 60, 30 | |
+| FRAME RATE CAP | NONE, 120, 60, 30 | Live |
 | FPS COUNTER (F3) | ON, OFF | Frame rate, frame times, lows, pipelines, card and memory in a small box in the upper left corner; F3 hides and shows it for the run, this setting is what each start does. Live |
-| FULLSCREEN (NO BORDER) | OFF, ON | |
-| MOUSE CAPTURE | OFF, ON | |
+| DISPLAY MODE | WINDOWED, BORDERLESS FULL, EXCLUSIVE FULL | Live. Exclusive full screen gives the screen back when you switch away and takes it again when you return. It is refused with frame generation, which needs its own swap chain: the menu then says so and stays borderless |
+| VSYNC | OFF, ON | Live; off while frame generation is on |
+| MOUSE CAPTURE | OFF, ON | Live |
+| QUALITY PRESET | QUALITY, BALANCED, PERFORMANCE | Shown only after **Auto settings** (or `victory optimize --apply`) wrote presets. Picking one sets the CONSOLE, RAY TRACING, picture, FSR and DLSS lines as if changed by hand; they apply at the next start. The presets are guesses |
 | CONSOLE | SERIES X, SERIES S (FASTER) | With RAY TRACING, the [profile](#profiles) |
 | RAY TRACING | OFF (LIGHT ESTIMATE), ON (SLOWER OUTDOORS) | |
 | SERIES X PICTURE | 2560X1440, 1080P TO 1440P, 3840X2160 | |
@@ -297,6 +315,45 @@ from LIGHT ESTIMATE to CONSTANTS HEAP IN PLACE, are the layer's own switches;
 the first value of each is what the launcher starts with. Leave them alone
 unless you are testing something. The menu shows 20 lines at a time and
 scrolls as you move.
+
+### Your save
+
+Before each start the save is copied: the `saves` and `storage` folders of
+the title's data folder (about 1 MB here), not its crash dumps. The copies go
+to `%LOCALAPPDATA%\victory\save-backups\data\<title>\auto-<number>-<time>`,
+with the time in UTC. A start with a save that has not changed makes no new
+copy, and the newest 5 are kept. `VICTORY_SAVE_BACKUPS=<number>` keeps more;
+`0` turns it off. Copies you made yourself are never touched.
+
+To put one back, close the game and run, in the repository's folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\restore-save.ps1
+```
+
+That lists the copies and changes nothing. Add `-From <name from the list>`
+to restore one. The save that was there is moved aside, not deleted, and the
+script prints how to undo the restore. The copies are on the same drive as the
+save, so they do not help if that drive fails.
+
+### When the graphics card is lost
+
+If the graphics card is lost during play (Windows' "device removed"), the game
+writes a short report and closes; the launcher then tells you and starts the
+game again in 30 seconds, unless you press Cancel. Pick your save as usual:
+what the title had not saved is gone.
+
+- A second loss within 5 minutes is not followed by a restart.
+- A second loss with the same ray tracing (the title's own or hardware) within
+  a few hours offers a start without ray tracing, that once. Nothing is
+  switched without a Yes.
+- The reports stay on this PC, in `%LOCALAPPDATA%\victory\card-lost`. They
+  hold the error, the time, the ray-tracing mode, the switches by name (values
+  only for plain ones) and the layer's last steps, with addresses and hashes
+  masked; no game data and no folders.
+- It is the launcher's (`scripts\play-foxhound.ps1`), not `victory play`'s.
+  `-More @{VICTORY_CARD_RECOVERY='0'}` turns it off; test runs with scripted
+  keys leave it out unless it is `'1'`.
 
 ### AMD FSR
 
@@ -688,6 +745,20 @@ unit tests; none of it has been run with the title yet.**
   below. The [linux/](linux/README.md) folder here does not have that
   path either: it runs this tree's ordinary one under Wine, and points to
   that repository for the fast one.
+
+### Brought over from two more projects: built, not measured in play yet
+
+On 7 December 2026 three pieces of two more projects (named in
+[Credits](#credits)) were re-made here by reading them; neither shares history
+with this tree. [PROVENANCE.md](PROVENANCE.md) gives their commits. **They
+compile and pass the lints and their unit tests; none has been measured with
+the title yet.**
+
+| What | How it is switched | State here |
+|---|---|---|
+| A 32-bit wait of the card compares its value under the title's mask | `VICTORY_WAIT_MASK=1` | Off |
+| The title's ray-tracing structure memory watched through detours of two of its functions, which stay callable. Only recorded, nothing changed | `VICTORY_HW_RT_TITLE_MEMORY=observe` | Off. The detour table holds a hash of the bytes it displaces, never the bytes |
+| Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH=1` | Off |
 
 ### Unified memory: what a PC can do of it
 
@@ -1094,8 +1165,13 @@ The projects and people whose work it is:
   contributors: the original project, with the loader, the runtime services,
   the Direct3D 12 back end and the shader recompiler.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis
-  (zeex64): the fix for black beaches (its commit `f165475`), ported here
-  by hand.
+  (zeex64): the fix for black beaches (its commit `f165475`) and the release
+  of idle format-copy buffers (`VICTORY_TRIM_THROUGH`, its commit `a64e958`),
+  ported here by hand.
+- **[larp](https://github.com/larpcity/larp)** by larpcity (was
+  gamingwithhomie/larp): the masked 32-bit card waits (`VICTORY_WAIT_MASK`)
+  and the detours of the title's ray-tracing structure memory
+  (`VICTORY_HW_RT_TITLE_MEMORY`), re-made here by reading them.
 - **[VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)**
   by Leslie-d-a, with dakisback2's ray-query lifting: hardware ray tracing
   and the frame-time work ported on 30 November 2026.
