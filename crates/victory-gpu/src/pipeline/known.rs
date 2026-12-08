@@ -460,6 +460,17 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The list of pipelines runs draw with, as this start's switches name it.
+pub fn early_list() -> &'static str {
+    super::library::early_file()
+}
+
+/// What the shader translations depend on, without the driver and the
+/// samplers met so far (which translating adds to).
+pub fn translations() -> String {
+    crate::shader_cache::translation().iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {

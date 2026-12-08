@@ -127,6 +127,13 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// What a start does by itself: the `--used` ones if enough are
+        /// missing, with progress and Esc to skip.
+        #[arg(long)]
+        before_play: bool,
+        /// The title's folder, for `--before-play` on a first start.
+        #[arg(long)]
+        game: Option<PathBuf>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -216,6 +223,9 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         let done = play::prepare(options).and_then(|ready| {
+            if !options.no_warmup {
+                play::warm_up(&ready.exe);
+            }
             victory_core::logging::init("info");
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
@@ -227,6 +237,16 @@ fn main() -> Result<()> {
             play::hold_window();
         }
         return done;
+    }
+    // Its window shows one progress line: no logging is set up, whatever
+    // `VICTORY_LOG` asks of the game.
+    #[cfg(windows)]
+    if let Command::Warm { before_play: true, game, .. } = &cli.command {
+        // A warm-up that cannot be done does not keep the game from starting.
+        if let Err(e) = warm::before_play(game.clone()) {
+            println!("Shaders not prepared ahead: {e:#}");
+        }
+        return Ok(());
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -267,9 +287,11 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs, None),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { before_play: true, .. } => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::Warm { jobs, limit, again, used, these, .. } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
