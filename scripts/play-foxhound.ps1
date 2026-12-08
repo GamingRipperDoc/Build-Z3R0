@@ -20,6 +20,10 @@
 # victory-settings.txt in the repository's folder and is applied here at every start, over the options above;
 # delete that file to go back to them.
 #
+# If the graphics card is lost while playing, a report goes to %LOCALAPPDATA%\victory\card-lost, a box says so and
+# the game is started again with the same switches (scripts\card-lost.ps1). Off with -More
+# @{VICTORY_CARD_RECOVERY='0'}, and in runs with scripted keys unless it is '1'.
+#
 # Build first (README). Run from a normal window, not as administrator. Each run writes a log to
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
@@ -142,6 +146,7 @@ if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
+$beforeRt = $settings.Clone()
 if ($RayTracing) {
     # The title's ray tracing, and what upstream's own launcher sets beside it: a draw that finds no free
     # descriptor slot waits without the submission lock, the water's own light runs, texture pieces go to the
@@ -154,6 +159,9 @@ if ($RayTracing) {
     # 68 and 60 ms in four runs against 78 ms in one without (README).
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = '75'; $settings.VICTORY_WINDOWS_LATE = '1'; $settings.VICTORY_CARD_WINDOWS_MB = '2048'
 }
+# What that block added, for a start without ray tracing after a lost card (scripts\card-lost.ps1).
+$rtOwned = @{}
+foreach ($k in $settings.Keys) { if (-not $beforeRt.ContainsKey($k)) { $rtOwned[$k] = $settings[$k] } }
 if ($Fsr -ne 'off') {
     # AMD's files: where VICTORY_FSR_DIR says, else where Get-AMD-FSR.cmd puts them.
     $ffx = if ($env:VICTORY_FSR_DIR) { $env:VICTORY_FSR_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\signedbin' }
@@ -196,6 +204,8 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# (Assigned again by the menu or -More: no longer the ray-tracing block's.)
+foreach ($k in @($menu.Keys) + @($More.Keys)) { $rtOwned.Remove($k) }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
@@ -227,8 +237,13 @@ if (-not (Test-Path $victory)) {
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FSR_DIR', 'VICTORY_SAVE_BACKUPS'
-Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+function Set-Switches {
+    Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+}
+# The card-loss report's name is this script's alone to give, to a title run only.
+$settings.Remove('VICTORY_CARD_REPORT')
+Set-Switches
 
 if ($Precache) {
     $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
@@ -257,11 +272,64 @@ if (-not $NoWarmup) {
 }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build profile=$playing switches: " +(($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
-Write-Host "Profile: $playing"
-Write-Host "Log: $log"
-Push-Location $repo   # victory.toml is read from here
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
-finally { Pop-Location; $writer.Dispose() }
+# A lost graphics card is recovered (scripts\card-lost.ps1), except in unattended runs.
+. (Join-Path $PSScriptRoot 'card-lost.ps1')
+$cardDir = if ($settings.VICTORY_CARD_DIR) { $settings.VICTORY_CARD_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\card-lost' }
+# (An empty key schedule is still a scripted run.)
+$recovery = $settings.VICTORY_CARD_RECOVERY -ne '0' -and
+    ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.ContainsKey('VICTORY_KEYS') -or $settings.ContainsKey('VICTORY_KEYS_FILE')))
+if ($recovery) {
+    # (In full: the program runs from the repository's folder, not from where this script was called.)
+    try { $cardDir = (New-Item -ItemType Directory -Force $cardDir -ErrorAction Stop).FullName }
+    catch { Write-Host "No ${cardDir}, so a lost graphics card will not be recovered: $($_.Exception.Message)"; $recovery = $false }
+}
+# Once, and again after a lost card: with the same switches, not read anew, so a restart is in the mode that was
+# playing, whatever the F1 menu has saved for later.
+while ($true) {
+    $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+    $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
+    $report = $null
+    if ($recovery) {
+        # A start without ray tracing, chosen after a lost card: used once, by whoever takes the file.
+        # shortcut: used up by a start that then fails, too.
+        $noRt = Join-Path $cardDir 'next-start-without-rt.txt'
+        if (Test-Path -LiteralPath $noRt) {
+            try {
+                Remove-Item -LiteralPath $noRt -ErrorAction Stop
+                Set-NoRayTracing $settings $rtOwned
+                Write-Host 'Ray tracing is off for this start, as you chose after the graphics card was lost. Your settings are unchanged.'
+            } catch { Write-Host "Could not take ${noRt}: starting with your settings." }
+        }
+        $report = Join-Path $cardDir ('card-lost-{0:yyyyMMdd-HHmmss}-{1}.txt' -f (Get-Date), $PID)
+        $settings.VICTORY_CARD_REPORT = $report
+        $playing = "$console$(if ($settings.VICTORY_BVH_BUILDER -eq '1') { '-rt' })"
+        Set-Switches
+    }
+    $writer.WriteLine("# console=$console build=$Build profile=$playing switches: " +(($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+    Write-Host "Profile: $playing"
+    Write-Host "Log: $log"
+    Push-Location $repo   # victory.toml is read from here
+    try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
+    finally { Pop-Location; $writer.Dispose(); Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue }
+
+    if (-not ($report -and (Test-Path -LiteralPath $report))) { break }
+    Write-Host "The graphics card was lost. Report: $report"
+    # A clean exit is the player's own (the window closed, or a restart from the F1 menu, which has started the game
+    # already): told, but nothing to start.
+    if ($LASTEXITCODE -eq 0) {
+        $null = Show-CardLossBox ("The graphics card was lost while the game was closing, so it is not started again by itself.`n`n" +
+            "A report is kept on this PC only:`n$report") 0 30
+        break
+    }
+    $choice = Resolve-CardLoss $report
+    if ($choice -eq 'stop') { break }
+    if ($choice -eq 'restart-without-rt') { Set-NoRayTracing $settings $rtOwned }
+    Set-LiveFrameGen $settings (Read-CardReport $report).framegen
+    # The player picks their save: no scripted keys. And no second test loss.
+    foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_TEST_CARD_LOSS') { $settings.Remove($k) }
+    # The lost run's frame times and sound recording are not written over.
+    if ($settings.VICTORY_FRAME_TIMES) { $settings.VICTORY_FRAME_TIMES += '.after-card-loss.csv' }
+    if ($settings.VICTORY_AUDIO_CAPTURE) { $settings.VICTORY_AUDIO_CAPTURE += '.after-card-loss.wav' }
+    Set-Switches
+    Start-Sleep -Seconds 3
+}
