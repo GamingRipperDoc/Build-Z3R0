@@ -12054,6 +12054,8 @@ impl Host {
                         p.leave_failed = !enter;
                         if enter {
                             display::refuse(display::DXGI_SAID_NO, window);
+                        } else {
+                            display::not_left();
                         }
                     }
                 }
@@ -12096,6 +12098,7 @@ impl Host {
                     // Presented as it is; the next mode asked for tries again.
                     p.leave_failed = true;
                     p.seen_pending = crate::display::pending();
+                    crate::display::not_left();
                 // Without the focus it is no refusal: the activation tries again.
                 // SAFETY: a plain query.
                 } else if unsafe { GetForegroundWindow() } == p.hwnd {

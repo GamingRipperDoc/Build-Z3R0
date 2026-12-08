@@ -691,11 +691,11 @@ impl Menu {
     }
 
     /// A frame was presented: the keys pressed since the last one. True: restart now
-    /// (the presenter leaves exclusive full screen first, then calls [`Self::restart`]).
+    /// (the presenter then calls [`Self::restart`]; ending the process gives the screen back).
     pub(super) fn frame(&mut self) -> bool {
         if let Some(why) = crate::display::take_refusal() {
             if let Some(i) = ITEMS.iter().position(|x| x.var == DISPLAY) {
-                crate::display::value_of(crate::display::BORDERLESS).clone_into(&mut self.values[i]);
+                crate::display::value_of(crate::display::wanted()).clone_into(&mut self.values[i]);
                 self.save();
             }
             self.note = why.to_owned();
