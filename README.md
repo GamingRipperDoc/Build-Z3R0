@@ -174,6 +174,13 @@ What to know about it:
 
 ### Filling the shader caches before you play
 
+A start with 100 or more of the pipelines you have drawn with missing from the
+caches (after an update of the translator or the driver, or a change of the ray
+tracing mode) makes them before the game starts, with progress; Esc skips. A
+first start translates the title's shaders instead. `-NoWarmup`
+(`--no-warmup` for `victory play`) leaves it out. `-Precache` below does all of
+it.
+
 A first start is slow and stutters because two caches are empty: the layer's
 translations of the title's shaders, and the driver's compiled pipelines.
 `-Precache` fills both and does not start the game:

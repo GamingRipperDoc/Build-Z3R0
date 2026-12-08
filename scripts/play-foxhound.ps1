@@ -66,6 +66,9 @@ param(
     # play, with stutter. The translations depend on the switches below and on the card, so give this the options
     # you play with. Once per change of the layer's shader translator (and, for the pipelines, of the driver).
     [switch]$Precache,
+    # Without this, a start with shaders or pipelines missing from the caches makes them first, with their
+    # progress (Esc skips).
+    [switch]$NoWarmup,
     # The console's one memory, as far as a PC with a card of its own has it: the title's 32-bit graphics heap
     # (185 MB, where it keeps its constants) is not copied for the card but opened as the card's own memory, read
     # and written by the card where the title has it. On a Radeon RX 9070 XT: 32 ms a frame for 39 in the
@@ -207,7 +210,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [str
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($NoWarmup) { ' -NoWarmup' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -244,6 +247,13 @@ if ($Precache) {
         if ($translated -ne 0) { $global:LASTEXITCODE = $translated }
     } finally { Pop-Location }
     return
+}
+
+if (-not $NoWarmup) {
+    $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
+    Push-Location $repo   # victory.toml is read from here
+    # (Not through the log's pipe: the progress line rewrites itself and Esc is read from this window.)
+    try { & $victory warm --before-play --game $folder } finally { Pop-Location }
 }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null

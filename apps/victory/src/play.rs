@@ -170,6 +170,10 @@ pub(crate) struct Play {
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    /// Shaders and pipelines missing from the caches are not made before the
+    /// start (the game makes them as it needs them).
+    #[arg(long)]
+    pub(crate) no_warmup: bool,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -495,7 +499,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
         format!(
-            "play {}{}{}{}",
+            "play {}{}{}{}{}",
             quoted(&exe),
             if o.fsr == "off" { String::new() } else { format!(" --fsr {}", o.fsr) },
             match &o.profile {
@@ -503,7 +507,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
                 None if o.series_s => " --series-s".to_owned(),
                 None => String::new(),
             },
-            if o.no_framegen_ready { " --no-framegen-ready" } else { "" }
+            if o.no_framegen_ready { " --no-framegen-ready" } else { "" },
+            if o.no_warmup { " --no-warmup" } else { "" }
         ),
     );
     let log = log_file(&home.join("logs"))?;
@@ -532,6 +537,18 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     Ok(Ready { exe, series_s })
 }
 
+/// Runs `warm --before-play` with this start's switches, in a process of its
+/// own, so that this one stays as it is for the game.
+pub(crate) fn warm_up(exe: &Path) {
+    let Ok(program) = std::env::current_exe() else { return };
+    let mut warm = std::process::Command::new(program);
+    warm.args(["warm", "--before-play"]).env_remove("VICTORY_LOG_FILE");
+    if let Some(folder) = exe.parent() {
+        warm.arg("--game").arg(folder);
+    }
+    let _ = warm.status();
+}
+
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
@@ -557,6 +574,7 @@ mod tests {
             framegen: None,
             no_framegen_ready: false,
             fps: 1000,
+            no_warmup: false,
             more: Vec::new(),
         }
     }

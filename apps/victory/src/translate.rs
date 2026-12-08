@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use victory_shader::emit::host::{self, Host};
@@ -393,8 +393,34 @@ pub fn run(
     Ok(())
 }
 
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+/// In the shader cache, so that it goes when the cache is cleared: the copy
+/// and the translation whose shaders are all in it.
+pub const DONE: &str = "translated.txt";
+
+/// What [`DONE`] holds once `game`'s shaders are translated.
+pub fn done_mark(game: &Path) -> String {
+    format!("{} {}", victory_hle::known_pipelines::translations(), game.display())
+}
+
+/// The bytes [`precompile`] reads under `root`, for its progress.
+pub fn bytes_to_walk(root: &Path) -> u64 {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .filter(|&len| len <= MAX_FILE)
+        .sum()
+}
+
+/// Every shader found into the cache runs translate from. With `screen`, the
+/// bytes read are counted there, its flag stops the walk, and nothing is
+/// printed.
+pub fn precompile(
+    paths: Vec<PathBuf>,
+    jobs: Option<usize>,
+    screen: Option<(&AtomicU64, &AtomicBool)>,
+) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -404,12 +430,22 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let stopped = || screen.is_some_and(|(_, stop)| stop.load(Ordering::Relaxed));
+    let mut unread = 0;
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(root) {
+            if stopped() {
+                break;
+            }
+            let Ok(entry) = entry else {
+                unread += 1;
+                continue;
+            };
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
+                unread += 1;
                 continue;
             };
             let jobs = sources(&data);
@@ -417,7 +453,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        while !stopped()
+                            && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
                             let Some(bytes) = job.bytes() else { continue };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
@@ -426,7 +464,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
+                                    if screen.is_none() && n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }
@@ -439,9 +477,22 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     });
                 }
             });
+            if let Some((walked, _)) = screen {
+                walked.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
         }
     }
+    if let [game] = paths.as_slice()
+        && unread == 0
+        && !stopped()
+    {
+        let dir = cfg.cache_subdir("shaders")?;
+        std::fs::write(dir.join(DONE), done_mark(game))?;
+    }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    if screen.is_some() {
+        return Ok(());
+    }
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),
