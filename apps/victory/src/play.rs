@@ -176,7 +176,7 @@ pub(crate) struct Play {
 }
 
 /// `%LOCALAPPDATA%\victory`.
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
     Ok(PathBuf::from(base).join("victory"))
 }
@@ -193,7 +193,7 @@ fn has_streamline(dir: &Path) -> bool {
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
 /// where `get-dlss` puts them, or beside this program (a repository's
 /// `nvidia-sdk`, or the files themselves).
-fn streamline_dir(here: &Path) -> Option<PathBuf> {
+pub(crate) fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64"));
     let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
@@ -205,7 +205,7 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
 /// `scripts\get-amd-fsr.ps1 -To %LOCALAPPDATA%\victory\amd-sdk` puts them), or
 /// beside this program (a repository's `amd-sdk`, or the files themselves).
 /// The layer loads them only if AMD signed them (`victory_gpu::fsr`).
-fn fsr_dir(here: &Path) -> Option<PathBuf> {
+pub(crate) fn fsr_dir(here: &Path) -> Option<PathBuf> {
     use victory_hle::fsr::{DEFAULT_DIR, LOADER, UPSCALER};
     let named = std::env::var_os("VICTORY_FSR_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = home().ok().map(|d| d.join(DEFAULT_DIR));
@@ -214,7 +214,7 @@ fn fsr_dir(here: &Path) -> Option<PathBuf> {
 }
 
 /// The lines `NAME=value` of the menu's file.
-fn parse_menu(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))

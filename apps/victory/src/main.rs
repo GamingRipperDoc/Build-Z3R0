@@ -7,6 +7,8 @@ mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod optimize;
+#[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -165,6 +167,10 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Pick settings for this PC, write quality presets and say why
+    /// (docs/optimize.md). Without --apply it only prints.
+    #[cfg(windows)]
+    Optimize(optimize::Optimize),
     /// Show the resolved configuration and check it.
     Config,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
@@ -228,6 +234,11 @@ fn main() -> Result<()> {
         }
         return done;
     }
+    // Before logging, which would create the file `VICTORY_LOG_FILE` names.
+    #[cfg(windows)]
+    if let Command::Optimize(options) = &cli.command {
+        return optimize::run(options);
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -287,6 +298,8 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(windows)]
+        Command::Optimize(_) => unreachable!("handled above"),
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
