@@ -12126,13 +12126,27 @@ impl Host {
             }
             Err(e) => {
                 tracing::warn!(error = %e, entering = enter, "full screen not changed");
-                crate::fsr::framegen::resized([p.width, p.height], p.format);
                 if !enter {
+                    let mut full = windows::core::BOOL(0);
+                    // SAFETY: our swap chain, which the switching thread is done with.
+                    let state = unsafe { p.swap_chain.GetFullscreenState(Some(&mut full), None) };
+                    if state.is_ok() && !full.as_bool() {
+                        // DXGI had left already (the focus went).
+                        p.was_full = false;
+                        crate::display::FULL.store(false, Ordering::Relaxed);
+                        resize_for_mode(p);
+                        return false;
+                    }
+                    crate::fsr::framegen::resized([p.width, p.height], p.format);
                     // Presented as it is; the next mode asked for tries again.
                     p.leave_failed = true;
-                    p.seen_pending = crate::display::pending();
-                    crate::display::not_left();
+                    // Not read: nothing is said of it, and the next present looks again.
+                    if state.is_ok() {
+                        p.seen_pending = crate::display::pending();
+                        crate::display::not_left();
+                    }
                 } else {
+                    crate::fsr::framegen::resized([p.width, p.height], p.format);
                     // Counted before the focus is looked at: one coming back between
                     // the two is then still to be seen.
                     let seen = crate::display::pending();
