@@ -48,7 +48,13 @@ pub(crate) fn at_start(data_dir: &Path, title: u32) {
                 at.display()
             );
         }
-        Err(e) => tracing::error!("save backup FAILED, the save was NOT backed up: {e:#}"),
+        Err(e) => {
+            // (`VICTORY_LOG` may have switched the log off; a failure is said all the same.)
+            if !tracing::enabled!(tracing::Level::ERROR) {
+                eprintln!("save backup FAILED, the save was NOT backed up: {e:#}");
+            }
+            tracing::error!("save backup FAILED, the save was NOT backed up: {e:#}");
+        }
     }
 }
 
@@ -110,7 +116,8 @@ fn number(name: &str) -> Option<(u64, bool)> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (date, time) = rest.split_once('-')?;
     let whole = date.len() == 8 && time.len() == 6 && digits(date) && digits(time);
-    digits(n).then_some(())?;
+    // Six to twelve digits, as written here.
+    (digits(n) && (6..=12).contains(&n.len())).then_some(())?;
     Some((n.parse().ok()?, whole))
 }
 
@@ -125,7 +132,7 @@ fn copies(set: &Path) -> Result<(Vec<PathBuf>, u64)> {
         let Some((n, whole)) = number(&entry.file_name().to_string_lossy()) else { continue };
         next = next.max(n.saturating_add(1));
         let path = entry.path();
-        if whole && not_a_link(&path).is_ok_and(|m| m.is_dir()) && path.join(MARKER).is_file() {
+        if whole && not_a_link(&path).is_ok_and(|m| m.is_dir()) && not_a_link(&path.join(MARKER)).is_ok_and(|m| m.is_file() && m.len() == 0) {
             found.push((n, path));
         }
     }
@@ -237,6 +244,10 @@ mod tests {
         // someone's own folder with a name like ours, but no marker
         let theirs = first.parent().unwrap().join("auto-000000-20200101-000000");
         std::fs::create_dir(&theirs).unwrap();
+        // nor one with a marker we did not write
+        let marked = first.parent().unwrap().join("auto-1-20200101-000000");
+        std::fs::create_dir(&marked).unwrap();
+        std::fs::write(marked.join(MARKER), b"").unwrap();
         std::fs::write(&save, b"2").unwrap();
         let second = copied(run(5));
         // lowering the count prunes without a change
@@ -247,7 +258,7 @@ mod tests {
         std::fs::rename(&second, &later).unwrap();
         std::fs::write(&save, b"3").unwrap();
         let third = copied(run(1));
-        assert!(third.exists() && !later.exists() && theirs.exists());
+        assert!(third.exists() && !later.exists() && theirs.exists() && marked.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
