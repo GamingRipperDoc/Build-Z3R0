@@ -287,7 +287,12 @@ mod tests {
     #[ignore]
     fn timing() {
         let data = PathBuf::from(std::env::var_os("VICTORY_BACKUP_TIMING").unwrap());
-        for pass in ["first", "unchanged", "unchanged"] {
+        // The step a start runs, with its log line and the restore command it prints.
+        victory_core::logging::init("info");
+        for entry in std::fs::read_dir(&data).unwrap().flatten() {
+            at_start(&data, u32::from_str_radix(&entry.file_name().to_string_lossy(), 16).unwrap());
+        }
+        for pass in ["unchanged", "unchanged", "unchanged"] {
             for entry in std::fs::read_dir(&data).unwrap().flatten() {
                 let title = entry.file_name().to_string_lossy().into_owned();
                 let t = std::time::Instant::now();
