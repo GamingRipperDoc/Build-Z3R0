@@ -398,6 +398,7 @@ pub fn run(
 pub const DONE: &str = "translated.txt";
 
 /// What [`DONE`] holds once `game`'s shaders are translated.
+#[cfg(windows)]
 pub fn done_mark(game: &Path) -> String {
     format!("{} {}", victory_hle::known_pipelines::translations(), game.display())
 }
@@ -482,6 +483,7 @@ pub fn precompile(
             }
         }
     }
+    #[cfg(windows)]
     if let [game] = paths.as_slice()
         && unread == 0
         && !stopped()

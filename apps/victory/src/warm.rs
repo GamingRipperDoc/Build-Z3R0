@@ -219,11 +219,10 @@ pub fn before_play(game: Option<PathBuf>) -> Result<()> {
                 (n as f64 / total as f64, format!("{n} / {total} pipelines"))
             });
         });
-        let made = make_all(&work, false, &|n| {
+        let _over = Over(&over);
+        make_all(&work, false, &|n| {
             count.fetch_max(n, Ordering::Relaxed);
-        });
-        over.store(true, Ordering::Relaxed);
-        made
+        })
     })?;
     if stop.load(Ordering::Relaxed) {
         println!("\nSkipped; it goes on at the next start.");
@@ -239,7 +238,10 @@ pub fn before_play(game: Option<PathBuf>) -> Result<()> {
 /// translated, unless that was done for this copy and these switches.
 fn translate_first(dir: &Path, game: Option<PathBuf>) -> Result<()> {
     let Some(game) = game else { return Ok(()) };
-    if std::fs::read_to_string(dir.with_file_name("shaders").join(crate::translate::DONE)).is_ok_and(|m| m == crate::translate::done_mark(&game)) {
+    let marker = dir.with_file_name("shaders").join(crate::translate::DONE);
+    let mark = crate::translate::done_mark(&game);
+    let translated = || std::fs::read_to_string(&marker).is_ok_and(|m| m == mark);
+    if translated() {
         return Ok(());
     }
     println!("First start: translating the title's shaders before the game starts. Esc skips.");
@@ -252,12 +254,30 @@ fn translate_first(dir: &Path, game: Option<PathBuf>) -> Result<()> {
                 (read as f64 / total as f64, format!("{} / {} MB read", read >> 20, total >> 20))
             });
         });
-        let done = crate::translate::precompile(vec![game], None, Some((&walked, &stop)));
-        over.store(true, Ordering::Relaxed);
-        done
+        let _over = Over(&over);
+        crate::translate::precompile(vec![game], None, Some((&walked, &stop)))
     })?;
-    println!("{}", if stop.load(Ordering::Relaxed) { "\nSkipped." } else { "\nDone." });
+    println!(
+        "{}",
+        if stop.load(Ordering::Relaxed) {
+            "\nSkipped."
+        } else if translated() {
+            "\nDone."
+        } else {
+            "\nSome files could not be read; the next start tries again."
+        }
+    );
     Ok(())
+}
+
+/// Ends [`screen`] when dropped: after the work, and if the work panics (the
+/// scope would wait for the screen forever otherwise).
+struct Over<'a>(&'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The progress line until `over`; Esc sets `stop`.
