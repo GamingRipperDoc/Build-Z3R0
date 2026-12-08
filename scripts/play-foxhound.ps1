@@ -264,20 +264,13 @@ if ($Precache) {
     return
 }
 
-if (-not $NoWarmup) {
-    $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
-    Push-Location $repo   # victory.toml is read from here
-    # (Not through the log's pipe: the progress line rewrites itself and Esc is read from this window.)
-    try { & $victory warm --before-play --game $folder } finally { Pop-Location }
-}
-
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 # A lost graphics card is recovered (scripts\card-lost.ps1), except in unattended runs.
 . (Join-Path $PSScriptRoot 'card-lost.ps1')
 $cardDir = if ($settings.VICTORY_CARD_DIR) { $settings.VICTORY_CARD_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\card-lost' }
 # (An empty key schedule is still a scripted run.)
 $recovery = $settings.VICTORY_CARD_RECOVERY -ne '0' -and
-    ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.ContainsKey('VICTORY_KEYS') -or $settings.ContainsKey('VICTORY_KEYS_FILE')))
+    ($settings.VICTORY_CARD_RECOVERY -eq '1' -or -not ($settings.ContainsKey('VICTORY_KEYS') -or $settings.ContainsKey('VICTORY_KEYS_FILE') -or $settings.ContainsKey('VICTORY_MENU_KEYS')))
 if ($recovery) {
     # (In full: the program runs from the repository's folder, not from where this script was called.)
     try { $cardDir = (New-Item -ItemType Directory -Force $cardDir -ErrorAction Stop).FullName }
@@ -286,9 +279,6 @@ if ($recovery) {
 # Once, and again after a lost card: with the same switches, not read anew, so a restart is in the mode that was
 # playing, whatever the F1 menu has saved for later.
 while ($true) {
-    $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-    $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-    $report = $null
     if ($recovery) {
         # A start without ray tracing, chosen after a lost card: used once, by whoever takes the file.
         # shortcut: used up by a start that then fails, too.
@@ -300,6 +290,19 @@ while ($true) {
                 Write-Host 'Ray tracing is off for this start, as you chose after the graphics card was lost. Your settings are unchanged.'
             } catch { Write-Host "Could not take ${noRt}: starting with your settings." }
         }
+    }
+    if (-not $NoWarmup) {
+        # With the switches this start plays with (a restart's too), and no report asked for: it is not the game.
+        $settings.Remove('VICTORY_CARD_REPORT'); Set-Switches
+        $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
+        Push-Location $repo   # victory.toml is read from here
+        # (Not through the log's pipe: the progress line rewrites itself and Esc is read from this window.)
+        try { & $victory warm --before-play --game $folder } finally { Pop-Location }
+    }
+    $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+    $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
+    $report = $null
+    if ($recovery) {
         $report = Join-Path $cardDir ('card-lost-{0:yyyyMMdd-HHmmss}-{1}.txt' -f (Get-Date), $PID)
         $settings.VICTORY_CARD_REPORT = $report
         $playing = "$console$(if ($settings.VICTORY_BVH_BUILDER -eq '1') { '-rt' })"
@@ -326,7 +329,7 @@ while ($true) {
     if ($choice -eq 'restart-without-rt') { Set-NoRayTracing $settings $rtOwned }
     Set-LiveFrameGen $settings (Read-CardReport $report).framegen
     # The player picks their save: no scripted keys. And no second test loss.
-    foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_TEST_CARD_LOSS') { $settings.Remove($k) }
+    foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_MENU_KEYS', 'VICTORY_TEST_CARD_LOSS') { $settings.Remove($k) }
     # The lost run's frame times and sound recording are not written over.
     if ($settings.VICTORY_FRAME_TIMES) { $settings.VICTORY_FRAME_TIMES += '.after-card-loss.csv' }
     if ($settings.VICTORY_AUDIO_CAPTURE) { $settings.VICTORY_AUDIO_CAPTURE += '.after-card-loss.wav' }

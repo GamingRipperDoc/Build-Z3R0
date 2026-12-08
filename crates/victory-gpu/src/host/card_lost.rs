@@ -91,13 +91,19 @@ pub(super) fn report() {
                 TerminateProcess(GetCurrentProcess(), 0x887A_0005);
             }
         });
-        // On disk before anything else is asked: the script needs no more than this.
-        if let Err(e) = std::fs::write(&path, head) {
-            tracing::error!(error = %e, "the card-loss report could not be written");
-            return;
-        }
-        let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) else {
-            return;
+        // On disk before anything else is asked: the script needs no more than this. A new file only: nothing
+        // already there is written over.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(head.as_bytes()).map(|()| file));
+        let mut file = match written {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::error!(error = %e, "the card-loss report could not be written");
+                return;
+            }
         };
         if let Some([own, shared]) = host.video_memory_groups() {
             let _ = write!(

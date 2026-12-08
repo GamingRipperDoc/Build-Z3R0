@@ -79,9 +79,11 @@ Add-Content (Join-Path $tree 'scripts\card-lost.ps1') 'function Show-CardLossBox
 Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $tree 'target\release\victory.exe') -TypeDefinition @'
 using System; using System.Collections; using System.Collections.Generic; using System.IO;
 class StandIn {
-    static int Main() {
+    static int Main(string[] args) {
         string record = Environment.GetEnvironmentVariable("STANDIN_RECORD");
-        bool first = !File.Exists(record);
+        bool warm = args.Length > 0 && args[0] == "warm";   // the warm-up before a start: noted apart, never lost
+        if (warm) record += ".warm";
+        bool first = !warm && !File.Exists(record);
         var all = new List<string>();
         foreach (DictionaryEntry e in Environment.GetEnvironmentVariables())
             if (((string)e.Key).StartsWith("VICTORY_")) all.Add(e.Key + "=" + e.Value);
@@ -105,7 +107,7 @@ $title = Join-Path $tree 'title.exe'; '' | Set-Content $title
 $ffx = Join-Path $tree 'ffx'; New-Item -ItemType Directory $ffx | Out-Null
 foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
 $keep = $env:LOCALAPPDATA
-function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker) {
+function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm) {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
     $env:STANDIN_ANSWER = $say; $env:STANDIN_MODE = 'game-rt'; $env:STANDIN_FRAMEGEN = '0'
@@ -115,8 +117,8 @@ function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]
     if ($earlier) { "at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $earlier)`r`nmode=game-rt" | Set-Content (Join-Path $cards 'card-lost-old.txt') }
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
     'VICTORY_KEYS_FILE=keys.txt' | Set-Content (Join-Path $tree 'victory-settings.txt')
-    & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more *> $null
-    @{ starts = @(Get-Content $env:STANDIN_RECORD); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
+    & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *> $null
+    @{ starts = @(Get-Content $env:STANDIN_RECORD); warms = @(Get-Content "$env:STANDIN_RECORD.warm" -ErrorAction SilentlyContinue); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt') }
 }
 try {
@@ -138,6 +140,12 @@ try {
     Check 'safer: second without ray tracing' ($r.starts[1] -match 'BVH_BUILDER|TEXTURE_ROOM|WINDOWS_LATE') $false
     Check 'safer: a switch given by hand stays' ($r.starts[1] -match '\|VICTORY_DYNAMIC_WAIT=1\|') $true
     Check 'safer: menu says off' ($r.starts[1] -match '\|VICTORY_MENU_RT=off\|') $true
+
+    $r = Start-Tree 'warm' $asked '6' 1000 -Warm
+    Check 'warm-up: still recovered' $r.starts.Count 2
+    Check 'warm-up: before each start' $r.warms.Count 2
+    Check 'warm-up: no report asked for' (($r.warms -join '') -match 'CARD_REPORT') $false
+    Check 'warm-up: the restart without ray tracing warms without it' ($r.warms[0] -match '\|VICTORY_BVH_BUILDER=1\|' -and $r.warms[1] -notmatch 'BVH_BUILDER') $true
 
     $r = Start-Tree 'quick' $asked '6' 60
     Check 'quick: starts' $r.starts.Count 1

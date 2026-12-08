@@ -276,7 +276,8 @@ Each line ends with a mark that says when a change shows:
 - `FIXED`, on FRAME RATE CAP: `VICTORY_FRAME_INTERVAL_MS` is set and wins.
   `N/A`: VSYNC while frame generation shows frames of its own, or MOUSE
   CAPTURE without a title window.
-- A `*` after the mark: changed since the game started.
+- A `*` after the mark: changed but not saved. Every change is saved at once,
+  so a `*` means the settings file could not be written (the menu says so).
 
 The last four lines of the menu:
 
