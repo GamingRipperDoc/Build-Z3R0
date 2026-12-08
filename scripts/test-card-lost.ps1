@@ -159,7 +159,7 @@ try {
     $env:STANDIN_CLEAN = '1'
     $r = Start-Tree 'clean' $asked
     Check 'clean exit: no second start' $r.starts.Count 1
-    Check 'clean exit: no box' $r.boxes ''
+    Check 'clean exit: told, nothing asked' $r.boxes '0/30'
     Remove-Item Env:STANDIN_CLEAN
 
     $sound = $asked.Clone(); $sound.VICTORY_AUDIO_CAPTURE = 's.wav'; $sound.VICTORY_CARD_REPORT = 'given.txt'

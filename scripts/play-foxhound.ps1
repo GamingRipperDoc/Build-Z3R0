@@ -305,8 +305,12 @@ while ($true) {
     if (-not ($report -and (Test-Path -LiteralPath $report))) { break }
     Write-Host "The graphics card was lost. Report: $report"
     # A clean exit is the player's own (the window closed, or a restart from the F1 menu, which has started the game
-    # already): nothing to start.
-    if ($LASTEXITCODE -eq 0) { break }
+    # already): told, but nothing to start.
+    if ($LASTEXITCODE -eq 0) {
+        $null = Show-CardLossBox ("The graphics card was lost while the game was closing, so it is not started again by itself.`n`n" +
+            "A report is kept on this PC only:`n$report") 0 30
+        break
+    }
     $choice = Resolve-CardLoss $report
     if ($choice -eq 'stop') { break }
     if ($choice -eq 'restart-without-rt') { Set-NoRayTracing $settings $rtOwned }
