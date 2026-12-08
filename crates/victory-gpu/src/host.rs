@@ -464,6 +464,7 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    crate::texture::trim_through();
     crate::resource::let_go_idle();
 }
 
@@ -486,6 +487,26 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retire_later(started, Retired::Any(Box::new(object)));
+}
+
+/// [`retire`] for several objects, straight into the shared queue rather than this thread's batch: a
+/// thread that retires little after them would hold them there, past their time, until it retires more.
+pub(crate) fn retire_shared<T: Send + 'static>(objects: Vec<T>) {
+    if objects.is_empty() {
+        return;
+    }
+    // (In `retire`'s order: one begun between the two reads is counted twice, never missed.)
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let n = objects.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    let objects = objects.into_iter().map(|o| (started, Retired::Any(Box::new(o))));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(objects);
 }
 
 /// [`retire`] for a resource.

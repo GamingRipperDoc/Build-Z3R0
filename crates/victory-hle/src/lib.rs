@@ -30,6 +30,13 @@ pub use victory_gpu::streamline;
 /// AMD FSR through AMD's PC FidelityFX library (`VICTORY_FSR`).
 #[cfg(windows)]
 pub use victory_gpu::fsr;
+/// The title's ray-tracing structure memory, observed (`VICTORY_HW_RT_TITLE_MEMORY=observe`).
+#[cfg(windows)]
+pub use victory_gpu::hwrt_title;
+/// The app logs through this one: a dependency of its own would change Cargo.lock, which the
+/// shader cache's key is made from (victory-gpu's build.rs).
+#[cfg(windows)]
+pub use tracing;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

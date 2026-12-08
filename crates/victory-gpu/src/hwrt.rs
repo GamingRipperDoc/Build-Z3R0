@@ -1672,6 +1672,8 @@ impl HwRtManager {
             let mut known = 0u64;
             {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                // Classed at lookup, under both locks (`as_map`, then the title memory's).
+                let mut title = crate::hwrt_title::lock();
                 for &(va, t) in &named {
                     if va == 0 {
                         continue;
@@ -1682,7 +1684,12 @@ impl HwRtManager {
                             known += 1;
                         }
                         Some(_) => {}
-                        None => missing.push(va),
+                        None => {
+                            missing.push(va);
+                            if let Some(title) = title.as_mut() {
+                                title.note(crate::hwrt_title::Kind::Missing, va);
+                            }
+                        }
                     }
                 }
             }
@@ -1696,12 +1703,20 @@ impl HwRtManager {
             }
             if !missing.is_empty() {
                 let recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
+                // (Taken before the lookups, so the rebuilds are classed as the title held them
+                // when they were picked: a claim or free cannot come between.)
+                let mut title = crate::hwrt_title::lock();
                 rebuild.extend(
                     missing
                         .iter()
                         .filter_map(|va| recipes.get(va).cloned())
                         .take(REBUILDS_PER_HARVEST),
                 );
+                if let Some(title) = title.as_mut() {
+                    for r in &rebuild {
+                        title.note(crate::hwrt_title::Kind::Rebuilt, r.dest_va);
+                    }
+                }
             }
         }
         self.sweep(now);
@@ -1737,7 +1752,17 @@ impl HwRtManager {
                     .filter(|(_, e)| e.kind == AsKind::Blas && e.seen_ms.load(Ordering::Relaxed) < cutoff)
                     .map(|(&va, _)| va)
                     .collect();
-                gone.extend(keys.iter().filter_map(|va| map.remove(va)));
+                // Classed at removal, under both locks; the title memory's goes before the
+                // graveyards' below.
+                let mut title = crate::hwrt_title::lock();
+                for va in &keys {
+                    if let Some(e) = map.remove(va) {
+                        if let Some(title) = title.as_mut() {
+                            title.note(crate::hwrt_title::Kind::Idle, *va);
+                        }
+                        gone.push(e);
+                    }
+                }
             }
             for e in &gone {
                 e.unmapped();
@@ -1757,7 +1782,16 @@ impl HwRtManager {
                 }
                 let picked = over_budget(ours, live, budget, now.saturating_sub(BUDGET_FLOOR_MS));
                 for_budget = picked.len();
-                gone.extend(picked.iter().filter_map(|va| map.remove(va)));
+                let mut title = crate::hwrt_title::lock();
+                for va in &picked {
+                    if let Some(e) = map.remove(va) {
+                        if let Some(title) = title.as_mut() {
+                            title.note(crate::hwrt_title::Kind::Budget, *va);
+                        }
+                        gone.push(e);
+                    }
+                }
+                drop(title);
                 for e in &gone[idle_gone..] {
                     e.unmapped();
                 }
@@ -3032,6 +3066,9 @@ impl HwRtManager {
                     dest_va = format_args!("{:#x}", b.dest_va),
                     "hwrt: built native DXR TLAS"
                 );
+                if let Some(line) = crate::hwrt_title::line() {
+                    tracing::info!("hwrt: title memory (observe): {line}");
+                }
             }
         }
     }
@@ -3353,6 +3390,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             postbuild,
         });
     }
+    crate::hwrt_title::claim_batch(builds.iter().map(|b| b.dest_va), false);
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
 }
 
@@ -3410,6 +3448,7 @@ pub fn rehydrate_batched2(
         });
     }
     STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
+    crate::hwrt_title::claim_batch(builds.iter().map(|b| b.dest_va), true);
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
     S_OK
 }
@@ -3419,6 +3458,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     if list.is_null() || dest_va == 0 || src_va == 0 {
         return;
     }
+    crate::hwrt_title::claim(dest_va, false);
     crate::list::record_hwrt(
         list,
         HwRtOp::Copy {

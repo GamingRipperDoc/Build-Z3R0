@@ -750,7 +750,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        // (A thin list is made only once the host is up; not asked for one, so a test makes one without a device.)
+        host: (!thin).then(crate::host::host).flatten().and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -2104,13 +2105,69 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the 32 or 64 bits at `address` compare as asked with `reference`. A
+/// 32-bit wait comes with a mask for the word (all ones for a 64-bit wait),
+/// applied only with `VICTORY_WAIT_MASK=1` ([`decide`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
     wide: bool,
+    mask: u32,
+}
+
+/// Whether `value` (the memory's) meets a wait: the comparison codes are
+/// taken to be the comparison functions' (1 never .. 8 always, value against
+/// reference); one not known counts as met. A 32-bit wait compares its word
+/// under `mask` with the reference's low word: the title's 32-bit wait takes
+/// a mask (after larp `7f6b7a3`, see PROVENANCE.md).
+fn decide(comparison: u32, value: u64, reference: u64, wide: bool, mask: u32) -> bool {
+    let (value, reference) = if wide {
+        (value, reference)
+    } else {
+        (u64::from(value as u32 & mask), reference & 0xFFFF_FFFF)
+    };
+    match comparison {
+        1 => false,
+        2 => value < reference,
+        3 => value == reference,
+        4 => value <= reference,
+        5 => value > reference,
+        6 => value != reference,
+        7 => value >= reference,
+        _ => true,
+    }
+}
+
+/// `VICTORY_WAIT_MASK=1`: a 32-bit wait's mask is applied. Unset, the whole
+/// word is compared, as before; the masks are counted either way.
+fn mask_applied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_MASK").is_some_and(|v| v == "1"))
+}
+
+/// 32-bit waits recorded; of them those with a mask that is not all ones;
+/// and decisions the mask changed (a wait is decided more than once).
+static WAITS_32: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAITS_MASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAITS_DECIDED_OTHERWISE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds one to `counter` (one of the two above) and says the counts each
+/// time it reaches a power of two.
+fn mask_seen(counter: &std::sync::atomic::AtomicU64, wait: &ValueWait) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if (counter.fetch_add(1, Relaxed) + 1).is_power_of_two() {
+        tracing::info!(
+            waits_32 = WAITS_32.load(Relaxed),
+            masked = WAITS_MASKED.load(Relaxed),
+            decided_otherwise = WAITS_DECIDED_OTHERWISE.load(Relaxed),
+            mask = format_args!("{:#x}", wait.mask),
+            comparison = wait.comparison,
+            applied = mask_applied(),
+            "a list waits for a value under a mask (VICTORY_WAIT_MASK=1 applies it)"
+        );
+    }
 }
 
 impl ValueWait {
@@ -2170,23 +2227,17 @@ impl ValueWait {
     }
 
     /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// for a 32-bit wait, under its mask with `VICTORY_WAIT_MASK=1`).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
-        match self.comparison {
-            1 => false,
-            2 => value < reference,
-            3 => value == reference,
-            4 => value <= reference,
-            5 => value > reference,
-            6 => value != reference,
-            7 => value >= reference,
-            _ => true,
+        let whole = decide(self.comparison, value, self.reference, self.wide, u32::MAX);
+        if self.wide || self.mask == u32::MAX {
+            return whole;
         }
+        let masked = decide(self.comparison, value, self.reference, self.wide, self.mask);
+        if masked != whole {
+            mask_seen(&WAITS_DECIDED_OTHERWISE, self);
+        }
+        if mask_applied() { masked } else { whole }
     }
 }
 
@@ -2234,13 +2285,24 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
+    if !wide {
+        // (Said at powers of two even with no mask seen, so a run shows whether 32-bit waits came at all.)
+        let n = WAITS_32.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(waits_32 = n, masked = WAITS_MASKED.load(std::sync::atomic::Ordering::Relaxed), "32-bit value waits recorded");
+        }
+        if mask != u32::MAX {
+            mask_seen(&WAITS_MASKED, &wait);
+        }
+    }
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         tracing::info!(
@@ -2248,6 +2310,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             comparison,
             reference,
             wide,
+            mask = format_args!("{mask:#x}"),
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -2256,7 +2319,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} mask {mask:#x} met {}",
                 wait.met()
             )
         });
@@ -2272,11 +2335,13 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// The title's 32-bit wait: (address, comparison, reference, mask, flags),
+/// as larp `7f6b7a3` reads it.
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    wait_for(this, address, comparison, u64::from(reference), false, mask);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2530,6 +2595,44 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A wait's decision: all-ones masks decide as the whole word did; a
+    /// mask that clears a bit decides on the rest; 64-bit waits have none.
+    #[test]
+    fn a_wait_compares_its_word_under_its_mask() {
+        // Today's comparison: the low word against the reference's low word.
+        let whole = |comparison, value: u64, reference: u64| {
+            let (v, r) = (value & 0xFFFF_FFFF, reference & 0xFFFF_FFFF);
+            match comparison {
+                1 => false,
+                2 => v < r,
+                3 => v == r,
+                4 => v <= r,
+                5 => v > r,
+                6 => v != r,
+                7 => v >= r,
+                _ => true,
+            }
+        };
+        for comparison in 0..=9 {
+            for (value, reference) in [(5, 5), (4, 5), (6, 5), (0x1_0000_0005, 5), (5, 0xF_0000_0005)] {
+                assert_eq!(
+                    decide(comparison, value, reference, false, u32::MAX),
+                    whole(comparison, value, reference),
+                    "comparison {comparison}, value {value:#x}, reference {reference:#x}"
+                );
+            }
+        }
+        // Equal: a high bit set in memory but outside the mask.
+        assert!(!decide(3, 0x8000_0001, 1, false, u32::MAX));
+        assert!(decide(3, 0x8000_0001, 1, false, 0x7FFF_FFFF));
+        // Greater or equal on the masked bits.
+        assert!(decide(7, 0xFF00_0003, 3, false, 0xFF));
+        assert!(!decide(7, 0xFF00_0002, 3, false, 0xFF));
+        // A 64-bit wait ignores the mask.
+        assert!(decide(3, 0x1_0000_0001, 0x1_0000_0001, true, 0x1));
+        assert!(!decide(3, 0x1_0000_0001, 1, true, 0x1));
+    }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
