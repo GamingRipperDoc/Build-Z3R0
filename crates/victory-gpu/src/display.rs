@@ -82,13 +82,21 @@ pub(crate) fn vsync() -> &'static AtomicBool {
 }
 
 /// Why exclusive full screen was last refused, until the menu takes it: the
-/// kind of chain (plus 1), or [`DXGI_SAID_NO`]; 0 nothing.
+/// kind of chain (plus 1), [`DXGI_SAID_NO`] or [`NOT_LEFT`]; 0 nothing.
 static REFUSED: AtomicU8 = AtomicU8::new(0);
 pub(crate) const DXGI_SAID_NO: u8 = 255;
+const NOT_LEFT: u8 = 254;
 
 pub(crate) fn refuse(why: u8, window: usize) {
     REFUSED.store(why, Relaxed);
     want(BORDERLESS, window);
+}
+
+/// DXGI would not give the screen back: the mode wanted is what the screen
+/// still is (the menu and its file follow), and the next one asked for tries again.
+pub(crate) fn not_left() {
+    wanted_cell().store(EXCLUSIVE, Relaxed);
+    REFUSED.store(NOT_LEFT, Relaxed);
 }
 
 pub(crate) fn take_refusal() -> Option<&'static str> {
@@ -98,6 +106,7 @@ pub(crate) fn take_refusal() -> Option<&'static str> {
     Some(match REFUSED.swap(0, Relaxed) {
         why if why == FRAMEGEN_CHAIN + 1 => "NO EXCLUSIVE: FRAME GEN OFF (DLSS: -NOFRAMEGENREADY TOO)",
         why if why == HOOKED_CHAIN + 1 => "NO EXCLUSIVE: UNSET VICTORY STREAMLINE PRESENT, RESTART",
+        NOT_LEFT => "THE SYSTEM KEPT EXCLUSIVE FULL SCREEN: TRY AGAIN",
         _ => "THE SYSTEM REFUSED EXCLUSIVE FULL SCREEN: BORDERLESS",
     })
 }
@@ -150,13 +159,16 @@ pub fn handle_message(window: usize, msg: u32) -> bool {
 /// Each borderless window's style, extended style and place as it was in a window.
 static PLACES: Mutex<Vec<(usize, u32, u32, [i32; 4])>> = Mutex::new(Vec::new());
 
+/// `WIDTHxHEIGHT`, both positive.
+pub fn parse_size(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.trim().split_once(['x', 'X'])?;
+    let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// `VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT`, or the primary screen.
 fn screen() -> (i32, i32) {
-    let asked = std::env::var("VICTORY_FULLSCREEN_RES").ok().and_then(|v| {
-        let (w, h) = v.trim().split_once(['x', 'X'])?;
-        let (w, h): (i32, i32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-        (w > 0 && h > 0).then_some((w, h))
-    });
+    let asked = std::env::var("VICTORY_FULLSCREEN_RES").ok().and_then(|v| parse_size(&v));
     // SAFETY: plain queries.
     asked.unwrap_or_else(|| unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) })
 }
