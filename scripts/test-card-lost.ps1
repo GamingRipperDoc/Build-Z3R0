@@ -107,7 +107,7 @@ $title = Join-Path $tree 'title.exe'; '' | Set-Content $title
 $ffx = Join-Path $tree 'ffx'; New-Item -ItemType Directory $ffx | Out-Null
 foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
 $keep = $env:LOCALAPPDATA
-function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm) {
+function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt') {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
     $env:STANDIN_ANSWER = $say; $env:STANDIN_MODE = 'game-rt'; $env:STANDIN_FRAMEGEN = '0'
@@ -116,7 +116,7 @@ function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]
     if ($earlier -or $Marker) { New-Item -ItemType Directory -Force $cards | Out-Null }
     if ($earlier) { "at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $earlier)`r`nmode=game-rt" | Set-Content (Join-Path $cards 'card-lost-old.txt') }
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
-    'VICTORY_KEYS_FILE=keys.txt' | Set-Content (Join-Path $tree 'victory-settings.txt')
+    $saved | Set-Content (Join-Path $tree 'victory-settings.txt')
     & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *> $null
     @{ starts = @(Get-Content $env:STANDIN_RECORD); warms = @(Get-Content "$env:STANDIN_RECORD.warm" -ErrorAction SilentlyContinue); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt') }
@@ -146,6 +146,13 @@ try {
     Check 'warm-up: before each start' $r.warms.Count 2
     Check 'warm-up: no report asked for' (($r.warms -join '') -match 'CARD_REPORT') $false
     Check 'warm-up: the restart without ray tracing warms without it' ($r.warms[0] -match '\|VICTORY_BVH_BUILDER=1\|' -and $r.warms[1] -notmatch 'BVH_BUILDER') $true
+
+    # F1 menu keys alone (no keys file saved) make a scripted run, and a restart drops them.
+    $r = Start-Tree 'menu-keys' @{ VICTORY_MENU_KEYS = '5:f1' } -saved ''
+    Check 'menu keys: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
+    $menu = $asked.Clone(); $menu.VICTORY_MENU_KEYS = '5:f1'
+    $r = Start-Tree 'menu-keys-restart' $menu
+    Check 'menu keys: dropped on the restart' ($r.starts[0] -match '\|VICTORY_MENU_KEYS=5:f1\|' -and $r.starts[1] -notmatch 'MENU_KEYS') $true
 
     $r = Start-Tree 'quick' $asked '6' 60
     Check 'quick: starts' $r.starts.Count 1

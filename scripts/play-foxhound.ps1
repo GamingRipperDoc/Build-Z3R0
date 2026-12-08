@@ -303,7 +303,7 @@ while ($true) {
     $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
     $report = $null
     if ($recovery) {
-        $report = Join-Path $cardDir ('card-lost-{0:yyyyMMdd-HHmmss}-{1}.txt' -f (Get-Date), $PID)
+        $report = Join-Path $cardDir ('card-lost-{0:yyyyMMdd-HHmmss-fff}-{1}.txt' -f (Get-Date), $PID)
         $settings.VICTORY_CARD_REPORT = $report
         $playing = "$console$(if ($settings.VICTORY_BVH_BUILDER -eq '1') { '-rt' })"
         Set-Switches
