@@ -41,6 +41,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod display;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]

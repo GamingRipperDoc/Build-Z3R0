@@ -74,16 +74,56 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// performance counter, so a shorter interval is a higher frame rate, not a
 /// faster game. Values outside 1,000..=1,000,000 are ignored.
 fn interval_override() -> Option<Duration> {
-    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
-        let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
-        match interval {
-            Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
-            None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
-        }
-        interval
+    match override_us().load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(Duration::from_micros(us)),
+    }
+}
+
+/// The override in microseconds (0: none), the environment's until the menu changes it.
+fn override_us() -> &'static AtomicU64 {
+    static OVERRIDE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| {
+        let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let us = us.map_or(0, |us| {
+            if (1_000..=1_000_000).contains(&us) {
+                tracing::info!(us, "VICTORY_FRAME_INTERVAL_US: frame interval overridden");
+                us
+            } else {
+                tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored");
+                0
+            }
+        });
+        AtomicU64::new(us)
     })
+}
+
+/// Whether the settings menu can change the cap now: not with `VICTORY_FRAME_INTERVAL_MS`,
+/// which wins and has the title's own rate patched to match.
+pub(crate) fn cap_live() -> bool {
+    asked().is_none()
+}
+
+/// A cap of `fps` frames a second from now on (the settings menu).
+pub(crate) fn set_cap(fps: u32) {
+    if !cap_live() || !(1..=1000).contains(&fps) {
+        return;
+    }
+    let interval = Duration::from_micros((1_000_000.0 / f64::from(fps)).round() as u64);
+    rebase(|| {
+        override_us().store(interval.as_micros() as u64, Ordering::Relaxed);
+        interval
+    });
+    tracing::info!(fps, "frame cap changed from the settings menu");
+}
+
+/// A new interval starts from now, after the last tick handed out.
+fn rebase(pick: impl FnOnce() -> Duration) -> Duration {
+    let mut clock = clock();
+    let interval = pick();
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock = Some(Clock { start: Instant::now(), interval, first });
+    interval
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -102,19 +142,9 @@ pub(crate) extern "system" fn set_interval(
     };
     // VICTORY_FRAME_INTERVAL_MS (with the title's own rate patched to match)
     // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
-    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    // The override is read under the clock's lock, so the menu's change is never undone.
+    let interval = rebase(|| asked().or_else(interval_override).unwrap_or(asked_by_title));
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
     S_OK
 }
 

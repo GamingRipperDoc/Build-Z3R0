@@ -104,20 +104,8 @@ pub(super) fn enabled(name: &str) -> bool {
 }
 
 fn fullscreen(hwnd: HWND) {
-    if !enabled("VICTORY_FULLSCREEN") {
-        return;
-    }
-    // SAFETY: this thread owns the newly created top-level window.
-    unsafe {
-        let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
-            .ok().as_deref().and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+    if victory_gpu::display::wanted() != victory_gpu::display::WINDOWED {
+        victory_gpu::display::shape(hwnd as usize, true);
     }
 }
 
@@ -151,12 +139,14 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    let wanted = enabled("VICTORY_MOUSE_CAPTURE");
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // Turned off while it held the cursor: released below.
+    if !wanted && state.window == 0 { return; }
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active && wanted && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -348,6 +338,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
+            victory_gpu::display::hooked(hwnd as usize);
             fullscreen(hwnd);
             english_input();
             capture_mouse(hwnd, true);
@@ -363,6 +354,17 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // The F1 menu changed the display mode or the mouse capture.
+    if victory_gpu::display::handle_message(hwnd as usize, message) {
+        capture_mouse(hwnd, true);
+        return 0;
+    }
+    if message == wm::WM_NCDESTROY {
+        victory_gpu::display::gone(hwnd as usize);
+    }
+    if message == wm::WM_ACTIVATE {
+        victory_gpu::display::activation_changed();
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
@@ -695,7 +697,7 @@ mod tests {
         let mut text = [0u16; 16];
         // SAFETY: our window; the buffer holds 16 characters.
         unsafe {
-            assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("VICTORY_FULLSCREEN"));
+            assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, victory_gpu::display::wanted() != victory_gpu::display::WINDOWED);
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");

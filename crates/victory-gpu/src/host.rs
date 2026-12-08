@@ -10947,6 +10947,15 @@ struct Presenter {
     panel: panel::Panel,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// What the swap chain is, and the display mode's state (`crate::display`):
+    /// the request last seen, DXGI's full screen as last seen, a resize owed.
+    chain: u8,
+    switching: Option<(bool, std::sync::mpsc::Receiver<windows::core::Result<()>>)>,
+    seen_pending: u32,
+    was_full: bool,
+    /// A leave DXGI refused: not tried again until something is asked anew.
+    leave_failed: bool,
+    resize_owed: bool,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11724,6 +11733,21 @@ impl Host {
                 }
             }
         }
+        // One load while nothing changed and it is not in exclusive full screen.
+        // (The menu's keys wait the moment a switch takes.)
+        if Self::switching(p) {
+            return None;
+        }
+        if crate::display::pending() != p.seen_pending || (p.was_full && !p.leave_failed) || p.resize_owed {
+            self.sync_fullscreen(p);
+            if p.switching.is_some() {
+                return None;
+            }
+            // Buffers owed after a mode change: nothing is shown until they are made.
+            if p.resize_owed {
+                return None;
+            }
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -11972,13 +11996,18 @@ impl Host {
                 None
             };
             let generating = crate::fsr::framegen::present_begins(without_interface.as_ref());
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Not while frame generation shows frames of its own.
+            let interval = u32::from(crate::display::vsync().load(Ordering::Relaxed) && crate::streamline::shown_per_frame() == 1);
+            let _ = p.swap_chain.Present(interval, DXGI_PRESENT(0));
             crate::fsr::framegen::present_ends(generating);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             // The menu first: a counter shown or hidden from F1 counts from this present.
-            p.menu.frame();
+            if p.menu.frame() {
+                // (Ending the process gives the screen back: no mode was set.)
+                p.menu.restart();
+            }
             p.panel.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11999,6 +12028,117 @@ impl Host {
         // reference, ours, does.
         crate::fsr::framegen::swap_chain_going();
         *presenter = None;
+    }
+
+    /// Takes the swap chain into or out of exclusive full screen
+    /// ([`crate::display::step`]). On the presenting thread, no back buffer held.
+    fn sync_fullscreen(&self, p: &mut Presenter) {
+        use crate::display::{self, Step};
+        let pending = display::pending();
+        let window = p.hwnd.0 as usize;
+        // SAFETY: our swap chain and window.
+        let (state, full, front) = unsafe {
+            let mut full = windows::core::BOOL(0);
+            let state = p.swap_chain.GetFullscreenState(Some(&mut full), None);
+            (state, full.as_bool(), GetForegroundWindow() == p.hwnd)
+        };
+        // Not known: looked at again at the next present.
+        if state.is_err() {
+            return;
+        }
+        let step = display::step(display::wanted(), p.chain, full, p.was_full, front, p.resize_owed);
+        // The window takes its borderless shape (and its place is kept) first.
+        if step == Step::Enter && !display::is_borderless(window) {
+            display::request(window);
+            return;
+        }
+        p.seen_pending = pending;
+        p.was_full = full;
+        display::FULL.store(full, Ordering::Relaxed);
+        match step {
+            Step::Nothing => {}
+            Step::Refuse => {
+                tracing::warn!(chain = p.chain, "exclusive full screen refused: not the plain swap chain");
+                display::refuse(p.chain + 1, window);
+            }
+            Step::Resize => {
+                self.release_buffers();
+                resize_for_mode(p);
+                // Dropped by DXGI with the focus already back: entered again.
+                p.seen_pending = 0;
+            }
+            Step::Enter | Step::Leave => {
+                self.release_buffers();
+                // Not on this thread: DXGI waits for the window's thread, which at times
+                // waits for this one (seen: the title froze and then ended itself).
+                let enter = step == Step::Enter;
+                let chain = SentChain(p.swap_chain.clone());
+                let (done, switched) = std::sync::mpsc::channel();
+                let made = std::thread::Builder::new().name("victory-fullscreen".into()).spawn(move || {
+                    let chain = chain;
+                    // SAFETY: our swap chain, which nothing presents to until this has answered.
+                    let _ = done.send(unsafe { chain.0.SetFullscreenState(enter, None) });
+                });
+                match made {
+                    Ok(_) => p.switching = Some((enter, switched)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "full screen not changed: no thread");
+                        crate::fsr::framegen::resized([p.width, p.height], p.format);
+                        p.leave_failed = !enter;
+                        if enter {
+                            display::refuse(display::DXGI_SAID_NO, window);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing sent ahead holds a back buffer after this.
+    fn release_buffers(&self) {
+        settle_now(WHY_SYNC);
+        crate::streamline::resizing();
+        crate::fsr::framegen::resizing();
+    }
+
+    /// Whether a full-screen switch is still under way (nothing is presented then);
+    /// when it has answered, the buffers are made again.
+    fn switching(p: &mut Presenter) -> bool {
+        let Some((enter, switched)) = &p.switching else { return false };
+        let enter = *enter;
+        let result = match switched.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(windows::core::Error::empty()),
+            Ok(result) => result,
+        };
+        p.switching = None;
+        let window = p.hwnd.0 as usize;
+        // Another choice may have been made meanwhile.
+        p.seen_pending = 0;
+        p.leave_failed = false;
+        match result {
+            Ok(()) => {
+                p.was_full = enter;
+                crate::display::FULL.store(enter, Ordering::Relaxed);
+                resize_for_mode(p);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, entering = enter, "full screen not changed");
+                crate::fsr::framegen::resized([p.width, p.height], p.format);
+                if !enter {
+                    // Presented as it is; the next mode asked for tries again.
+                    p.leave_failed = true;
+                    p.seen_pending = crate::display::pending();
+                // Without the focus it is no refusal: the activation tries again.
+                // SAFETY: a plain query.
+                } else if unsafe { GetForegroundWindow() } == p.hwnd {
+                    crate::display::refuse(crate::display::DXGI_SAID_NO, window);
+                } else {
+                    p.seen_pending = crate::display::pending();
+                }
+            }
+        }
+        false
     }
 
     fn presenter(
@@ -12035,15 +12175,11 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let mut chain = crate::display::PLAIN_CHAIN;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
+                    chain = crate::display::FRAMEGEN_CHAIN;
                     crate::streamline::swap_chain_made(true, None);
-                    // Frame generation must be off across a change between
-                    // windowed and full screen (Streamline's guide, 12.0):
-                    // the system's own Alt+Enter is not taken for this window.
-                    if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
-                        let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-                    }
                     swap_chain
                 }
                 Some(Err(e)) => {
@@ -12055,16 +12191,33 @@ impl Host {
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
                 None => match crate::fsr::framegen::swap_chain(&factory, &self.queue, hwnd, &desc) {
-                    Some(swap_chain) => swap_chain,
-                    None => crate::streamline::present_hooked(
-                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                    ),
+                    Some(swap_chain) => {
+                        chain = crate::display::FRAMEGEN_CHAIN;
+                        swap_chain
+                    }
+                    None => {
+                        let plain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                        let made = crate::streamline::present_hooked(plain.clone());
+                        if made.as_raw() != plain.as_raw() {
+                            chain = crate::display::HOOKED_CHAIN;
+                        }
+                        made
+                    }
                 },
             };
+            // Alt+Enter is ours, and so is leaving full screen when the focus goes:
+            // DXGI doing it on the window's thread froze the title.
+            if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
+                let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            // A window of our own has no shape yet (the title's has: asked again, harmless).
+            if crate::display::wanted() != crate::display::WINDOWED {
+                crate::display::request(hwnd.0 as usize);
+            }
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -12076,9 +12229,47 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
-                menu: menu::Menu::new(),
+                menu: menu::Menu::new(hwnd.0 as usize),
+                chain,
+                switching: None,
+                seen_pending: 0,
+                was_full: false,
+                leave_failed: false,
+                resize_owed: false,
             })
         }
+    }
+}
+
+/// The swap chain for the thread that changes DXGI's full screen.
+struct SentChain(IDXGISwapChain3);
+// SAFETY: DXGI's objects are free-threaded, and the presenter leaves this one
+// alone until the thread has answered.
+unsafe impl Send for SentChain {}
+
+/// Makes the buffers again, as the flip model wants after a full-screen change.
+/// No back buffer may be held.
+fn resize_for_mode(p: &mut Presenter) {
+    let window = p.hwnd.0 as usize;
+    // SAFETY: our swap chain; every submission was waited for.
+    let resized = unsafe { p.swap_chain.ResizeBuffers(BUFFERS, p.width, p.height, p.format, DXGI_SWAP_CHAIN_FLAG(0)) };
+    crate::fsr::framegen::resized([p.width, p.height], p.format);
+    p.resize_owed = resized.is_err();
+    if let Err(e) = resized {
+        tracing::warn!(error = %e, "swap chain not resized for the display mode");
+        if p.was_full {
+            // Back out: the next present leaves exclusive and resizes.
+            crate::display::refuse(crate::display::DXGI_SAID_NO, window);
+        }
+        return;
+    }
+    let mut seen = windows::core::BOOL(0);
+    // SAFETY: as above.
+    let _ = unsafe { p.swap_chain.GetFullscreenState(Some(&mut seen), None) };
+    tracing::info!(exclusive = seen.as_bool(), "the swap chain's buffers were made again for the display mode");
+    // Windowed again, however it came to be: the window takes the style wanted.
+    if !p.was_full {
+        crate::display::request(window);
     }
 }
 
@@ -12628,6 +12819,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::display::handle_message(hwnd.0 as usize, message) {
+        return LRESULT(0);
+    }
+    if message == WM_NCDESTROY {
+        crate::display::gone(hwnd.0 as usize);
+    }
+    if message == WM_ACTIVATE {
+        crate::display::activation_changed();
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

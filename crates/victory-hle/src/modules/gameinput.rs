@@ -1319,6 +1319,9 @@ mod host {
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    // Alt+Enter changes the display mode: its Enter is not the title's.
+                    // SAFETY: a plain query.
+                    .filter(|&vk| vk != 0x0D || unsafe { GetAsyncKeyState(0x12) } >= 0)
                     .collect();
                 down.extend(held);
             }

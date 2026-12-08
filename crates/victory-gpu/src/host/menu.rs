@@ -4,7 +4,12 @@
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
 //! input module); a pad still works.
 //!
-//! The settings are read once at start, so a change is saved at once (as well as by the save
+//! A row marked LIVE applies in this run: frame generation (when made ready), the
+//! frame rate cap, the FPS counter, VSync, mouse capture, and the display mode
+//! (on Enter on its row or on closing the menu; Alt+Enter also switches between
+//! window and borderless). The rows marked RST are read once at start.
+//!
+//! A change is saved at once (as well as by the save
 //! lines) to the file
 //! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
 //! `victory-settings.txt` in the repository's folder and applies it at every
@@ -27,7 +32,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_MENU, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -51,6 +56,20 @@ const DLSS: &str = "VICTORY_MENU_DLSS";
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
 const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
 const RIM: u32 = 4;
+const DISPLAY: &str = "VICTORY_FULLSCREEN";
+const PANEL: &str = "VICTORY_PANEL";
+const FPS: &str = "VICTORY_MENU_FPS";
+const VSYNC: &str = "VICTORY_VSYNC";
+const CAPTURE: &str = "VICTORY_MOUSE_CAPTURE";
+/// The quality preset row: not a setting itself (never saved), it fills the ones in [`PRESET_KEYS`].
+const PRESET: &str = "VICTORY_MENU_PRESET";
+const PRESETS: [&str; 3] = ["quality", "balanced", "performance"];
+const PRESET_KEYS: [&str; 6] = [CONSOLE, "VICTORY_MENU_RT", X_RES, S_RES, "VICTORY_MENU_FSR", DLSS];
+/// The key thread's code for Alt+Enter (no virtual key has it).
+const ALT_ENTER: u16 = 0x100;
+/// The label's width and the longest value shown, so the mark after it always fits.
+const LABEL: usize = 26;
+const VALUE: usize = 20;
 const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -72,15 +91,18 @@ const ITEMS: &[Item] = &[
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     // In place of DLSS when not off: the launcher starts one upscaler.
-    Item { var: "VICTORY_MENU_FSR", label: "AMD FSR (IN PLACE OF DLSS)", values: &[("off", "OFF"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("native", "NATIVE (NO UPSCALING)")], live: false },
+    Item { var: "VICTORY_MENU_FSR", label: "AMD FSR (IN PLACE OF DLSS)", values: &[("off", "OFF"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("native", "NATIVE (NO UPSCALE)")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION",values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: true },
     // On unless "0" (the FPS counter, panel.rs). A file saved by the old menu may hold "1": still on, shown as "1"
     // until changed.
     Item { var: "VICTORY_PANEL", label: "FPS COUNTER (F3)", values: &[("", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_FULLSCREEN", label: "DISPLAY MODE", values: &[("", "WINDOWED"), ("1", "BORDERLESS FULL"), ("exclusive", "EXCLUSIVE FULL")], live: true },
+    Item { var: "VICTORY_VSYNC", label: "VSYNC", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    // Shown only with a presets file beside the settings file (`victory optimize --apply`).
+    Item { var: PRESET, label: "QUALITY PRESET", values: &[("", "PICK ONE"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     // With CONSOLE, the profile: the launcher sets the builder's switch and what goes with it.
     Item { var: "VICTORY_MENU_RT", label: "RAY TRACING", values: &[("off", "OFF (LIGHT ESTIMATE)"), ("on", "ON (SLOWER OUTDOORS)")], live: false },
@@ -143,8 +165,17 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
+            let mut script = scripted(&get("VICTORY_MENU_KEYS"));
+            let started = std::time::Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(10));
+                while let Some(&(at, vk)) = script.first()
+                    && started.elapsed() >= at
+                {
+                    script.remove(0);
+                    tracing::info!(vk, "settings menu: scripted key (VICTORY_MENU_KEYS)");
+                    keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                }
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
@@ -153,6 +184,9 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
+                        // SAFETY: a plain query.
+                        let alt = unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } < 0;
+                        let vk = if vk == VK_RETURN && alt { ALT_ENTER } else { vk };
                         keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
                     }
                     was[i] = down;
@@ -161,6 +195,32 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         });
         Mutex::new(Vec::new())
     })
+}
+
+/// `VICTORY_MENU_KEYS=<seconds>:<key>,...` (f1, up, down, left, right, enter, esc,
+/// altenter): the menu's keys, pressed that long after the first frame. For test runs.
+fn scripted(list: &str) -> Vec<(Duration, u16)> {
+    let mut out: Vec<(Duration, u16)> = list
+        .split(',')
+        .filter_map(|entry| {
+            let (at, key) = entry.trim().split_once(':')?;
+            let at = Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?;
+            let vk = match key.trim().to_ascii_lowercase().as_str() {
+                "f1" => VK_F1,
+                "up" => VK_UP,
+                "down" => VK_DOWN,
+                "left" => VK_LEFT,
+                "right" => VK_RIGHT,
+                "enter" => VK_RETURN,
+                "esc" => VK_ESCAPE,
+                "altenter" => ALT_ENTER,
+                _ => return None,
+            };
+            Some((at, vk))
+        })
+        .collect();
+    out.sort_by_key(|(at, _)| *at);
+    out
 }
 
 /// The box's size in pixels.
@@ -254,6 +314,42 @@ impl Buffers {
     }
 }
 
+/// `victory-presets.txt`: lines `<preset>.<KEY>=<value>`, and `suggested=<preset>`.
+#[derive(Default)]
+struct Presets {
+    lines: Vec<(&'static str, String, String)>,
+    suggested: String,
+}
+
+impl Presets {
+    fn parse(text: &str) -> Presets {
+        let mut out = Presets::default();
+        for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let (key, value) = (key.trim(), value.trim());
+            if key == "suggested" && PRESETS.contains(&value) {
+                value.clone_into(&mut out.suggested);
+            } else if let Some((preset, var)) = key.split_once('.')
+                && let Some(preset) = PRESETS.iter().find(|p| **p == preset)
+                // Only the six rows, and only values they list: anything else is ignored.
+                && PRESET_KEYS.contains(&var)
+                && ITEMS.iter().any(|i| i.var == var && index_of(i, value).is_some())
+            {
+                out.lines.push((preset, var.to_owned(), value.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn read() -> Presets {
+        let text = settings_file().and_then(|p| std::fs::read_to_string(p.with_file_name("victory-presets.txt")).ok());
+        Presets::parse(&text.unwrap_or_default())
+    }
+
+    fn has(&self, preset: &str) -> bool {
+        self.lines.iter().any(|l| l.0 == preset)
+    }
+}
+
 /// The menu of a presenter.
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
@@ -266,10 +362,13 @@ pub(super) struct Menu {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The presenting window.
+    window: usize,
+    presets: Presets,
 }
 
 impl Menu {
-    pub(super) fn new() -> Menu {
+    pub(super) fn new(window: usize) -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         let _ = keys();
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
@@ -277,7 +376,50 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, buffers: None, failed: false }
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, buffers: None, failed: false, window, presets: Presets::default() };
+        menu.refresh();
+        menu
+    }
+
+    /// What may have changed outside the menu (F3, Alt+Enter, a refusal), as it is now,
+    /// not to be saved for that.
+    fn refresh(&mut self) {
+        let panel = if super::panel::shown().load(Ordering::Relaxed) { "" } else { "0" };
+        let display = crate::display::value_of(crate::display::wanted());
+        for (var, now) in [(PANEL, panel), (DISPLAY, display)] {
+            if let Some(i) = ITEMS.iter().position(|x| x.var == var) {
+                // A file saved by the old menu may hold "1" for the counter: left as it is.
+                if var == PANEL && (self.values[i] == "0") == (now == "0") {
+                    continue;
+                }
+                self.values[i] = now.to_owned();
+                self.started[i] = now.to_owned();
+            }
+        }
+    }
+
+    /// The mark after a row: whether a change of it shows now.
+    fn mark(&self, item: &Item) -> &'static str {
+        match item.var {
+            FPS if !crate::frame::cap_live() => "FIXED",
+            CAPTURE if !crate::display::is_hooked(self.window) => "N/A",
+            VSYNC if crate::streamline::shown_per_frame() > 1 => "N/A",
+            _ if live(item) => "LIVE",
+            _ => "RST",
+        }
+    }
+
+    /// Gives the window the display mode chosen.
+    fn commit_display(&mut self) {
+        let mode = crate::display::mode_of(self.value(DISPLAY));
+        if mode != crate::display::wanted() {
+            crate::display::want(mode, self.window);
+        }
+    }
+
+    fn close(&mut self) {
+        self.commit_display();
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
     }
 
     fn open() -> bool {
@@ -292,7 +434,8 @@ impl Menu {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        let no_presets = self.presets.lines.is_empty();
+        ITEMS.get(row).is_some_and(|i| (i.var == PRESET && no_presets) || if series_s { i.var == X_RES } else { i.var == S_RES })
     }
 
     /// The rows shown, settings then actions.
@@ -325,8 +468,9 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let star = if *value != self.started[row] { "*" } else { "" };
+                let shown: String = shown.chars().take(VALUE).collect();
+                format!("{cursor} {:<LABEL$} < {shown} > {}{star}", item.label, self.mark(item))
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
@@ -336,22 +480,53 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.push(if self.note.is_empty() { "LIVE: APPLIES NOW.  RST: AT THE NEXT START".to_owned() } else { self.note.clone() });
         out
     }
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
+        if item.var == PRESET {
+            self.pick_preset(i, step);
+            return;
+        }
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
-        if live(item) {
+        // The display mode waits for Enter or the menu closing: no mode change per press.
+        if live(item) && item.var != DISPLAY {
             self.apply_live(i);
         }
         self.note.clear();
         self.match_series_s(item.var);
+    }
+
+    /// The next preset the file has, and its values set as if changed by hand.
+    fn pick_preset(&mut self, i: usize, step: isize) {
+        let there: Vec<&str> = PRESETS.into_iter().filter(|p| self.presets.has(p)).collect();
+        let n = there.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let next = match there.iter().position(|p| *p == self.values[i]) {
+            Some(now) => (now as isize + step).rem_euclid(n),
+            None if step > 0 => 0,
+            None => n - 1,
+        };
+        let preset = there[next as usize];
+        preset.clone_into(&mut self.values[i]);
+        for (_, var, value) in self.presets.lines.iter().filter(|l| l.0 == preset) {
+            if let Some(j) = ITEMS.iter().position(|x| x.var == var) {
+                value.clone_into(&mut self.values[j]);
+            }
+        }
+        self.match_series_s(DLSS);
+        self.note = match self.presets.suggested.as_str() {
+            "" => String::new(),
+            s => format!("SUGGESTED FOR THIS PC: {}. RESTART TO APPLY", s.to_ascii_uppercase()),
+        };
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -392,6 +567,10 @@ impl Menu {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_PANEL" => super::panel::shown().store(value != "0", Ordering::Relaxed),
+            FPS => crate::frame::set_cap(value.parse().unwrap_or(0)),
+            VSYNC => crate::display::vsync().store(value == "1", Ordering::Relaxed),
+            // The window's thread takes or lets go of the cursor.
+            CAPTURE => crate::display::request(self.window),
             _ => {}
         }
     }
@@ -412,7 +591,7 @@ impl Menu {
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
+            if item.var == PRESET || self.values[i] == self.started[i] {
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
@@ -445,7 +624,7 @@ impl Menu {
     }
 
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
@@ -490,22 +669,67 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
-        }
-    }
-
-    /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
-        if pressed.is_empty() {
+        let mark = self.mark(&ITEMS[i]);
+        let said = self.note.clone();
+        if !self.save() {
             return;
         }
+        // The preset's own line stays.
+        if ITEMS[i].var == PRESET && !said.is_empty() {
+            self.note = said;
+            return;
+        }
+        let note = match mark {
+            "LIVE" if ITEMS[i].var == DISPLAY => "SAVED. ENTER OR CLOSE SWITCHES",
+            "LIVE" => "SAVED. ON NOW",
+            "FIXED" => "SAVED. FIXED BY THE INTERVAL SWITCH FOR NOW",
+            "N/A" if ITEMS[i].var == VSYNC => "SAVED. VSYNC IS OFF WHILE FRAME GENERATION IS ON",
+            "N/A" => "SAVED. MOUSE CAPTURE NEEDS A TITLE WINDOW",
+            _ => return,
+        };
+        self.note = note.to_owned();
+    }
+
+    /// A frame was presented: the keys pressed since the last one. True: restart now
+    /// (the presenter leaves exclusive full screen first, then calls [`Self::restart`]).
+    pub(super) fn frame(&mut self) -> bool {
+        if let Some(why) = crate::display::take_refusal() {
+            if let Some(i) = ITEMS.iter().position(|x| x.var == DISPLAY) {
+                crate::display::value_of(crate::display::BORDERLESS).clone_into(&mut self.values[i]);
+                self.save();
+            }
+            self.note = why.to_owned();
+            self.changed = true;
+        }
+        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        if pressed.is_empty() {
+            return false;
+        }
+        let display = ITEMS.iter().position(|i| i.var == DISPLAY);
+        let mut restart = false;
         for vk in pressed {
             let open = Self::open();
+            if vk == ALT_ENTER {
+                use crate::display::{BORDERLESS, WINDOWED, wanted, want};
+                want(if wanted() == WINDOWED { BORDERLESS } else { WINDOWED }, self.window);
+                if let Some(i) = display {
+                    crate::display::value_of(wanted()).clone_into(&mut self.values[i]);
+                    self.save();
+                }
+                self.changed = true;
+                continue;
+            }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
-                self.note.clear();
+                if open {
+                    // Cleared on closing only: a refusal that came while closed is read on opening.
+                    self.note.clear();
+                    self.close();
+                } else if vk == VK_F1 {
+                    self.refresh();
+                    // Read on opening only: nothing is read from disk at the start.
+                    self.presets = Presets::read();
+                    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                }
                 self.changed = true;
                 continue;
             }
@@ -517,23 +741,24 @@ impl Menu {
                 VK_DOWN => self.at = self.step(1),
                 VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+                VK_RETURN if Some(self.at) == display => {
+                    self.commit_display();
+                    self.note.clear();
+                }
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
-                        if self.save() {
-                            self.restart();
-                        }
-                    }
+                    0 => restart = self.save(),
                     1 => {
                         self.save();
                     }
                     2 => self.reset(),
-                    _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
+                    _ => self.close(),
                 },
                 _ => {}
             }
             self.changed = true;
         }
+        restart
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -607,7 +832,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -624,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -639,7 +864,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, rt, x, s, dlss) = (at(CONSOLE), at("VICTORY_MENU_RT"), at(X_RES), at(S_RES), at(DLSS));
@@ -673,8 +898,53 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_never_cut_off() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        menu.started = menu.values.clone();
+        for (i, item) in ITEMS.iter().enumerate() {
+            let long = "X".repeat(80);
+            for value in item.values.iter().map(|(v, _)| *v).chain([long.as_str()]) {
+                menu.at = i;
+                value.clone_into(&mut menu.values[i]);
+                if item.var == S_RES {
+                    let console = ITEMS.iter().position(|x| x.var == CONSOLE).expect("in the menu");
+                    "series-s".clone_into(&mut menu.values[console]);
+                }
+                // Changed from the start: the widest mark.
+                let Some(line) = menu.lines().into_iter().find(|l| l.starts_with('>')) else { continue };
+                let tail = format!("> {}{}", menu.mark(item), if value == menu.started[i] { "" } else { "*" });
+                assert!(line.ends_with(&tail), "{line}");
+            }
+            menu.values[i].clear();
+        }
+    }
+
+    #[test]
+    fn the_scripted_keys_are_read_in_time_order() {
+        let keys = scripted("5:enter, 2:F1,x:up,3:nothing,4:altenter");
+        assert_eq!(keys.iter().map(|k| k.1).collect::<Vec<_>>(), [VK_F1, ALT_ENTER, VK_RETURN]);
+    }
+
+    #[test]
+    fn a_preset_fills_only_the_listed_rows_and_values() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        menu.started = menu.values.clone();
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        assert!(!menu.rows().contains(&at(PRESET)), "hidden without a file");
+        menu.presets = Presets::parse(
+            "balanced.VICTORY_MENU_FSR=balanced\nbalanced.VICTORY_MENU_RT=maybe\nbalanced.VICTORY_RELAY=0\nsuggested=balanced\nultra.VICTORY_MENU_RT=on\n",
+        );
+        assert!(menu.rows().contains(&at(PRESET)));
+        menu.change(at(PRESET), 1);
+        assert_eq!(menu.values[at(PRESET)], "balanced", "the only one in the file");
+        assert_eq!(menu.values[at("VICTORY_MENU_FSR")], "balanced");
+        assert_eq!((menu.values[at("VICTORY_MENU_RT")].as_str(), menu.values[at("VICTORY_RELAY")].as_str()), ("", ""));
+        assert!(menu.note.len() <= COLUMNS as usize && menu.note.contains("BALANCED"), "{}", menu.note);
+    }
+
+    #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
