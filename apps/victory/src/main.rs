@@ -180,6 +180,10 @@ enum Command {
     /// (docs/optimize.md). Without --apply it only prints.
     #[cfg(windows)]
     Optimize(optimize::Optimize),
+    /// Print the F1 menu's settings, one per line: the variable, its name and its values with their names,
+    /// split by tabs (the launcher's Settings page reads it).
+    #[cfg(windows)]
+    MenuItems,
     /// Show the resolved configuration and check it.
     Config,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
@@ -261,6 +265,11 @@ fn main() -> Result<()> {
     if let Command::Optimize(options) = &cli.command {
         return optimize::run(options);
     }
+    #[cfg(windows)]
+    if let Command::MenuItems = &cli.command {
+        print!("{}", victory_gpu::menu_items());
+        return Ok(());
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -324,6 +333,8 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         #[cfg(windows)]
         Command::Optimize(_) => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::MenuItems => unreachable!("handled above"),
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {

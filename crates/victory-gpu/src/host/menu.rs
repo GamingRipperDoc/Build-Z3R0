@@ -128,6 +128,26 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
 ];
+
+/// The settings for the launcher's Settings page (`victory menu-items`): a line each, the variable, its name
+/// and its values with their names, split by tabs (an empty value: not set).
+pub fn listing() -> String {
+    let mut out = String::new();
+    for item in ITEMS {
+        out.push_str(item.var);
+        out.push('\t');
+        out.push_str(item.label);
+        for (value, text) in item.values {
+            out.push('\t');
+            out.push_str(value);
+            out.push('\t');
+            out.push_str(text);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
@@ -1030,5 +1050,25 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn listing_has_every_item_in_whole_pairs() {
+        let text = listing();
+        assert_eq!(text.lines().count(), ITEMS.len());
+        for (line, item) in text.lines().zip(ITEMS) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!((fields[0], fields[1]), (item.var, item.label));
+            assert_eq!(fields.len(), 2 + 2 * item.values.len(), "{line}");
+        }
+    }
+
+    #[test]
+    fn launcher_presets_fill_the_menus_rows() {
+        // The launcher's Settings page fills a preset's rows by its own list: it has to be this one.
+        let launcher = include_str!("../../../../scripts/launcher.ps1");
+        let line = launcher.lines().find(|l| l.starts_with("$presetKeys = ")).expect("no $presetKeys line in scripts/launcher.ps1");
+        let keys: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(keys, PRESET_KEYS);
     }
 }
