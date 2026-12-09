@@ -385,6 +385,9 @@ function Install-Files($new, [string[]]$oldList, [string]$zipFile, [string]$work
             [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
         }
     } finally { $z.Dispose() }
+    # Again, right before the first change: a launcher may have been opened during the download, the question or the
+    # unpacking. shortcut: a launcher opened while the files are copied is not stopped; a lock the launcher checks would.
+    Wait-NotRunning
     New-Item -ItemType Directory -Force $Dir | Out-Null
     # From here the list names every file this run may write, so a run cut short is finished by the next one.
     Write-Atomic (Join-Path $Dir 'release-files.txt') (Join-Lines $union)
@@ -455,9 +458,6 @@ function Install-Release {
                 $new = Read-Zip $zipFile
                 if ($new.Version -ne $want) { throw "The zip changed while the installer was working: nothing was changed." }
             }
-            # Again, right before the first change: a launcher may have been opened during the download or question.
-            # shortcut: a launcher opened while the files are copied is not stopped; a lock the launcher checks would.
-            Wait-NotRunning
             Say "Installing Build Z3R0 $($new.Version) into $Dir ..."
             Install-Files $new $oldList $zipFile $work
         } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
