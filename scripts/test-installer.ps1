@@ -354,30 +354,36 @@ class StandIn {
     Stop-Started
 
     # A launcher opened after the first check, while the installer waits at its question: the check made again right
-    # before the first change stops it. The stand-in starts 3 s after the run takes the folder's lock (just before
-    # its first check). The lock still held 25 s later shows that check passed: a refused run lets the lock go at
-    # once (after its 15 s wait), then waits only at its closing "Press Enter".
+    # before the first change stops it. A stand-in runs before the installer starts, so its first check sees it and
+    # says "Waiting for"; it is closed 6 s after the run takes the folder's lock, that check passes, and 6 s later a new
+    # one starts and the question is answered. Only the check made again can say "Waiting for" a second time (the
+    # question itself prints nothing when the input is redirected). shortcut: timed, so a slow PC can make it fail
+    # (one "Waiting for"), never pass without that check.
     $lockName = 'Local\BuildZ3R0-' + (-join ([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($inst.ToLowerInvariant())) | ForEach-Object { $_.ToString('x2') }))
+    $standIn = { $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru)) }
+    $places = { "$(Get-Snapshot $menuDir)|$(Get-Snapshot $deskDir)|$(Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue | Out-String)" }
     $asked = @(
         @{ What = 'install over it (unpacked, then checked again)'; Arguments = @('-Zip', $v100, '-Dir', $inst); Answers = @('y') }
         @{ What = 'uninstall'; Arguments = @('uninstall', '-Dir', $inst); Answers = @('y', 'n') }
     )
     foreach ($a in $asked) {
-        $before = Get-Snapshot $inst
+        $before = Get-Snapshot $inst; $placesBefore = & $places
         $all = @($a.Arguments) + @('-StartMenu', $menuDir, '-Desktop', $deskDir, '-UninstallKey', $key)
+        & $standIn
         $s = Start-Program $cmdExe ('/c ""{0}" {1}"' -f $installerCmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' '))
         $m = $null; $until = [DateTime]::Now.AddSeconds(60)
         while (-not [Threading.Mutex]::TryOpenExisting($lockName, [ref]$m) -and -not $s.P.HasExited -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 100 }
         if ($m) { $m.Dispose() }
-        Start-Sleep -Seconds 3
-        $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru))
-        Start-Sleep -Seconds 25
-        $m = $null; $waited = [Threading.Mutex]::TryOpenExisting($lockName, [ref]$m); if ($m) { $m.Dispose() }
+        Start-Sleep -Seconds 6
+        Stop-Started
+        Start-Sleep -Seconds 6
+        & $standIn
         foreach ($answer in $a.Answers) { $s.P.StandardInput.WriteLine($answer) }
         $s.P.StandardInput.Close()
         $r = Wait-Program $s
         Stop-Started
-        Check "$($a.What) with a launcher opened at its question" "$waited $($r.Code -ne 0) $($r.All -match 'the launcher') $((Get-Snapshot $inst) -eq $before) $(Test-Path -LiteralPath $key) $(Test-Path "$menuDir\Build Z3R0.lnk") $(Test-Path "$deskDir\Build Z3R0.lnk")" 'True True True True True True True'
+        $waits = [regex]::Matches($r.All, 'Waiting for').Count
+        Check "$($a.What) with a launcher opened at its question" "$waits $($r.Code -ne 0) $($r.All -match 'the launcher') $((Get-Snapshot $inst) -eq $before) $((& $places) -eq $placesBefore)" "2 True True True True$(if ($waits -ne 2) { " $($r.All)" })"
     }
 
     # Uninstall by the install's own copy (as Apps and features does), keeping the settings.
