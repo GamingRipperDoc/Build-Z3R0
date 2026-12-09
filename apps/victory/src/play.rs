@@ -218,9 +218,10 @@ pub(crate) fn fsr_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| d.join(LOADER).is_file() && d.join(UPSCALER).is_file())
 }
 
-/// The lines `NAME=value` of the menu's file.
+/// The lines `NAME=value` of the menu's file (a UTF-8 byte order mark is left out).
 pub(crate) fn parse_menu(text: &str) -> Vec<(String, String)> {
-    text.lines()
+    text.trim_start_matches('\u{feff}')
+        .lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .filter(|(k, _)| {
@@ -606,6 +607,11 @@ mod tests {
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(s.get("VICTORY_MENU_DLSS").map(String::as_str), Some("off"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_keeps_the_first_setting() {
+        assert_eq!(parse_menu("\u{feff}VICTORY_MENU_RT=off\r\n"), [("VICTORY_MENU_RT".to_owned(), "off".to_owned())]);
     }
 
     #[test]
