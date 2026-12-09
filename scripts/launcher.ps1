@@ -8,13 +8,20 @@
 #
 #   scripts\launcher.ps1                  the window
 #   scripts\launcher.ps1 -Check           what it found, as text, and no window (for a bug report; no paths in it)
-#   scripts\launcher.ps1 -Picture x.png   the window drawn into a picture and closed (a test aid)
+#   scripts\launcher.ps1 -Picture x.png   the window drawn into a picture and closed (a test aid); -Page settings
+#                                         draws the Settings page, -Page notes the update's notes (with -Offer,
+#                                         a line as Install-BuildZ3R0.cmd check prints it, standing in for the check)
+#
+# In an install made by Install-BuildZ3R0.cmd (README, "Install") nothing is built: it shows the version, and at
+# each start it asks the installer, in the background, whether a newer one is out.
 #
 # What it remembers (the folder of your copy, the choices) is in %LOCALAPPDATA%\victory\launcher.json, outside
 # the repository. ASCII only: Windows PowerShell 5.1 reads a script without a byte-order mark as ANSI.
 param(
     [switch]$Check,
     [string]$Picture,
+    [ValidateSet('main', 'settings', 'notes')][string]$Page = 'main',
+    [string]$Offer,
     # Used by the window itself: the work one of its buttons starts, in a console window of its own.
     [string]$Job
 )
@@ -26,6 +33,13 @@ $stateFile = Join-Path $stateDir 'launcher.json'
 $preloadFile = Join-Path $stateDir 'launcher-preloaded.json'
 $program = Join-Path $repo 'target\release\victory.exe'
 $runtime = Join-Path $repo 'target\release\D3D12\D3D12Core.dll'
+# An install made by Install-BuildZ3R0.cmd (a git checkout has neither file): it holds no sources to build.
+$isInstall = [IO.File]::Exists((Join-Path $repo 'release-files.txt'))
+$installVersion = $null
+# (The installer writes version.txt last: an install without a version that reads is not whole.)
+if ($isInstall) { try { $installVersion = [version]([IO.File]::ReadAllText((Join-Path $repo 'version.txt')).Trim() -replace '^v', '') } catch { } }
+$installer = Join-Path $repo 'Install-BuildZ3R0.cmd'
+. (Join-Path $PSScriptRoot 'settings-file.ps1')
 
 # cargo, also where a Rust installed a minute ago has put it (this window's PATH is from before).
 function Find-Cargo {
@@ -268,7 +282,10 @@ function Get-Needs([string]$gameDir, $system, $card) {
     } else { @{ state = 'missing'; text = "Not found: pick the folder that holds $exeName." } }
 
     $cargo = [bool](Find-Cargo)
-    if (Test-Path -LiteralPath $program) {
+    $repair = 'Missing from the install: run Install-BuildZ3R0.cmd again to repair it.'
+    if ($isInstall) {
+        $needs.program = if ($installVersion -and (Test-Path -LiteralPath $program)) { @{ state = 'ok'; text = "Installed: version $installVersion." } } else { @{ state = 'missing'; text = $repair } }
+    } elseif (Test-Path -LiteralPath $program) {
         $needs.program = @{ state = 'ok'; text = ('Built on {0:yyyy-MM-dd HH:mm}.' -f (Get-Item -LiteralPath $program).LastWriteTime) }
         if ($cargo) { $needs.program.button = 'Build again'; $needs.program.work = 'build' }
     } elseif (-not $cargo) {
@@ -280,6 +297,8 @@ function Get-Needs([string]$gameDir, $system, $card) {
     }
 
     $needs.runtime = if (Test-Path -LiteralPath $runtime) { @{ state = 'ok'; text = "Microsoft's runtime is beside the program." } }
+    # (The installed program is built to load it, on Windows 11 too.)
+    elseif ($isInstall) { @{ state = 'missing'; text = $repair } }
     elseif ($system.Windows -eq 'Windows 11') { @{ state = 'ok'; text = 'Not needed on Windows 11.' } }
     elseif ($cargo) { @{ state = 'missing'; text = "Windows 10 needs Microsoft's newer runtime. Fetches it and builds again."; button = 'Get it'; work = 'build' } }
     else { @{ state = 'missing'; text = "Windows 10 needs Microsoft's newer runtime; fetching it needs Rust."; button = 'Get Rust'; link = 'https://rustup.rs' } }
@@ -326,11 +345,11 @@ function Get-Advice($system, $card) {
 
 # The choices as one word, to tell whether the caches were preloaded for them.
 # (What a choice does not change is left out of it: the picture size on Series S, frame generation without an
-# upscaler that makes it.)
+# upscaler that makes it. An install's version is in it: another release asks for a preload again.)
 function Get-ChoiceWord($c) {
     $size = if ($c.console -eq 'series-x') { $c.res } else { '-' }
     $frames = if ($c.upscaling -eq 'own') { 0 } else { [int]$c.frameGen }
-    "$($c.console)|rt=$([bool]$c.rayTracing)|$size|$($c.upscaling)|fg=$frames|um=$([bool]$c.unifiedMemory)"
+    "$($c.console)|rt=$([bool]$c.rayTracing)|$size|$($c.upscaling)|fg=$frames|um=$([bool]$c.unifiedMemory)$(if ($isInstall) { "|v=$installVersion" })"
 }
 
 # The options of scripts\play-foxhound.ps1 for the choices.
@@ -363,14 +382,15 @@ $menuOurs = 'VICTORY_MENU_CONSOLE', 'VICTORY_MENU_RT', 'VICTORY_MENU_RES', 'VICT
 function Get-MenuSaved {
     $saved = [ordered]@{}
     if (Test-Path -LiteralPath $menuFile) {
-        foreach ($l in Get-Content -LiteralPath $menuFile) { if ($l -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $saved[$Matches[1]] = $Matches[2].Trim() } }
+        foreach ($l in Get-Content -LiteralPath $menuFile -Encoding UTF8) { if ($l -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $saved[$Matches[1]] = $Matches[2].Trim() } }
     }
     $saved
 }
 
-# The choices with the menu's over them, as scripts\play-foxhound.ps1 reads the file.
-function Add-MenuChoices($c) {
-    $m = Get-MenuSaved
+# The choices with the menu's over them, as scripts\play-foxhound.ps1 reads the file (or with the lines of $m:
+# what the Settings page saved).
+function Add-MenuChoices($c, $m) {
+    if ($null -eq $m) { $m = Get-MenuSaved }
     if ($m['VICTORY_MENU_CONSOLE'] -in 'series-x', 'series-s') { $c.console = $m['VICTORY_MENU_CONSOLE'] }
     if ($m.Contains('VICTORY_MENU_RT')) { $c.rayTracing = $m['VICTORY_MENU_RT'] -eq 'on' }
     elseif ($m.Contains('VICTORY_BVH_BUILDER')) { $c.rayTracing = $m['VICTORY_BVH_BUILDER'] -eq '1' }
@@ -389,7 +409,8 @@ function Add-MenuChoices($c) {
 # Before a start: the file without the lines for what this window chooses (the file goes when nothing else is in it).
 function Clear-MenuChoices {
     if (-not (Test-Path -LiteralPath $menuFile)) { return }
-    $lines = @(Get-Content -LiteralPath $menuFile)
+    # (The menu writes UTF-8; Windows PowerShell would read it as ANSI, and write a value outside ASCII back wrong.)
+    $lines = @(Get-Content -LiteralPath $menuFile -Encoding UTF8)
     $kept = @($lines | Where-Object { -not ($_ -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=' -and $menuOurs -contains $Matches[1]) })
     if ($kept.Count -eq $lines.Count) { return }
     if (@($kept | Where-Object { $_ -match '^\s*VICTORY_' }).Count) { [IO.File]::WriteAllLines($menuFile, [string[]]$kept, (New-Object Text.UTF8Encoding($false))) }
@@ -423,6 +444,7 @@ $choice.frameGen = if ($choice.frameGen -is [bool]) { if ($choice.frameGen) { 2 
 Add-MenuChoices $choice
 
 if ($Check) {
+    "Install        : $(if ($installVersion) { "version $installVersion" } elseif ($isInstall) { 'not whole (no version.txt that reads)' } else { 'none (a git checkout)' })"
     "Windows        : $($system.Windows) $($system.Detail)"
     "Processor      : $($system.Processor) ($($system.Threads) threads)"
     "Memory         : $($system.MemoryGB) GB"
@@ -457,7 +479,7 @@ $amber = [Drawing.Color]::FromArgb(150, 95, 0)
 $grey = [Drawing.Color]::FromArgb(95, 95, 95)
 
 $form = New-Object Windows.Forms.Form
-$form.Text = $caption
+$form.Text = if ($isInstall) { "$caption $installVersion" } else { $caption }
 $form.Font = $font
 $form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
@@ -506,6 +528,13 @@ $head = Add-Label $form 'Build Z3R0' 14 10 400 30
 $head.Font = New-Object Drawing.Font('Segoe UI', 15, [Drawing.FontStyle]::Bold)
 $sub = Add-Label $form 'Runs your own copy of the title. This holds no game files.' 16 40 600
 $sub.ForeColor = $grey
+# A newer release (an install only, top right): what the update check found.
+$update = New-Object Windows.Forms.LinkLabel
+$update.Location = New-Object Drawing.Point(488, 14); $update.Size = New-Object Drawing.Size(300, 20)
+$update.TextAlign = 'MiddleRight'; $update.Visible = $false
+$form.Controls.Add($update)
+$checkNote = Add-Label $form '' 488 14 300
+$checkNote.TextAlign = 'MiddleRight'; $checkNote.ForeColor = $grey; $checkNote.Visible = $false
 
 # This PC (as tall as its notes need; what is under it follows, by $top)
 $pc = Add-Group 'This PC' 66 150
@@ -592,7 +621,7 @@ $play.Font = $preload.Font
 $logs = Add-Button $form 'Logs' 596 $top 92 24
 $help = Add-Button $form 'Help' 696 $top 92 24
 $again = Add-Button $form 'Look again' 596 ($top + 28) 92 24
-$auto = Add-Button $form 'Auto settings' 696 ($top + 28) 92 24
+$settingsButton = Add-Button $form 'Settings' 696 ($top + 28) 92 24
 $status = Add-Label $form '' 14 ($top + 62) 772 52
 $status.AutoEllipsis = $false
 $form.ClientSize = New-Object Drawing.Size(800, ($top + 122))
@@ -609,6 +638,7 @@ $tips.SetToolTip($preload, "Translates every shader of your copy and makes the p
 $tips.SetToolTip($logs, 'Opens the folder with the log of every start.')
 $tips.SetToolTip($help, 'Opens the README on GitHub.')
 $tips.SetToolTip($again, 'Checks the files again.')
+$tips.SetToolTip($settingsButton, "The in-game F1 menu's settings, and Auto settings (the program has to be there).")
 
 $work = $null       # the console window of the button pressed last, while it runs
 $workName = ''
@@ -627,9 +657,10 @@ function Set-Picked($combo, [string]$word) {
 }
 # What the F1 menu saved since the window opened (a game was played from it) is what the window shows from
 # then on: otherwise the next start would go with the window's older choices and take the menu's away.
-function Read-Menu {
+# (With a map, only its lines: the rows the Settings page saved.)
+function Read-Menu($map) {
     $c = Get-Choices
-    Add-MenuChoices $c
+    Add-MenuChoices $c $map
     Set-Picked $console $c.console; Set-Picked $res $c.res; Set-Picked $up $c.upscaling
     Set-Picked $fps "$($c.fps)"; Set-Picked $frameGen "$([int]$c.frameGen)"
     $rayTracing.Checked = [bool]$c.rayTracing; $unified.Checked = [bool]$c.unifiedMemory
@@ -672,14 +703,15 @@ function Update-Window {
     $forget.Visible = [bool]$others.Count
 
     # What stands in the way of a start, and what to say at the bottom.
-    $built = Test-Path -LiteralPath $program
-    $ready = $script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
+    $built = $script:needs.program.state -eq 'ok'
+    $ready =$script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
     $preload.Enabled = $ready -and -not $busy
     $play.Enabled = $ready -and -not $busy
-    $auto.Enabled = $built -and -not $busy
+    $settingsButton.Enabled = $built -and -not $busy
     $say = @()
     if ($busy) { $say += "$($script:workName): running in its own window. This window waits for it." }
     elseif ($script:needs.game.state -ne 'ok') { $say += 'First: show where your copy of the title is (Browse or Search).' }
+    elseif ($isInstall -and -not ($built -and $script:needs.runtime.state -eq 'ok')) { $say += 'The install is not whole: run Install-BuildZ3R0.cmd again to repair it (your settings stay).' }
     elseif (-not $built) { $say += "Next: the program has to be built ($($script:needs.program.button))." }
     elseif ($script:needs.runtime.state -ne 'ok') { $say += "Next: Microsoft's Direct3D runtime ($($script:needs.runtime.button))." }
     else {
@@ -711,6 +743,259 @@ function Start-Work([string]$kind, [string]$title, $options) {
         [void][Windows.Forms.MessageBox]::Show("Could not start it: $_", $caption)
     }
     Update-Window
+}
+
+# A window drawn into a picture and closed (-Picture).
+function Save-Picture($f, [string]$path) {
+    $f.StartPosition = 'Manual'
+    $f.Location = New-Object Drawing.Point(-5000, -5000)
+    $f.ShowInTaskbar = $false
+    $f.Show(); $f.Refresh()
+    $image = New-Object Drawing.Bitmap($f.Width, $f.Height)
+    $f.DrawToBitmap($image, (New-Object Drawing.Rectangle(0, 0, $f.Width, $f.Height)))
+    $image.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+    $image.Dispose(); $f.Close()
+}
+
+# --- The Settings page ------------------------------------------------------------------------------------------
+# The F1 menu's own settings, as the program lists them (victory menu-items), and Auto settings. The rows this
+# window owns open with its choices; the others with the file's value, or (play default) when the file has no
+# line for them. Save writes the rows changed on the page to victory-settings.txt as the F1 menu saves them (an
+# owned row too, so that start-up and Look again show it) and puts the owned ones on this window's controls.
+# The rows a quality preset fills: the F1 menu's PRESET_KEYS (a test in menu.rs holds this line equal to it).
+$presetKeys = 'VICTORY_MENU_CONSOLE', 'VICTORY_MENU_RT', 'VICTORY_MENU_RES', 'VICTORY_MENU_S_RES', 'VICTORY_MENU_FSR', 'VICTORY_MENU_DLSS'
+$presetNames = 'quality', 'balanced', 'performance'
+$playDefault = '(play default)'
+$settingsPage = $null   # the open page: its window, its rows (variable -> drop-down) and their values when it opened
+
+function Get-MenuItems {
+    $lines = @(& $program menu-items)
+    if ($LASTEXITCODE -ne 0 -or -not $lines.Count) { throw 'the program did not list them (victory menu-items).' }
+    foreach ($l in $lines) {
+        $f = "$l".Split("`t")
+        if ($f.Count -lt 4 -or $f.Count % 2) { continue }
+        $pairs = @()
+        for ($i = 2; $i -lt $f.Count; $i += 2) { $pairs += , @($f[$i], $f[$i + 1]) }
+        [pscustomobject]@{ Var = $f[0]; Label = $f[1]; Pairs = $pairs }
+    }
+}
+
+# victory-presets.txt (Auto settings writes it) read as the F1 menu reads it: lines <preset>.<variable>=<value>
+# for its six rows and values they list (anything else is left out), and suggested=<preset>.
+function Read-Presets($items) {
+    $out = @{ sets = [ordered]@{}; suggested = '' }
+    $file = Join-Path $repo 'victory-presets.txt'
+    if (-not [IO.File]::Exists($file)) { return $out }
+    foreach ($l in [IO.File]::ReadAllLines($file)) {
+        $at = $l.IndexOf('=')
+        if ($at -lt 0) { continue }
+        $key = $l.Substring(0, $at).Trim(); $value = $l.Substring($at + 1).Trim()
+        if ($key -ceq 'suggested') { if ($presetNames -ccontains $value) { $out.suggested = $value }; continue }
+        $dot = $key.IndexOf('.')
+        if ($dot -lt 0) { continue }
+        $preset = $key.Substring(0, $dot); $var = $key.Substring($dot + 1)
+        $item = @($items | Where-Object { $_.Var -ceq $var })[0]
+        if ($presetNames -cnotcontains $preset -or $presetKeys -cnotcontains $var -or -not $item -or -not @($item.Pairs | Where-Object { $_[0] -ceq $value }).Count) { continue }
+        if (-not $out.sets.Contains($preset)) { $out.sets[$preset] = [ordered]@{} }
+        $out.sets[$preset][$var] = $value
+    }
+    $out
+}
+
+# A change on the page: a preset fills its rows; DLSS and FSR exclude each other (after a preset FSR wins, as at
+# start-up); the Series X picture is for Series X.
+function Update-Page($changed) {
+    $p = $script:settingsPage
+    if ($p.quiet) { return }
+    $p.quiet = $true
+    try {
+        $rows = $p.rows
+        $var = if ($changed) { $changed.Name } else { '' }
+        if ($var -eq 'VICTORY_MENU_PRESET' -and (Get-Picked $changed)) {
+            foreach ($e in $p.presets.sets[(Get-Picked $changed)].GetEnumerator()) { if ($rows.Contains($e.Key)) { Set-Picked $rows[$e.Key] $e.Value } }
+            if ($rows.Contains('VICTORY_MENU_FSR') -and $rows.Contains('VICTORY_MENU_DLSS') -and (Get-Picked $rows['VICTORY_MENU_FSR']) -ne 'off') { Set-Picked $rows['VICTORY_MENU_DLSS'] 'off' }
+        } elseif ($var -in 'VICTORY_MENU_DLSS', 'VICTORY_MENU_FSR' -and (Get-Picked $changed) -ne 'off') {
+            $other = if ($var -eq 'VICTORY_MENU_DLSS') { 'VICTORY_MENU_FSR' } else { 'VICTORY_MENU_DLSS' }
+            if ($rows.Contains($other)) { Set-Picked $rows[$other] 'off' }
+        }
+        if ($rows.Contains('VICTORY_MENU_RES') -and $rows.Contains('VICTORY_MENU_CONSOLE')) { $rows['VICTORY_MENU_RES'].Enabled = (Get-Picked $rows['VICTORY_MENU_CONSOLE']) -ne 'series-s' }
+    } finally { $p.quiet = $false }
+}
+
+# Writes the rows changed since the page opened (true), or says why the file was not written (false).
+function Save-Page {
+    $p = $script:settingsPage
+    $changed = [ordered]@{}
+    foreach ($var in @($p.rows.Keys)) {
+        if ($var -eq 'VICTORY_MENU_PRESET') { continue }   # (the menu never saves it either)
+        $now = Get-Picked $p.rows[$var]
+        if ($now -cne $p.start[$var]) { $changed[$var] = if ($now -eq $playDefault) { $null } else { $now } }
+    }
+    # The upscalers are saved as a pair: the file may still hold the other one, and FSR goes over DLSS at a start.
+    $pair = 'VICTORY_MENU_DLSS', 'VICTORY_MENU_FSR'
+    if (@($pair | Where-Object { $changed.Contains($_) }).Count) {
+        foreach ($k in $pair) { if ($p.rows.Contains($k) -and -not $changed.Contains($k)) { $changed[$k] = Get-Picked $p.rows[$k] } }
+    }
+    if (-not $changed.Count) { return $true }
+    try { Write-SettingsFile $menuFile $changed }
+    catch { [void][Windows.Forms.MessageBox]::Show("The settings were not saved: $($_.Exception.Message)", $caption); return $false }
+    $mine = [ordered]@{}
+    foreach ($k in $changed.Keys) { if ($p.owned.ContainsKey($k)) { $mine[$k] = $changed[$k] } }
+    if ($mine.Count) { Read-Menu $mine }
+    Update-Window
+    $true
+}
+
+function Show-Settings([string]$picture) {
+    try { $items = @(Get-MenuItems); $saved = Read-SettingsFile $menuFile }
+    catch {
+        if ($picture) { throw }
+        [void][Windows.Forms.MessageBox]::Show("The Settings page could not open: $($_.Exception.Message)", $caption)
+        return
+    }
+    $fileValue = @{}
+    foreach ($s in $saved) { $fileValue[$s.Key] = $s.Value }
+    $c = Get-Choices
+    $owned = @{
+        VICTORY_MENU_CONSOLE = $c.console; VICTORY_MENU_RES = $c.res
+        VICTORY_MENU_RT = $(if ($c.rayTracing) { 'on' } else { 'off' })
+        VICTORY_MENU_DLSS = $(if ($c.upscaling -match '^dlss-(.+)$') { $Matches[1] } else { 'off' })
+        VICTORY_MENU_FSR = $(if ($c.upscaling -match '^fsr-(.+)$') { $Matches[1] } else { 'off' })
+        VICTORY_MENU_FRAMEGEN = "$([int]$c.frameGen)"; VICTORY_MENU_FPS = "$($c.fps)"
+        VICTORY_PORT_CONSTANTS = $(if ($c.unifiedMemory) { '1' } else { '' })
+    }
+    $presets = Read-Presets $items
+    $f = New-Object Windows.Forms.Form
+    $f.Text = "$caption`: settings"
+    $f.Font = $font
+    $f.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+    $f.AutoScaleMode = 'Dpi'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.MaximizeBox = $false; $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
+    $f.StartPosition = 'CenterParent'
+    $panel = New-Object Windows.Forms.Panel
+    $panel.AutoScroll = $true
+    $f.Controls.Add($panel)
+    $script:settingsPage = @{ form = $f; rows = [ordered]@{}; start = @{}; owned = $owned; presets = $presets; quiet = $true }
+    $intro = Add-Label $panel "What the in-game F1 menu sets, saved to victory-settings.txt and used at every start. $playDefault`: the start's own value." 12 8 580 34
+    $intro.AutoEllipsis = $false
+    $y = 46
+    foreach ($it in $items) {
+        $pairs = @($it.Pairs)
+        if ($it.Var -eq 'VICTORY_MENU_PRESET') {
+            # Only the presets the file has, the suggested one marked; not saved itself (it fills its rows).
+            if (-not $presets.sets.Count) { continue }
+            $pairs = @($pairs | Where-Object { -not $_[0] -or $presets.sets.Contains($_[0]) } | ForEach-Object { , @($_[0], $(if ($_[0] -and $_[0] -eq $presets.suggested) { "$($_[1]) (SUGGESTED FOR THIS PC)" } else { $_[1] })) })
+            $word = ''
+        } elseif ($owned.ContainsKey($it.Var)) {
+            $word = $owned[$it.Var]
+        } else {
+            $pairs = @(, @($playDefault, $playDefault)) + $pairs
+            $word = if ($fileValue.ContainsKey($it.Var)) { $fileValue[$it.Var] } else { $playDefault }
+        }
+        $label = Add-Label $panel $it.Label 12 ($y + 4) 268
+        $combo = Add-Choice $panel 286 $y 300 $pairs $word
+        $combo.Name = $it.Var
+        Set-Picked $combo $word   # (a value the list does not have is shown as itself, as the menu does)
+        if ($it.Var -eq 'VICTORY_MENU_S_RES') {
+            $combo.Enabled = $false
+            $tips.SetToolTip($label, "The launcher's start does not read it: on Series S the DLSS row sets the picture size.")
+        }
+        $combo.Add_SelectedIndexChanged({ Update-Page $this })
+        $script:settingsPage.rows[$it.Var] = $combo
+        $script:settingsPage.start[$it.Var] = Get-Picked $combo
+        $y += 30
+    }
+    $script:settingsPage.quiet = $false
+    Update-Page $null
+    $high = [math]::Min($y + 8, 560)
+    $panel.Location = New-Object Drawing.Point(0, 0)
+    $panel.Size = New-Object Drawing.Size(620, $high)
+    $f.ClientSize = New-Object Drawing.Size(620, ($high + 52))
+    $autoButton = Add-Button $f 'Auto settings' 12 ($high + 12) 120 28
+    $save = Add-Button $f 'Save' 412 ($high + 12) 92 28
+    $cancel = Add-Button $f 'Cancel' 512 ($high + 12) 92 28
+    $cancel.DialogResult = 'Cancel'
+    $f.CancelButton = $cancel
+    $tips.SetToolTip($autoButton, "Picks the F1 menu's quality presets for this PC (victory optimize) and saves them;`r`nthe changes made here are saved first.")
+    $save.Add_Click({ if (Save-Page) { $script:settingsPage.form.Close() } })
+    $autoButton.Add_Click({ if (Save-Page) { $script:settingsPage.form.Tag = 'auto'; $script:settingsPage.form.Close() } })
+    if ($picture) { Save-Picture $f $picture; $script:settingsPage = $null; return }
+    [void]$f.ShowDialog($form)
+    $go = $f.Tag -eq 'auto'
+    $f.Dispose()
+    $script:settingsPage = $null
+    if ($go) { Start-Work 'auto' 'Auto settings' $null }
+}
+
+# --- Updates (an install only) -----------------------------------------------------------------------------------
+# At start the installer is asked, in the background, for the newest release (Install-BuildZ3R0.cmd check: one
+# line of JSON); the window never waits for it, and stops listening after a minute.
+$newer = $null      # the newer release found: version, tag, notes
+$checking = $null   # the check while it runs: its output, read as it comes, and when to give up
+function Start-UpdateCheck {
+    if (-not $installVersion -or -not [IO.File]::Exists($installer)) { return }
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
+        $psi.Arguments = '/c ""{0}" check"' -f $installer
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardInput = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()   # (it asks nothing; nothing could wait for an answer)
+        $script:checking = @{ output = $p.StandardOutput.ReadToEndAsync(); until = [DateTime]::Now.AddSeconds(60) }
+    } catch { Show-Offer ([pscustomobject]@{ error = "$_" }) }
+}
+
+# What the check answered: a newer version gets the link at the top, a failure a grey line (its reason as tip).
+function Show-Offer($a) {
+    if ($a -and $a.version) {
+        try { $there = [version]("$($a.version)" -replace '^v', ''); $here = $installVersion } catch { return }
+        if ($there -gt $here) { $script:newer = $a; $update.Text = "Version $($a.version) is out"; $update.Visible = $true }
+        return
+    }
+    if ($a -and $a.none) { return }
+    $checkNote.Text = 'Could not look for updates.'
+    $tips.SetToolTip($checkNote, $(if ($a -and $a.error) { "$($a.error)" } else { 'No answer.' }))
+    $checkNote.Visible = $true
+}
+
+function Show-Notes([string]$picture) {
+    $a = $script:newer
+    if (-not $a) { throw 'No newer release to show (-Offer).' }
+    $d = New-Object Windows.Forms.Form
+    $d.Text = "$caption`: version $($a.version)"
+    $d.Font = $font
+    $d.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+    $d.AutoScaleMode = 'Dpi'
+    $d.FormBorderStyle = 'FixedDialog'
+    $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
+    $d.StartPosition = 'CenterParent'
+    $d.ClientSize = New-Object Drawing.Size(560, 366)
+    $say = "Build Z3R0 $($a.version) is out; this is $installVersion. The update keeps your settings, saves and shader caches; this window closes and opens again when it is done."
+    if ($script:work) { $say += " First let $($script:workName) end." }
+    $l = Add-Label $d $say 12 12 536 40
+    $l.AutoEllipsis = $false
+    $t = New-Object Windows.Forms.TextBox
+    $t.Multiline = $true; $t.ReadOnly = $true; $t.ScrollBars = 'Vertical'
+    $t.Location = New-Object Drawing.Point(12, 58); $t.Size = New-Object Drawing.Size(536, 252)
+    $t.Text = if ("$($a.notes)".Trim()) { "$($a.notes)" -replace "`r?`n", "`r`n" } else { '(This release has no notes.)' }
+    $d.Controls.Add($t)
+    $now = Add-Button $d 'Update now' 352 322 96 30
+    $not = Add-Button $d 'Not now' 456 322 92 30
+    $now.DialogResult = 'Yes'; $not.DialogResult = 'No'
+    $d.CancelButton = $not
+    $d.ActiveControl = $not   # (not the notes, which would open all selected)
+    $now.Enabled = $null -eq $script:work
+    if ($picture) { Save-Picture $d $picture; return }
+    $answer = $d.ShowDialog($form)
+    $d.Dispose()
+    if ($answer -ne 'Yes') { return }
+    # The installer waits for this window to close (it writes launcher.json as it does), then starts it again.
+    Start-Process -FilePath (Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe') -ArgumentList ('/c ""{0}" update -Launch"' -f $installer) -WorkingDirectory $repo
+    $form.Close()
 }
 
 $browse.Add_Click({
@@ -753,7 +1038,8 @@ $logs.Add_Click({
 })
 $help.Add_Click({ Start-Process 'https://github.com/GamingRipperDoc/Build-Z3R0#readme' })
 $again.Add_Click({ Read-Menu; Update-Window })
-$auto.Add_Click({ Start-Work 'auto' 'Auto settings' $null })
+$settingsButton.Add_Click({ Show-Settings })
+$update.Add_LinkClicked({ Show-Notes })
 $forget.Add_Click({
     $file = Join-Path $repo 'victory-settings.txt'
     $ask = [Windows.Forms.MessageBox]::Show('Delete everything the in-game F1 menu saved (victory-settings.txt)?', $caption, 'YesNo')
@@ -771,22 +1057,31 @@ $timer.Add_Tick({
         if (-not $script:keepChoices) { Read-Menu }
         Update-Window
     }
+    if ($script:checking) {
+        $answer = $null
+        if ($script:checking.output.IsCompleted) {
+            try { $answer = @("$($script:checking.output.Result)" -split "`r?`n" | Where-Object { $_.StartsWith('{') })[-1] | ConvertFrom-Json } catch { }
+        } elseif ([DateTime]::Now -lt $script:checking.until) { return }
+        else { $answer = [pscustomobject]@{ error = 'No answer in a minute.' } }
+        $script:checking = $null
+        Show-Offer $answer
+    }
 })
 $timer.Start()
 $form.Add_FormClosing({ Save-State })
 
 Update-Window
 if ($Picture) {
-    $form.StartPosition = 'Manual'
-    $form.Location = New-Object Drawing.Point(-5000, -5000)
-    $form.ShowInTaskbar = $false
-    $form.Show(); $form.Refresh()
-    $image = New-Object Drawing.Bitmap($form.Width, $form.Height)
-    $form.DrawToBitmap($image, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
-    $image.Save($Picture, [Drawing.Imaging.ImageFormat]::Png)
-    $image.Dispose(); $timer.Stop(); $form.Close()
+    if ($Offer) { Show-Offer ($Offer | ConvertFrom-Json) }
+    switch ($Page) {
+        'settings' { Show-Settings $Picture }
+        'notes' { Show-Notes $Picture }
+        default { Save-Picture $form $Picture }
+    }
+    $timer.Stop()
     return
 }
+Start-UpdateCheck
 try { [void]$form.ShowDialog() }
 catch { [void][Windows.Forms.MessageBox]::Show("The launcher stopped: $_", $caption) }
 finally { $timer.Stop() }

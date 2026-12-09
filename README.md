@@ -82,17 +82,18 @@ listed under [Credits](#credits). On top of them are our own changes:
 | Display modes and more live lines in the F1 menu | Window, borderless or exclusive full screen, VSync, the frame rate cap and mouse capture change while you play; Alt+Enter switches between window and borderless. See [The F1 menu](#the-f1-menu) |
 | Save copied before each start | The newest 5 copies are kept; `scripts\restore-save.ps1` puts one back. See [Your save](#your-save) |
 | Recovery after a lost graphics card | A short report, and the game starts again; after a second loss with ray tracing, a start without it is offered. See [When the graphics card is lost](#when-the-graphics-card-is-lost) |
-| Auto settings (`victory optimize`, the launcher's **Auto settings** button) | Looks at the PC, names the few settings there is a reason for, and writes quality presets for the F1 menu. Runs only when asked. See [docs/optimize.md](docs/optimize.md) |
 | Textures on a full card (`VICTORY_HOLES_WHEN_FULL`) | While the card has no room for new textures, a texture a shader picks by index waited for room and drew black, or kept showing another texture (walls and signs in wrong colours), with free room inside the texture blocks already made. Now such a texture may take a free piece of an existing block (never a new block; 64 MiB kept free). On by default; `VICTORY_HOLES_WHEN_FULL=0` turns that placement off. Built, measured on a capped card (`VICTORY_VRAM_BUDGET_MB=11500`, hardware ray tracing): black or wrong-colour walls in both runs without it, none in four runs with it. Performance not cleared: at the normal budget no loss was found, but the lows, frames of 50 ms or more and memory were not shown to be the same. Six older faults it can now reach more often while the card is full stay open: a texture in an XOR layout is never uploaded; a list's upload is matched by texture and level, not by copy; a failed movie-plane upload is not asked again on the same list; a texture the host writes, placed at the same address at the same moment, can lose its copy back; a slot the title writes again between an upload and its showing can show the newer texture before that one's own upload (a frame or two of old texels); a copy list of the uploads ahead that fails is taken as run (seen in none of 766 logs) |
+| Auto settings (`victory optimize`, the **Auto settings** button on the launcher's Settings page) | Looks at the PC, names the few settings there is a reason for, and writes quality presets for the F1 menu. Runs only when asked. See [docs/optimize.md](docs/optimize.md) |
 
 ## How to run it
 
-You need Windows 10 or 11 (x64), 32 GB of RAM, an SSD,
-[Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio Build
-Tools with "Desktop development with C++", and your own dump of the title's
-Xbox Series build v1.0.2.1.
+You need Windows 10 or 11 (x64), 32 GB of RAM, an SSD and your own dump of the
+title's Xbox Series build v1.0.2.1. [The installer](#install) brings a built
+program and the launcher. Building it from the source also needs
+[Rust](https://rustup.rs) (the toolchain is pinned) and the Visual Studio Build
+Tools with "Desktop development with C++".
 
-The short way is [the launcher window](#the-launcher-window): get the
+From the source, the short way is [the launcher window](#the-launcher-window): get the
 repository, double-click `VIctory-Launcher.cmd`, and press its buttons from
 top to bottom. By hand it is:
 
@@ -136,6 +137,47 @@ ray tracing with the settings measured below; slower outdoors) and
 `VICTORY_*` environment variables, so extra switches have to go through
 `-More`.
 
+### Install
+
+`Install-BuildZ3R0.cmd` installs a built Build Z3R0: no Rust and no git. Take
+it from the newest release on the
+[releases page](https://github.com/GamingRipperDoc/Build-Z3R0/releases) and
+double-click it.
+
+- **Where it goes.** It downloads the newest release's zip from GitHub and
+  installs it in `%LOCALAPPDATA%\Programs\Build Z3R0`, without administrator
+  rights. `-Dir <folder>` installs into another, empty folder.
+- **What it adds.** A **Build Z3R0** shortcut to the launcher in the Start menu
+  and on the desktop, and an entry in Apps & features.
+- **What it holds.** The program with Microsoft's Direct3D runtime, the
+  launcher, the scripts and the docs. There are no game files, and no files of
+  AMD's or NVIDIA's: the launcher's **Download** buttons fetch those into the
+  install. Your copy of the title stays outside the install's folder.
+- **Updates.** At each start the launcher asks GitHub in the background whether
+  a newer release is out; it never waits for the answer. When one is out, the
+  top right of the window says so. Clicking it shows the release notes and
+  **Update now**, which closes the launcher, updates and opens it again.
+  An update keeps your settings, `launcher.json`, your saves and the shader
+  caches. `Install-BuildZ3R0.cmd update` does the same from a console.
+- **Uninstall** from Apps & features. It removes the program, its shortcuts
+  and the entry, and asks whether to remove your settings too. Your saves,
+  shader caches and logs stay.
+- **While the repository is private**, GitHub shows its releases only to
+  someone signed in. The installer then uses the
+  [GitHub CLI](https://cli.github.com) when it is installed and signed in
+  (`gh auth login`). Otherwise, download the zip from the release page and run
+  `Install-BuildZ3R0.cmd -Zip <the zip>`. It never asks for a token or keeps
+  one.
+- **Windows may warn** that the file comes from the internet (SmartScreen:
+  **More info**, then **Run anyway**). It is a text file: Notepad shows what it
+  does.
+- **It uses the Windows PowerShell that comes with Windows.** It runs with
+  `-ExecutionPolicy Bypass` for that run only and never changes the policy.
+- **Making a release.** `scripts\make-release.ps1 -Version <x.y.z>` builds the
+  zip and checks that nothing of the PC's user, and not the path of the folder
+  it was built in, is in it. It publishes nothing: the zip and
+  `Install-BuildZ3R0.cmd` are attached by hand to a release tagged `v<x.y.z>`.
+
 ### The launcher window
 
 Double-click `VIctory-Launcher.cmd` in the repository's folder. A window
@@ -146,8 +188,8 @@ each thing that is missing.
 |---|---|---|
 | This PC | Windows, processor, memory and graphics card, with a note when something does not fit (under 32 GB, started as administrator, a PC other than the one tested) | none |
 | Your copy of the title | The folder, found by itself beside the repository, from `victory.toml` or from last time | **Browse** picks the folder; **Search** looks through your disks, four folders deep |
-| The program | Whether it is built, and when | **Build**; without Rust or the C++ build tools, the button opens the page to get them |
-| Direct3D runtime | Whether Microsoft's runtime is beside the program (Windows 10 needs it) | **Get it** fetches it and builds again |
+| The program | Whether it is built, and when; in an install, its version | **Build**; without Rust or the C++ build tools, the button opens the page to get them; none in an install |
+| Direct3D runtime | Whether Microsoft's runtime is beside the program (Windows 10 needs it; an install always has it) | **Get it** fetches it and builds again; none in an install, where a missing file means running the installer again |
 | AMD FSR files, NVIDIA DLSS files | Whether they are there | **Download** fetches them from AMD or NVIDIA, as `Get-AMD-FSR.cmd` and `Get-NVIDIA-DLSS.cmd` do |
 | Shader cache | Empty, partly filled by playing, or preloaded and when | the large button below |
 
@@ -158,11 +200,26 @@ generation, frame rate, ray tracing, unified memory) and two large buttons:
   starting the game. It is `-Precache`, described in the next section.
 - **PLAY** starts the game with them.
 
-**Auto settings**, beside Look again, runs `victory optimize --apply` on the
-menu's file: it looks at the PC, prints the settings there is a reason for and
-why, and writes quality presets that the F1 menu's QUALITY PRESET line offers.
-It changes none of the window's choices; [docs/optimize.md](docs/optimize.md)
-says what it picks and how to take it back.
+**Settings**, beside Look again, opens the Settings page: the F1 menu's own
+settings, as the program lists them (display mode, VSync, frame rate cap, mouse
+capture, ray tracing, quality preset and the rest), saved to
+`victory-settings.txt` as the menu saves them.
+
+- The lines the window also has (console, picture, upscaling, frame
+  generation, frame rate, unified memory) open with the window's choices, and
+  **Save** changes those too.
+- The others open with what the file holds, or `(play default)` when it holds
+  nothing for them; picking `(play default)` takes the line out.
+- DLSS and FSR exclude each other, as in the window. The Series S picture line
+  is shown but cannot be changed: the launcher's start does not read it (on
+  Series S the DLSS line sets the picture size).
+- **Auto settings** on the page saves its changes, then runs
+  `victory optimize --apply` on the menu's file: it looks at the PC, prints the
+  settings there is a reason for and why, and writes quality presets that the
+  QUALITY PRESET line offers, on the page and in the F1 menu. It changes none
+  of the window's choices; [docs/optimize.md](docs/optimize.md) says what it
+  picks and how to take it back.
+- **Cancel** saves nothing.
 
 What to know about it:
 
@@ -178,8 +235,10 @@ What to know about it:
 - **`VIctory-Launcher.cmd check`** prints what it found as text, without any
   path, to paste into a bug report.
 - **It installs nothing.** It is a script for the Windows PowerShell that
-  comes with Windows 10 and 11. The build still needs Rust and the C++ build
-  tools; an installer that brings a built program is planned.
+  comes with Windows 10 and 11. Building from the source still needs Rust and
+  the C++ build tools; [the installer](#install) brings a built program
+  instead. In an install, the window's title shows the version, there is
+  nothing to build, and a newer release shows at the top right.
 - **Tested on the PC above only.** What it does on an NVIDIA or Intel card,
   on a laptop with two cards and on Windows 11 is written from
   documentation and has not been run there.

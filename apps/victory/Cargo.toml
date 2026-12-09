@@ -23,6 +23,8 @@ walkdir.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# `victory menu-items`: the F1 menu's own list.
+victory-gpu.workspace = true
 # What `victory optimize` asks Windows about the PC.
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
