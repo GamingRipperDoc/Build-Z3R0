@@ -277,6 +277,128 @@ thread_local! {
     /// ([`waiting`]), and the last one asked for did ([`waits`]).
     static CAN_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Within [`HolesOnly`]: textures made on this thread only take free
+    /// pieces of the blocks there are.
+    static HOLES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Within [`HolesOnly`]: why the slot must wait although its texture
+    /// may be there ([`held_for`]): 0 no reason, [`FOR_LEVEL`], [`FOR_ALIAS`].
+    static HELD_FOR: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// [`held_for`]: a host copy would have been replaced ([`keep_level`]).
+pub(crate) const FOR_LEVEL: u8 = 1;
+/// [`held_for`]: a buffer to copy an alias through would have been made
+/// ([`keep_alias`]).
+pub(crate) const FOR_ALIAS: u8 = 2;
+
+/// While one is alive, every host texture this thread makes takes a free
+/// piece of a block there is, a block's worth staying free after it
+/// ([`keeps_reserve`]), or is not made and waits ([`waits`]): no block is
+/// made, none ahead, and `crate::resource` makes no texture with memory of
+/// its own instead. For the pass over textures picked by index while the
+/// card has no room (`draw.rs` `heap_textures`, `VICTORY_HOLES_WHEN_FULL`):
+/// the free pieces are the card's memory already, the card's use does not
+/// grow by them. Before, the pass held every such slot (a null view: black)
+/// while 1 to 1.6 GB lay free in the blocks (hardware ray tracing sessions
+/// of 2026-12-07).
+pub(crate) struct HolesOnly {
+    can_wait: bool,
+    holes_only: bool,
+    held_for: u8,
+}
+
+impl HolesOnly {
+    pub(crate) fn enter() -> HolesOnly {
+        WAITED.set(false);
+        HolesOnly {
+            can_wait: CAN_WAIT.replace(true),
+            holes_only: HOLES_ONLY.replace(true),
+            held_for: HELD_FOR.replace(0),
+        }
+    }
+}
+
+impl Drop for HolesOnly {
+    fn drop(&mut self) {
+        CAN_WAIT.set(self.can_wait);
+        HOLES_ONLY.set(self.holes_only);
+        HELD_FOR.set(self.held_for);
+        WAITED.set(false);
+    }
+}
+
+/// Within [`HolesOnly`]: `reason` is noted ([`held_for`]) and true; false
+/// outside it.
+fn hold(reason: u8) -> bool {
+    if !HOLES_ONLY.get() {
+        return false;
+    }
+    HELD_FOR.set(reason);
+    true
+}
+
+/// Within [`HolesOnly`] (`crate::resource`, `want_level`): a host copy
+/// without the level a view asks for is not replaced by one with it (that
+/// would be new memory, and the old copy is what other slots show): the
+/// slot waits ([`FOR_LEVEL`]). False outside it.
+pub(crate) fn keep_level() -> bool {
+    hold(FOR_LEVEL)
+}
+
+/// Within [`HolesOnly`] (`crate::texture`, `alias`): no buffer is made to
+/// copy an alias through; the slot waits ([`FOR_ALIAS`]). False outside it.
+pub(crate) fn keep_alias() -> bool {
+    hold(FOR_ALIAS)
+}
+
+/// Within [`HolesOnly`]: why the slot must wait since the guard was entered
+/// ([`FOR_LEVEL`], [`FOR_ALIAS`]; 0: no reason).
+pub(crate) fn held_for() -> u8 {
+    HELD_FOR.get()
+}
+
+/// Within [`HolesOnly`] (`crate::resource`, `host_texture_as`): the texture
+/// asked for found no free piece (or none it could take): counted, and
+/// marked as waiting, so it is not made otherwise and is asked for again.
+/// False outside it.
+pub(crate) fn turned_away() -> bool {
+    if !HOLES_ONLY.get() {
+        return false;
+    }
+    WAITED.set(true);
+    HOLES_FULL[1].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Whether a [`HolesOnly`] is alive on this thread.
+pub(crate) fn holes_only_now() -> bool {
+    HOLES_ONLY.get()
+}
+
+/// Since the start, within [`HolesOnly`]: textures cut from a free piece of
+/// a block there was; textures not made (no piece, the reserve, or not one
+/// for a block); and (counted by `draw.rs` where it holds the slot) looks
+/// at slots held because a host copy would have been replaced
+/// ([`FOR_LEVEL`]), and because of an alias ([`FOR_ALIAS`]).
+pub(crate) static HOLES_FULL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Within [`HolesOnly`]: whether a piece of `len` bytes leaves a block's
+/// worth free in the blocks, which have `free` bytes free, for the textures
+/// that cannot wait (`crate::resource` `blocks_full` keeps that much too).
+fn keeps_reserve(free: u64, len: u64) -> bool {
+    free >= len.saturating_add(BLOCK)
+}
+
+/// Whether a block may be made for a piece that fits none: with room on the
+/// card ([`may_grow`]) yes; without, for a texture that cannot wait, its
+/// own; never within [`HolesOnly`] or for one that can wait.
+fn grow(may_grow: bool, can_wait: bool, holes_only: bool) -> Grow {
+    match (holes_only, may_grow, can_wait) {
+        (true, _, _) => Grow::No,
+        (false, true, _) => Grow::Yes,
+        (false, false, false) => Grow::Must,
+        (false, false, true) => Grow::No,
+    }
 }
 
 /// Runs `make`, which may make a host texture that can wait: if no block
@@ -706,6 +828,11 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// The bytes free in the blocks now (pieces still resting not counted).
+    fn free(&self) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.room).sum()
     }
 
     /// Texture relocation ([`fits_outside_sparse`]): which of the pieces `wanted` (bytes,
@@ -1170,13 +1297,20 @@ pub(crate) unsafe fn texture(
     }
     // Whether a block may be made for it if it fits none ([`gate`]).
     WAITED.set(false);
+    let holes = HOLES_ONLY.get();
     let mut ripe = Ripe::now();
-    ripe.grow = match (may_grow(), CAN_WAIT.get()) {
-        (true, _) => Grow::Yes,
-        (false, false) => Grow::Must,
-        (false, true) => Grow::No,
-    };
-    let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+    ripe.grow = grow(!holes && may_grow(), CAN_WAIT.get(), holes);
+    let mut pool = lock(&TEXTURES);
+    // Within [`HolesOnly`]: a block's worth stays free, weighed under the
+    // lock the piece is cut under (`crate::resource` counts the texture
+    // and makes it wait).
+    if holes && {
+        pool.rested(now());
+        !keeps_reserve(pool.free(), info.SizeInBytes)
+    } {
+        return None;
+    }
+    let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1209,10 +1343,13 @@ pub(crate) unsafe fn texture(
         }
         heap
     });
+    drop(pool);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let Some((piece, heap, again)) = taken else {
         // Not made for want of a place (and not for its size): it waits.
-        if ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes) {
+        // (Within [`HolesOnly`] no block was to be made: not counted as
+        // one not made, `crate::resource` counts it.)
+        if ripe.grow == Grow::No && !holes && ripe.pooled(info.SizeInBytes) {
             BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
             WAITED.set(true);
         }
@@ -1225,6 +1362,9 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            if holes {
+                HOLES_FULL[0].fetch_add(1, Ordering::Relaxed);
+            }
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -1491,6 +1631,69 @@ mod tests {
         assert!(!ripe(Grow::No).pooled(BLOCK + 1));
         assert!(ripe(Grow::No).pooled(BLOCK));
         assert!(!Ripe::ALL.pooled(BLOCK));
+    }
+
+    /// Within a [`HolesOnly`] no block is made, whatever the card says;
+    /// outside it as before.
+    #[test]
+    fn holes_only_never_grows() {
+        for (may, wait) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(grow(may, wait, true), Grow::No);
+        }
+        assert_eq!(grow(true, true, false), Grow::Yes);
+        assert_eq!(grow(true, false, false), Grow::Yes);
+        assert_eq!(grow(false, false, false), Grow::Must);
+        assert_eq!(grow(false, true, false), Grow::No);
+    }
+
+    /// A piece within [`HolesOnly`] leaves a block's worth free, not a byte
+    /// less.
+    #[test]
+    fn holes_keep_a_block_free() {
+        assert!(keeps_reserve(BLOCK + 4096, 4096));
+        assert!(!keeps_reserve(BLOCK + 4095, 4096));
+        assert!(!keeps_reserve(BLOCK, 1));
+        assert!(keeps_reserve(BLOCK, 0));
+    }
+
+    /// [`HolesOnly`] sets this thread's state and puts back what was there,
+    /// nested too; what it marks is false outside it.
+    #[test]
+    fn holes_only_guard_puts_back() {
+        assert!(!holes_only_now() && !keep_level() && !keep_alias() && !turned_away());
+        {
+            let _outer = HolesOnly::enter();
+            assert!(holes_only_now() && CAN_WAIT.get() && !waits() && held_for() == 0);
+            assert!(turned_away() && waits());
+            assert!(keep_level() && held_for() == FOR_LEVEL);
+            {
+                let _inner = HolesOnly::enter();
+                assert!(holes_only_now() && !waits() && held_for() == 0);
+                assert!(keep_alias() && held_for() == FOR_ALIAS);
+            }
+            assert!(holes_only_now() && CAN_WAIT.get() && !waits() && held_for() == FOR_LEVEL);
+            let (_, waited) = waiting(turned_away);
+            assert!(waited && holes_only_now() && CAN_WAIT.get());
+        }
+        assert!(!holes_only_now() && !CAN_WAIT.get() && !waits() && held_for() == 0);
+        assert!(!keep_level() && !keep_alias() && !turned_away() && held_for() == 0);
+    }
+
+    /// The bytes free in the blocks: less what was cut, and what was given
+    /// back only once it has rested.
+    #[test]
+    fn free_counts_what_can_be_cut() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let make = || Some(1);
+        let quarter = BLOCK / 4;
+        let (first, _, _) = pool.take_ripe(quarter, 65536, 0, Ripe::ALL, make).unwrap();
+        assert_eq!(pool.free(), BLOCK - quarter);
+        pool.take_ripe(quarter, 65536, 0, Ripe::ALL, make).unwrap();
+        assert_eq!(pool.free(), BLOCK - 2 * quarter);
+        pool.give(first, 0);
+        assert_eq!(pool.free(), BLOCK - 2 * quarter);
+        pool.reclaim(REST, 1, false);
+        assert_eq!(pool.free(), BLOCK - quarter);
     }
 
     /// A piece is cut from the fullest block that has room for it, so the

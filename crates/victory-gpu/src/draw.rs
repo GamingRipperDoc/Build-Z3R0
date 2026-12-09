@@ -946,6 +946,22 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether, while the card has no room, a slot whose texture needs no new
+/// memory is still shown: one whose host copy holds its levels, or one that
+/// can have a free piece of a block there is (`crate::pool::HolesOnly`)
+/// (`VICTORY_HOLES_WHEN_FULL=0`: no, it is held as before). Only with
+/// `VICTORY_SHOW_AFTER=1` and `VICTORY_REUPLOAD_WHEN_FULL` on.
+fn holes_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLES_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Slots looked at while the card had no room with `holes_when_full`, by
+/// what they needed (`crate::descriptor::host::FullCard`: a piece, nothing
+/// new, a copy replaced, an alias, not a texture the title fills), since
+/// the start.
+pub(crate) static HOLES_SERVE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3838,10 +3854,16 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
-                let has_its_texture = reupload_when_full()
-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                if !has_its_texture {
+            // A slot held while the card has no room; `$why`, what it waits
+            // for (`crate::pool::held_for`: 0, or a copy replaced, or an
+            // alias), counted once per hold (`crate::pool::HOLES_FULL`).
+            macro_rules! hold_full {
+                ($why:expr) => {{
+                    match $why {
+                        crate::pool::FOR_LEVEL => crate::pool::HOLES_FULL[2].fetch_add(1, Ordering::Relaxed),
+                        crate::pool::FOR_ALIAS => crate::pool::HOLES_FULL[3].fetch_add(1, Ordering::Relaxed),
+                        _ => 0,
+                    };
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3856,16 +3878,56 @@ impl State {
                         break;
                     }
                     continue;
-                }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                }};
+            }
+            // Without room, a slot whose texture needs no new memory is
+            // still made (`holes_when_full`): its copy holds its levels, or
+            // it takes a free piece of a block there is. From here to the
+            // end of its turn nothing on this thread takes new memory
+            // (`_holes`), and anything that would is held as above. It is
+            // shown only once its upload has run (`late`), so a hold leaves
+            // it as it was.
+            let mut try_holes = false;
+            if !room {
+                let has_its_texture = reupload_when_full()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                if !has_its_texture {
+                    use crate::descriptor::host::FullCard;
+                    let serve = match &held {
+                        Some(held)
+                            if holes_when_full()
+                                && crate::descriptor::host::show_after()
+                                && reupload_when_full()
+                                && crate::pool::on()
+                                && !baking
+                                && sync.is_none() =>
+                        {
+                            let serve = rest(1, || crate::descriptor::host::full_card_serve(held));
+                            HOLES_SERVE[serve as usize].fetch_add(1, Ordering::Relaxed);
+                            serve
+                        }
+                        _ => FullCard::No,
+                    };
+                    try_holes = rest(1, || crate::descriptor::host::try_full_card(serve, crate::pool::texture_room));
+                    if !try_holes {
+                        hold_full!(match serve {
+                            FullCard::Replace => crate::pool::FOR_LEVEL,
+                            FullCard::Aliased => crate::pool::FOR_ALIAS,
+                            _ => 0,
+                        });
+                    }
+                } else {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
+            let _holes = try_holes.then(crate::pool::HolesOnly::enter);
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
@@ -3880,18 +3942,29 @@ impl State {
             // one without room does: it shows what it showed, and is looked
             // at again after 1, 2, 4, ... frames, at most about four
             // seconds. (A bake cannot wait: its textures get their block.)
-            if room && crate::pool::full() && !baking && sync.is_none() && !required {
+            // (And without room, a slot tried for a free piece: one that
+            // finds none, or would need an alias's copy or a copy with more
+            // levels, is held.)
+            if try_holes || (room && crate::pool::full() && !baking && sync.is_none() && !required) {
                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
                 if let Some(View::Shader(wanted, _)) = wanted
                     && crate::resource::title_fills(wanted as This)
-                    && let (None, true) = crate::pool::waiting(|| crate::resource::pass_host_resource(wanted as This))
                 {
-                    for count in &HEAP_TEXTURES_NO_PLACE {
-                        count.fetch_add(1, Ordering::Relaxed);
+                    if try_holes && crate::resource::is_aliased(wanted as This) {
+                        hold_full!(crate::pool::FOR_ALIAS);
                     }
-                    outcome(slot_outcome::HELD);
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
+                    let (made, waited) = crate::pool::waiting(|| crate::resource::pass_host_resource(wanted as This));
+                    if try_holes && (made.is_none() || crate::pool::held_for() != 0) {
+                        hold_full!(crate::pool::held_for());
+                    }
+                    if made.is_none() && waited {
+                        for count in &HEAP_TEXTURES_NO_PLACE {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
+                    }
                 }
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -3904,11 +3977,13 @@ impl State {
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
+            // (A slot made without room, always: `try_holes`.)
             let late = !shows_other
-                && !baking
-                && !sync_bake
-                && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+                && (try_holes
+                    || !baking
+                        && !sync_bake
+                        && crate::descriptor::host::show_after()
+                        && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle))));
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
@@ -3939,6 +4014,7 @@ impl State {
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
+                _ if try_holes => hold_full!(0),
                 _ => {
                     at_once(true);
                     outcome(slot_outcome::NOTHING);
@@ -3954,8 +4030,21 @@ impl State {
                 served = false;
                 break;
             }
+            // (Made without room: no copy, or one that would need new memory,
+            // or a view that changed to an alias's since the look above.)
+            if try_holes {
+                if crate::resource::is_aliased(resource) {
+                    hold_full!(crate::pool::FOR_ALIAS);
+                }
+                if texture.is_none() || crate::pool::held_for() != 0 {
+                    hold_full!(crate::pool::held_for());
+                }
+            }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {
+                if try_holes {
+                    hold_full!(0);
+                }
                 at_once(true);
                 // a render target, a depth or unordered access texture: the host's own
                 outcome(slot_outcome::NOTHING);
@@ -3982,13 +4071,22 @@ impl State {
                     }
                     sync.publish.push((index, handle, key));
                 } else {
+                    // (A slot tried while the card had no room is shown only
+                    // once the list has run, by its record then: never at once.)
                     if shows_other && let Some(handle) = heap.handle(index) {
-                        shown(2, || {
-                            let _ = host.mirror(index, handle, true);
-                        });
+                        if try_holes {
+                            shown(2, || host.texture_slot_flip(list, index, handle));
+                        } else {
+                            shown(2, || {
+                                let _ = host.mirror(index, handle, true);
+                            });
+                        }
                     }
                     // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                    if late
+                        && (try_holes
+                            || texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource))
+                    {
                         if let Some(handle) = heap.handle(index) {
                             shown(1, || host.texture_slot_show_after(list, index, handle));
                         }
@@ -4045,6 +4143,10 @@ impl State {
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 timed(3, || readable(list, sampled.kind, view));
                 crate::texture::PICKING.set(None);
+            }
+            // (Made without room: an alias's copy would have been made.)
+            if try_holes && crate::pool::held_for() != 0 {
+                hold_full!(crate::pool::held_for());
             }
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
@@ -6336,8 +6438,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
+            // (Not while nothing may take new memory, `crate::pool::HolesOnly`:
+            // the slot is held instead.)
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+                .is_some_and(|source| crate::pool::keep_alias() || crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

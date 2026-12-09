@@ -6329,6 +6329,73 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// What a slot showing the shader view it holds needs to be shown while
+/// the card has no room (`draw.rs` `heap_textures`,
+/// `VICTORY_HOLES_WHEN_FULL`), found without making or changing anything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FullCard {
+    /// A host copy: a free piece of a block (`crate::pool::HolesOnly`).
+    Piece,
+    /// Nothing new: its host copy holds the view's levels.
+    Copy,
+    /// A copy with more levels in place of the one there is: it waits.
+    Replace,
+    /// Its memory is a texture the host writes (an alias): it waits.
+    Aliased,
+    /// Not a texture the title fills: it waits.
+    No,
+}
+
+/// [`FullCard`] for `view`.
+pub(crate) fn full_card_serve(view: &View) -> FullCard {
+    const BUFFER: u32 = 1;
+    // Placed views only: a texture object's slot may wait for its copy
+    // (`wait_for`), and is shown as soon as the copy is made
+    // (`texture_made`), before its upload.
+    let (texture, first) = match view {
+        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            // No resource yet: it is made within the guard, unless its
+            // description and address say it would wait anyway (made, it
+            // would take a target's place at that address in the tables).
+            let Some(texture) = crate::resource::texture_at_existing(address, resource) else {
+                return match crate::resource::placed_would_be(address, resource) {
+                    None => FullCard::No,
+                    Some(true) => FullCard::Aliased,
+                    Some(false) => FullCard::Piece,
+                };
+            };
+            (texture, crate::resource::first_mip(desc))
+        }
+        _ => return FullCard::No,
+    };
+    if crate::resource::buffer_bytes(texture).is_some() || !crate::resource::title_fills(texture) {
+        return FullCard::No;
+    }
+    if crate::resource::is_aliased(texture) {
+        return FullCard::Aliased;
+    }
+    match crate::resource::copy_holds(texture, first) {
+        None => FullCard::Piece,
+        Some(true) => FullCard::Copy,
+        Some(false) => FullCard::Replace,
+    }
+}
+
+/// Whether a slot of `serve` is tried while the card has no room: one
+/// whose texture's copy holds its levels always (nothing new is made: its
+/// upload or showing was cut short, or another slot made it); one that
+/// wants a piece only while more than a block's worth is free in the blocks
+/// (`free_in_blocks`, asked only then; `crate::pool` keeps that block's
+/// worth, this only spares the looks once the blocks are spent).
+pub(crate) fn try_full_card(serve: FullCard, free_in_blocks: impl FnOnce() -> u64) -> bool {
+    match serve {
+        FullCard::Copy => true,
+        FullCard::Piece => free_in_blocks() > 64 << 20,
+        FullCard::Replace | FullCard::Aliased | FullCard::No => false,
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -6500,6 +6567,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a full card only a slot that needs no new memory is tried, and the
+    /// blocks' free bytes are asked only for one that wants a piece.
+    #[test]
+    fn full_card_tries_only_what_needs_no_new_memory() {
+        let never = || -> u64 { panic!("the free bytes were asked") };
+        assert!(try_full_card(FullCard::Copy, never));
+        assert!(!try_full_card(FullCard::Replace, never));
+        assert!(!try_full_card(FullCard::Aliased, never));
+        assert!(!try_full_card(FullCard::No, never));
+        assert!(try_full_card(FullCard::Piece, || (64 << 20) + 1));
+        assert!(!try_full_card(FullCard::Piece, || 64 << 20));
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
