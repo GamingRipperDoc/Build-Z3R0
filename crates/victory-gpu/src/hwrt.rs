@@ -3694,15 +3694,21 @@ mod tests {
         assert_eq!(budget_of(Some("nonsense")), 768 << 20);
     }
 
-    fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
+    /// None when there is no dxcompiler.dll to load (GitHub's runners have none on their path).
+    fn dxc_compile_and_disasm(
+        source: &str,
+        entry: &str,
+        profile: &str,
+    ) -> Option<(Vec<u8>, String)> {
         type Create = unsafe extern "system" fn(
             *const GUID,
             *const GUID,
             *mut *mut std::ffi::c_void,
         ) -> WinHr;
         unsafe {
-            let module = LoadLibraryW(windows::core::w!("dxcompiler.dll"))
-                .expect("load dxcompiler.dll");
+            let Ok(module) = LoadLibraryW(windows::core::w!("dxcompiler.dll")) else {
+                return None;
+            };
             let sym = GetProcAddress(module, windows::core::s!("DxcCreateInstance"))
                 .expect("DxcCreateInstance");
             let create: Create = std::mem::transmute(sym);
@@ -3762,7 +3768,7 @@ mod tests {
                 dblob.GetBufferSize(),
             ))
             .into_owned();
-            (bytes, disasm)
+            Some((bytes, disasm))
         }
     }
 
@@ -3838,7 +3844,9 @@ void main() {
     g_out.Store4(16, uint4(q.CommittedTriangleFrontFace() ? 1u : 0u, q.CommittedInstanceID(), q.CommittedInstanceIndex(), q.CommittedInstanceContributionToHitGroupIndex()));
 }
 "#;
-        let (dxil, _) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6");
+        let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
+            return;
+        };
         let mgr = manager().expect("HwRtManager init");
         assert_ne!(mgr.empty_tlas.gpu_va, 0);
 
@@ -4019,7 +4027,9 @@ void main() {
     g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.CommittedInstanceID(), q.CommittedInstanceIndex()));
 }
 "#;
-        let (dxil, _) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6");
+        let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
+            return;
+        };
         let mgr = manager().expect("HwRtManager init");
 
         // Two dynamic triangles initially at z = 0.0 (tri A) and z = 5.0 (tri B).

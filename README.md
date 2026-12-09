@@ -9,6 +9,11 @@ the code is other people's work, under the GPL-3.0 (see [Credits](#credits)). Wh
 the choice of changes that make it run on this PC, a few fixes, AMD FSR, some
 diagnostic switches, and the measurements below.
 
+The first release, **2026.12.9** (9 December 2026), is on the
+[releases page](https://github.com/GamingRipperDoc/Build-Z3R0/releases/latest):
+download `Install-BuildZ3R0.cmd` and double-click it. See [Install](#install),
+also for what it needs while the repository is private.
+
 Forks, tests on other PCs and pull requests are welcome: see
 [Contributing](#contributing) for the rules and for where help is wanted
 most.
@@ -177,6 +182,7 @@ double-click it.
   zip and checks that nothing of the PC's user, and not the path of the folder
   it was built in, is in it. It publishes nothing: the zip and
   `Install-BuildZ3R0.cmd` are attached by hand to a release tagged `v<x.y.z>`.
+  Versions are dates: 2026.12.9 is the release of 9 December 2026.
 
 ### The launcher window
 
@@ -1095,9 +1101,10 @@ The rules:
   same settings differ a lot from run to run, so give three runs or more.
 - **A new switch is off by default** unless you measured that it helps; say
   what you measured.
-- **Changes reach `main` through pull requests.** The branch is protected:
-  a pull request needs one approval and a passing check run, and `main`
-  cannot be force-pushed or deleted.
+- **Changes reach `main` through pull requests.** A pull request needs one
+  approval and a passing check run, and `main` is never force-pushed or
+  deleted. While the repository is private this is a rule, not a lock:
+  GitHub's free plan enforces branch protection only on public repositories.
 - **Check before you send.** Every pull request is built and tested
   automatically; the first one from a new contributor starts once the owner
   allows it. Run the same checks yourself first:
@@ -1109,7 +1116,9 @@ The rules:
   ```
 
   The automatic run has no graphics card, and on a PC that has one some
-  tests run on the card. On the RX 9070 XT one `victory-shader` test
+  tests run on the card. Two hardware ray tracing tests also need DXC's
+  `dxcompiler.dll` on the path (the Vulkan SDK has one) and pass without
+  running when it is missing, as on GitHub's runners. On the RX 9070 XT one `victory-shader` test
   (`the_record_count_of_a_structured_buffer_read_by_index`) stops the test
   program with an access violation; why is not yet known. The asset-policy
   test in `xtask` fails while files it does not allow lie in your checkout,
