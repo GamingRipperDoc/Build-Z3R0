@@ -98,5 +98,8 @@ try {
 } finally { $archive.Dispose() }
 Remove-Item -LiteralPath $stage -Recurse -Force
 Write-Host ('Made {0} ({1:N1} MB, {2} files).' -f $zip, ((Get-Item -LiteralPath $zip).Length / 1MB), $files.Count)
+# shortcut: victory-core keeps its source folder (env!("CARGO_MANIFEST_DIR"), for its check that keeps game data out
+# of the source tree), which no rustc flag remaps; said here, until that check takes the root some other way.
+if (-not $PSBoundParameters.ContainsKey('Program')) { Write-Host "The program holds the folder it was built in: $repo\crates\victory-core. Build releases in a folder whose name may be shown." }
 Write-Host 'To publish it (by hand; this script publishes nothing): a release of GamingRipperDoc/Build-Z3R0 tagged'
 Write-Host "v$Version, with this zip and Install-BuildZ3R0.cmd attached."
