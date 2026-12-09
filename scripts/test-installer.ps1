@@ -360,8 +360,13 @@ class StandIn {
     # question itself prints nothing when the input is redirected). shortcut: timed, so a slow PC can make it fail
     # (one "Waiting for"), never pass without that check.
     $lockName = 'Local\BuildZ3R0-' + (-join ([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($inst.ToLowerInvariant())) | ForEach-Object { $_.ToString('x2') }))
-    $standIn = { $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru)) }
-    $places = { "$(Get-Snapshot $menuDir)|$(Get-Snapshot $deskDir)|$(Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue | Out-String)" }
+    $standIn = { $p = Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru; $started.Add($p); $p.Id }
+    # The shortcuts' files and the uninstall entry's values with their kinds, compared with case (-ceq).
+    $places = {
+        $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+        $values = if ($k) { @($k.GetValueNames() | Sort-Object | ForEach-Object { "$_=$($k.GetValueKind($_)):$($k.GetValue($_))" }) -join '|' } else { 'none' }
+        "$(Get-Snapshot $menuDir)|$(Get-Snapshot $deskDir)|$values"
+    }
     $asked = @(
         @{ What = 'install over it (unpacked, then checked again)'; Arguments = @('-Zip', $v100, '-Dir', $inst); Answers = @('y') }
         @{ What = 'uninstall'; Arguments = @('uninstall', '-Dir', $inst); Answers = @('y', 'n') }
@@ -369,7 +374,7 @@ class StandIn {
     foreach ($a in $asked) {
         $before = Get-Snapshot $inst; $placesBefore = & $places
         $all = @($a.Arguments) + @('-StartMenu', $menuDir, '-Desktop', $deskDir, '-UninstallKey', $key)
-        & $standIn
+        $firstId = & $standIn
         $s = Start-Program $cmdExe ('/c ""{0}" {1}"' -f $installerCmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' '))
         $m = $null; $until = [DateTime]::Now.AddSeconds(60)
         while (-not [Threading.Mutex]::TryOpenExisting($lockName, [ref]$m) -and -not $s.P.HasExited -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 100 }
@@ -377,13 +382,14 @@ class StandIn {
         Start-Sleep -Seconds 6
         Stop-Started
         Start-Sleep -Seconds 6
-        & $standIn
+        $secondId = & $standIn
         foreach ($answer in $a.Answers) { $s.P.StandardInput.WriteLine($answer) }
         $s.P.StandardInput.Close()
         $r = Wait-Program $s
         Stop-Started
-        $waits = [regex]::Matches($r.All, 'Waiting for').Count
-        Check "$($a.What) with a launcher opened at its question" "$waits $($r.Code -ne 0) $($r.All -match 'the launcher') $((Get-Snapshot $inst) -eq $before) $((& $places) -eq $placesBefore)" "2 True True True True$(if ($waits -ne 2) { " $($r.All)" })"
+        # The first check waited for the first stand-in, then the check made again for the second, which it refused.
+        $waits = "$($r.All -match "Waiting for the launcher \($firstId\) to close[\s\S]*Waiting for the launcher \($secondId\) to close") $($r.All -match "\(the launcher \($secondId\)\): close it")"
+        Check "$($a.What) with a launcher opened at its question" "$waits $($r.Code -ne 0) $((Get-Snapshot $inst) -ceq $before) $((& $places) -ceq $placesBefore)" "True True True True True$(if ($waits -ne 'True True') { " $($r.All)" })"
     }
 
     # Uninstall by the install's own copy (as Apps and features does), keeping the settings.

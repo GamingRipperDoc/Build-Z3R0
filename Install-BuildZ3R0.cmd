@@ -16,7 +16,7 @@ setlocal
 set "BZ3R0_SELF=%~f0"
 set "BZ3R0_CWD=%CD%"
 cd /d "%TEMP%"
-rem %RANDOM% starts from the clock, so runs started in the same second draw the same names: the copy is made only under
+rem cmd's RANDOM starts from the clock, so runs started in the same second draw the same names: the copy is made only under
 rem a name no file has yet (exit code 2 when one has), and a taken name draws the next one, 20 times at most. A RANDOM
 rem set in the environment would hide cmd's own, so it goes; "-run-" is a name no earlier installer drew.
 set "RANDOM="
