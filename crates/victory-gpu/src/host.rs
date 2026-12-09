@@ -888,6 +888,12 @@ pub fn on_failure(report: fn(&str) -> !) {
     card_lost::test_loss();
 }
 
+/// Whether `now`, a sum of counts that only grow, changed since the last
+/// look at `seen` (0 at the start: counts that stayed 0 never did).
+fn grew(seen: &std::sync::atomic::AtomicU64, now: u64) -> bool {
+    seen.swap(now, Ordering::Relaxed) != now
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
@@ -1173,6 +1179,16 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A line of counts is written when they grew, never while all are 0.
+    #[test]
+    fn a_count_line_is_written_only_when_its_counts_grew() {
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        assert!(!super::grew(&seen, 0));
+        assert!(super::grew(&seen, 3));
+        assert!(!super::grew(&seen, 3));
+        assert!(super::grew(&seen, 4));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -11388,16 +11404,21 @@ impl Meter {
                     crate::resource::census_status(memory);
                 }
                 // Slots made while the card had no room (`VICTORY_HOLES_WHEN_FULL`), with or without
-                // the room line above.
+                // the room line above; only when a count grew since the last one (a card that
+                // always had room writes none).
                 let [placed, turned, level, alias] = crate::pool::HOLES_FULL.each_ref().map(|n| n.load(Ordering::Relaxed));
                 let [piece, copy, replace, aliased, no] = crate::draw::HOLES_SERVE.each_ref().map(|n| n.load(Ordering::Relaxed));
-                tracing::info!(
-                    "textures picked by index while the card had no room, since the start: {placed} placed in a free piece \
-                     of a block, {turned} turned away (no piece, or one that would leave less than a block free), {level} \
-                     held for a copy with more levels, {alias} held for an alias's copy; looks by what they needed: {piece} \
-                     a piece, {copy} nothing new, {replace} a copy replaced, {aliased} an alias, {no} not a texture the \
-                     title fills"
-                );
+                static HOLES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let all = placed + turned + level + alias + piece + copy + replace + aliased + no;
+                if grew(&HOLES_SEEN, all) {
+                    tracing::info!(
+                        "textures picked by index while the card had no room, since the start: {placed} placed in a free piece \
+                         of a block, {turned} turned away (no piece, or one that would leave less than a block free), {level} \
+                         held for a copy with more levels, {alias} held for an alias's copy; looks by what they needed: {piece} \
+                         a piece, {copy} nothing new, {replace} a copy replaced, {aliased} an alias, {no} not a texture the \
+                         title fills"
+                    );
+                }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
