@@ -9,10 +9,12 @@ the code is other people's work, under the GPL-3.0 (see [Credits](#credits)). Wh
 the choice of changes that make it run on this PC, a few fixes, AMD FSR, some
 diagnostic switches, and the measurements below.
 
-The first release, **2026.12.9** (9 December 2026), is on the
-[releases page](https://github.com/GamingRipperDoc/Build-Z3R0/releases/latest):
-download `Install-BuildZ3R0.cmd` and double-click it. See [Install](#install),
-also for what it needs while the repository is private.
+The first release is
+[2026.12.9](https://github.com/GamingRipperDoc/Build-Z3R0/releases/tag/v2026.12.9)
+(9 December 2026); newer ones are on the
+[releases page](https://github.com/GamingRipperDoc/Build-Z3R0/releases). Download
+`Install-BuildZ3R0.cmd` from the newest and double-click it. See
+[Install](#install), also for what it needs while the repository is private.
 
 Forks, tests on other PCs and pull requests are welcome: see
 [Contributing](#contributing) for the rules and for where help is wanted

@@ -57,3 +57,7 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# (hwrt.rs tests look for dxcompiler.dll where the loader looks, with SearchPathW; tests only.)
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }

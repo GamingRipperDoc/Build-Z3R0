@@ -3645,6 +3645,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::Dxc::*;
+    use windows::Win32::Storage::FileSystem::SearchPathW;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{GUID, HRESULT as WinHr, PCWSTR};
 
@@ -3694,7 +3695,8 @@ mod tests {
         assert_eq!(budget_of(Some("nonsense")), 768 << 20);
     }
 
-    /// None when there is no dxcompiler.dll to load (GitHub's runners have none on their path).
+    /// None when no dxcompiler.dll is anywhere the loader looks (GitHub's runners have none);
+    /// one that is there but does not load is a failure, not a skip.
     fn dxc_compile_and_disasm(
         source: &str,
         entry: &str,
@@ -3706,8 +3708,11 @@ mod tests {
             *mut *mut std::ffi::c_void,
         ) -> WinHr;
         unsafe {
-            let Ok(module) = LoadLibraryW(windows::core::w!("dxcompiler.dll")) else {
-                return None;
+            let name = windows::core::w!("dxcompiler.dll");
+            let module = match LoadLibraryW(name) {
+                Ok(module) => module,
+                Err(_) if SearchPathW(None, name, None, None, None) == 0 => return None,
+                Err(e) => panic!("dxcompiler.dll is there but does not load: {e}"),
             };
             let sym = GetProcAddress(module, windows::core::s!("DxcCreateInstance"))
                 .expect("DxcCreateInstance");
@@ -3817,7 +3822,6 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
 
         const HLSL: &str = r#"
 #define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), SRV(t0, space=1), UAV(u0, space=1), RootConstants(num32BitConstants=4, b0, space=0)"
@@ -3847,6 +3851,8 @@ void main() {
         let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
             return;
         };
+        // (After DXC: without it the test is skipped, whatever the card.)
+        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
         let mgr = manager().expect("HwRtManager init");
         assert_ne!(mgr.empty_tlas.gpu_va, 0);
 
@@ -4006,7 +4012,6 @@ void main() {
         let Some(host) = crate::host::host() else {
             return;
         };
-        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
 
         const HLSL: &str = r#"
 #define RS "SRV(t0, space=1), UAV(u0, space=1)"
@@ -4030,6 +4035,8 @@ void main() {
         let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
             return;
         };
+        // (After DXC: without it the test is skipped, whatever the card.)
+        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
         let mgr = manager().expect("HwRtManager init");
 
         // Two dynamic triangles initially at z = 0.0 (tri A) and z = 5.0 (tri B).
