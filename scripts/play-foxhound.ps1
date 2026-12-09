@@ -86,7 +86,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $menu = [ordered]@{}
 if (Test-Path -LiteralPath $menuFile) {
-    foreach ($line in Get-Content -LiteralPath $menuFile) {
+    # (UTF-8, as the menu writes it: Windows PowerShell would read it as ANSI.)
+    foreach ($line in Get-Content -LiteralPath $menuFile -Encoding UTF8) {
         if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }

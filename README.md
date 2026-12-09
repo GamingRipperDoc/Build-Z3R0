@@ -174,11 +174,9 @@ double-click it.
 - **It uses the Windows PowerShell that comes with Windows.** It runs with
   `-ExecutionPolicy Bypass` for that run only and never changes the policy.
 - **Making a release.** `scripts\make-release.ps1 -Version <x.y.z>` builds the
-  zip and checks that nothing of the PC's user is in it. The program does keep
-  the path of the folder it was built in (the check that keeps game data out of
-  the source tree uses it), so build releases in a folder whose name may be
-  shown. It publishes nothing: the zip and `Install-BuildZ3R0.cmd` are attached
-  by hand to a release tagged `v<x.y.z>`.
+  zip and checks that nothing of the PC's user, and not the path of the folder
+  it was built in, is in it. It publishes nothing: the zip and
+  `Install-BuildZ3R0.cmd` are attached by hand to a release tagged `v<x.y.z>`.
 
 ### The launcher window
 

@@ -11,7 +11,8 @@
 # scripts\ and docs\, version.txt and release-files.txt (every file in the zip). Text files come from git ls-files,
 # so nothing untracked gets in: no settings, victory.toml, AMD's or NVIDIA's files, logs or anything of the game.
 # Before zipping, every file is searched for this PC's user profile path (and its 8.3 form), the profile folder's
-# name and git's user.email, in ASCII, UTF-8 and UTF-16; a hit stops it, naming the file and not the value.
+# name, git's user.email and this tree's own path (the build leaves it out of the program), in ASCII, UTF-8 and
+# UTF-16; a hit stops it, naming the file and not the value.
 # ASCII only: Windows PowerShell 5.1 reads a script without a byte-order mark as ANSI.
 param(
     [Parameter(Mandatory)][string]$Version,
@@ -26,7 +27,9 @@ $v = $null
 if ($Version -notmatch '^\d+(\.\d+){1,3}$' -or -not [version]::TryParse($Version, [ref]$v)) { throw "-Version ${Version}: give one like 2026.12.9." }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 $Out = if ($Out) { [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $Out)) } else { Join-Path $target 'zip' }
-if (-not $AllowDirty -and (git -C $repo status --porcelain --untracked-files=no)) { throw 'Tracked files have changes not committed: commit them first (-AllowDirty makes a trial zip anyway).' }
+$dirty = @(git -C $repo status --porcelain --untracked-files=no)
+if ($LASTEXITCODE -ne 0) { throw "git status did not run in $repo." }
+if (-not $AllowDirty -and $dirty.Count) { throw 'Tracked files have changes not committed: commit them first (-AllowDirty makes a trial zip anyway).' }
 if (-not $Runtime) { $Runtime = Join-Path $target 'release\D3D12' }
 $agility = 'D3D12Core.dll', 'd3d12SDKLayers.dll'
 foreach ($n in $agility) { if (-not [IO.File]::Exists((Join-Path $Runtime $n))) { throw "No $n in ${Runtime}: run cargo xtask agility first (it fetches Microsoft's runtime)." } }
@@ -42,17 +45,24 @@ if (-not $Program) {
     # name. (Encoded flags: the profile path can hold spaces.)
     $saved = $env:CARGO_ENCODED_RUSTFLAGS
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~" + [char]0x1f + '-Clink-arg=/PDBALTPATH:%_PDB%'
-    try { cargo build --release --locked -p victory --target-dir $built } finally { $env:CARGO_ENCODED_RUSTFLAGS = $saved }
+    # Nor this tree's folder: crates/victory-core/src/policy.rs leaves it out of a build with this set.
+    $env:VICTORY_NO_SOURCE_ROOT = '1'
+    # (In this tree, whichever folder this was started from.)
+    Push-Location -LiteralPath $repo
+    try { cargo build --release --locked -p victory --target-dir $built }
+    finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $saved; Remove-Item Env:VICTORY_NO_SOURCE_ROOT -ErrorAction SilentlyContinue }
     if ($LASTEXITCODE -ne 0) { throw 'The build did not finish; what went wrong is above.' }
     $Program = Join-Path $built 'release\victory.exe'
 }
 
-$stage = Join-Path $Out "Build-Z3R0-$Version"
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+# (A folder of this run's own: nothing already in -Out is removed.)
+$stage = Join-Path $Out ".stage-$([guid]::NewGuid().ToString('n'))"
 New-Item -ItemType Directory -Force $stage | Out-Null
 $stage = (Get-Item -LiteralPath $stage).FullName
 $roots = 'README.md', 'LICENSE', 'PROVENANCE.md', 'victory.example.toml', '.victory-root'
-$tracked = @(git -C $repo -c core.quotepath=off ls-files) | Where-Object { $_ -match '^[^/]+\.cmd$' -or $roots -ccontains $_ -or $_ -like 'scripts/*' -or $_ -like 'docs/*' }
+$all = @(git -C $repo -c core.quotepath=off ls-files)
+if ($LASTEXITCODE -ne 0) { throw "git ls-files did not run in $repo." }
+$tracked = $all | Where-Object { $_ -match '^[^/]+\.cmd$' -or $roots -ccontains $_ -or $_ -like 'scripts/*' -or $_ -like 'docs/*' }
 foreach ($f in $tracked) {
     $to = Join-Path $stage $f
     New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
@@ -69,13 +79,15 @@ $files = @(@(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | ForEach-O
 # Nothing of this PC's user: each value as given, upper- and lower-cased, in UTF-8 and UTF-16, looked for in the
 # files' bytes read one character a byte (so an ASCII case-insensitive search finds every form). (Not made unique:
 # PowerShell compares strings by culture, which skips the NULs of UTF-16, and would drop those forms.)
-$needles = @()
+# This tree's folder too: what the build was told to leave out.
+$needles = @($repo, ($repo -replace '\\', '/'))
 if ($env:USERPROFILE) {
     $needles += $env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'), (Split-Path $env:USERPROFILE -Leaf)
-    try { $needles += (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:USERPROFILE).ShortPath } catch { }
+    try { $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:USERPROFILE).ShortPath; $needles += $short, ($short -replace '\\', '/') } catch { }
 }
-try { $needles += "$(git config user.email)".Trim() } catch { }
+try { $needles += "$(git -C $repo config user.email)".Trim() } catch { }
 $latin = [Text.Encoding]::GetEncoding(28591)
+# (Not under 3 characters: a name of 1 or 2 matches ordinary bytes of any program; the whole paths are still looked for.)
 $forms = @(foreach ($n in @($needles | Where-Object { $_.Length -ge 3 })) {
     foreach ($s in $n, $n.ToUpperInvariant(), $n.ToLowerInvariant()) {
         foreach ($e in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) { $latin.GetString($e.GetBytes($s)) }
@@ -85,21 +97,26 @@ $hits = @(foreach ($f in $files) {
     $text = $latin.GetString([IO.File]::ReadAllBytes((Join-Path $stage $f)))
     if (@($forms | Where-Object { $text.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { $f }
 })
-if ($hits.Count) { throw "Something of this PC's user (profile path, its name or e-mail) is in: $($hits -join ', '). Nothing was zipped; $stage is left to look at." }
+if ($hits.Count) { throw "Something of this PC's user or this tree's folder (profile path, its name, e-mail, the repository's path) is in: $($hits -join ', '). Nothing was zipped; $stage is left to look at." }
 
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zip = Join-Path $Out "Build-Z3R0-$Version.zip"
-if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-$archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+# (Made under a name of its own, and put in place whole.)
+$partial = "$zip.$([guid]::NewGuid().ToString('n')).partial"
 try {
-    foreach ($f in $files) {
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $stage $f), ($f -replace '\\', '/'), [IO.Compression.CompressionLevel]::Optimal)
-    }
-} finally { $archive.Dispose() }
+    $archive = [IO.Compression.ZipFile]::Open($partial, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in $files) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $stage $f), ($f -replace '\\', '/'), [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+    if ([IO.File]::Exists($zip)) { [IO.File]::Delete($zip) }
+    [IO.File]::Move($partial, $zip)
+} catch {
+    [IO.File]::Delete($partial)
+    throw
+}
 Remove-Item -LiteralPath $stage -Recurse -Force
 Write-Host ('Made {0} ({1:N1} MB, {2} files).' -f $zip, ((Get-Item -LiteralPath $zip).Length / 1MB), $files.Count)
-# shortcut: victory-core keeps its source folder (env!("CARGO_MANIFEST_DIR"), for its check that keeps game data out
-# of the source tree), which no rustc flag remaps; said here, until that check takes the root some other way.
-if (-not $PSBoundParameters.ContainsKey('Program')) { Write-Host "The program holds the folder it was built in: $repo\crates\victory-core. Build releases in a folder whose name may be shown." }
 Write-Host 'To publish it (by hand; this script publishes nothing): a release of GamingRipperDoc/Build-Z3R0 tagged'
 Write-Host "v$Version, with this zip and Install-BuildZ3R0.cmd attached."

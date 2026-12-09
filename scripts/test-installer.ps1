@@ -104,7 +104,11 @@ class StandIn {
 
     # --- make-release.ps1 --------------------------------------------------------------------------------------
     $zips = Join-Path $root 'zips'
+    # (A folder of the person's in -Out, named as the release: it stays.)
+    New-Item -ItemType Directory "$zips\Build-Z3R0-1.0.0" | Out-Null
+    [IO.File]::WriteAllText("$zips\Build-Z3R0-1.0.0\mine.txt", 'mine')
     $r = Invoke-MakeRelease '1.0.0' $standIn $zips
+    Check "make-release: the person's folder in -Out, and no staging folder left" "$(Test-Path "$zips\Build-Z3R0-1.0.0\mine.txt") $(@(Get-ChildItem -LiteralPath $zips -Force -Filter '.stage-*').Count)" 'True 0'
     Check 'make-release: exit code' $r.Code "0$(if ($r.Code -ne 0) { " $($r.All)" })"
     $zipA = Join-Path $zips 'Build-Z3R0-1.0.0.zip'
     $z = [IO.Compression.ZipFile]::OpenRead($zipA)
@@ -122,6 +126,14 @@ class StandIn {
     [IO.File]::WriteAllBytes($leaky, [byte[]](@([IO.File]::ReadAllBytes($standIn)) + @([Text.Encoding]::UTF8.GetBytes("at $profile2\x"))))
     $r = Invoke-MakeRelease '1.0.2' $leaky (Join-Path $root 'zips-leak2') @{ USERPROFILE = $profile2 }
     Check "make-release: a profile's non-ASCII path in UTF-8 refused" "$($r.Code -ne 0) $(Test-Path (Join-Path $root 'zips-leak2\Build-Z3R0-1.0.2.zip'))" 'True False'
+    [IO.File]::WriteAllBytes($leaky, [byte[]](@([IO.File]::ReadAllBytes($standIn)) + @([Text.Encoding]::ASCII.GetBytes("at $repo\crates\victory-core"))))
+    $r = Invoke-MakeRelease '1.0.3' $leaky (Join-Path $root 'zips-leak3')
+    Check "make-release: the tree's own path refused" "$($r.Code -ne 0) $(Test-Path (Join-Path $root 'zips-leak3\Build-Z3R0-1.0.3.zip'))" 'True False'
+    # Started from another folder: the tree it belongs to is still the one packed.
+    $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Version 1.0.4 -Program "{1}" -Runtime "{2}" -Out zips-elsewhere -AllowDirty' -f (Join-Path $PSScriptRoot 'make-release.ps1'), $standIn, $runtimeDir) $root
+    $z = $null; $n = 0
+    if (Test-Path "$root\zips-elsewhere\Build-Z3R0-1.0.4.zip") { $z = [IO.Compression.ZipFile]::OpenRead("$root\zips-elsewhere\Build-Z3R0-1.0.4.zip"); try { $n = $z.Entries.Count } finally { $z.Dispose() } }
+    Check 'make-release from another folder' "$($r.Code) $n" "0 $($names.Count)"
 
     # --- Releases made from it -----------------------------------------------------------------------------------
     $base = [ordered]@{}
@@ -165,6 +177,8 @@ class StandIn {
         'an entry CON.txt' = New-Release 'r-con' '1.0.0' @{ 'docs\CON.txt' = 'x' }
         'an entry with ~' = New-Release 'r-tilde' '1.0.0' @{ 'scripts\LAUNCH~1.PS1' = 'x' }
         'an entry twice' = New-Release 'r-twice' '1.0.0' -twice 'LICENSE'
+        'an entry under install-places.txt' = New-Release 'r-places' '1.0.0' @{ 'install-places.txt\x' = 'x' }
+        'an entry under victory.toml' = New-Release 'r-toml' '1.0.0' @{ 'victory.toml\x' = 'x' }
     }
     foreach ($what in $cases.Keys) {
         $dir = Join-Path $refused ([guid]::NewGuid().ToString('n'))
@@ -220,8 +234,12 @@ class StandIn {
     function Get-PlayerMarks { (@($player | ForEach-Object { Join-Path $inst $_ }) + "$inst\amd-sdk\x.dll", "$local\victory\launcher.json", "$local\victory\cache\shaders\x" | ForEach-Object { Get-Mark $_ }) -join ',' }
     $marks = Get-PlayerMarks
 
+    # (A file of the player's at the name the installer once used for its temporary file: left as it is.)
+    [IO.File]::WriteAllText("$inst\version.txt.new", 'the player''s')
     $r = Invoke-Installer @('update', '-Zip', $v110, '-Dir', $inst)
     Check 'update to 1.1.0: exit code' $r.Code "0$(if ($r.Code -ne 0) { " $($r.All)" })"
+    Check "update to 1.1.0: the player's version.txt.new" ([IO.File]::ReadAllText("$inst\version.txt.new")) "the player's"
+    Remove-Item -LiteralPath "$inst\version.txt.new"
     Check 'update to 1.1.0: version.txt and entry' "$([IO.File]::ReadAllText("$inst\version.txt").Trim()) $((Get-ItemProperty -LiteralPath $key).DisplayVersion)" '1.1.0 1.1.0'
     Check 'update to 1.1.0: the file only 1.0.0 had' (Test-Path "$inst\docs\only-in-1.0.txt") $false
     Check "update to 1.1.0: the player's files" (Get-PlayerMarks) $marks
@@ -290,6 +308,11 @@ class StandIn {
     Write-SettingsFile "$inst\victory-settings.txt" ([ordered]@{ VICTORY_MENU_FPS = '60' })
     $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
     Check 'the launcher after a saved row' "$($r.Out -match 'Choices\s+: series-s\|.*\|v=1\.2\.0, frame rate 60') $($r.Out -match 'Install\s+: version 1\.2\.0')" 'True True'
+    # An install whose version.txt is not there (a first install cut short): not whole, nothing to start.
+    Move-Item -LiteralPath "$inst\version.txt" "$root\version.txt.away"
+    $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
+    Move-Item -LiteralPath "$root\version.txt.away" "$inst\version.txt"
+    Check 'the launcher without version.txt' "$($r.Out -match 'Install\s+: not whole') $($r.Out -match 'Program\s+: missing')" 'True True'
     # The installed launcher's window, its Settings page and the release notes, drawn into pictures (as a start
     # builds them; -Check stops before).
     foreach ($page in 'main', 'settings', 'notes') {
@@ -327,12 +350,33 @@ class StandIn {
     $r = Invoke-Installer @('-Zip', $zipA, '-Dir', $inst2) -places @('-StartMenu', $menu2, '-Desktop', $desk2, '-UninstallKey', $key2)
     Check 'install with its own places' "$($r.Code) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path -LiteralPath $key2)" '0 True True True'
     $s = $shell.CreateShortcut("$elsewhere\Build Z3R0.lnk"); $s.TargetPath = "$inst2\VIctory-Launcher.cmd"; $s.Save()
-    # The registered command itself, from another folder, told to ask nothing.
+    # An uninstall stopped by a file in use keeps what runs it again: the entry, the shortcuts, the installer, the list.
+    $open = [IO.File]::Open("$inst2\README.md", 'Open', 'Read', 'None')
+    try { $r = Invoke-Installer @('uninstall', '-Dir', $inst2) -places @('-StartMenu', $menu2, '-Desktop', $desk2, '-UninstallKey', $key2) } finally { $open.Dispose() }
+    Check 'uninstall stopped by a file in use' "$($r.Code -ne 0) $(Test-Path -LiteralPath $key2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path "$inst2\Install-BuildZ3R0.cmd") $(Test-Path "$inst2\release-files.txt")" 'True True True True True True'
+    # The registered command itself, from another folder, told to ask nothing (and finishing that uninstall).
     $u = "$((Get-ItemProperty -LiteralPath $key2).UninstallString)"
     $at = $u.IndexOf('" ')
     $r = Invoke-Program $u.Substring(1, $at - 1) ($u.Substring($at + 2).TrimEnd('"') + ' -Yes"') $elsewhere
     Check 'the registered uninstall' "$($r.Code) $(Test-Path $inst2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path -LiteralPath $key2) $(Test-Path "$elsewhere\Build Z3R0.lnk")" '0 False False False False True'
     Check 'the registered uninstall: no batch error' ($r.All -match 'cannot be found|cannot find the batch') $false
+
+    # Two installs with the same places: the second takes the entry and the shortcuts over, an update of the first
+    # leaves them to it, and uninstalling the first leaves them too.
+    $instA = Join-Path $root 'inst-a'; $instB = Join-Path $root 'inst-b'
+    $menuAB = Join-Path $root 'menu-ab'; $deskAB = Join-Path $root 'desk-ab'; $keyAB = "$testKey\UninstallAB"
+    $placesAB = @('-StartMenu', $menuAB, '-Desktop', $deskAB, '-UninstallKey', $keyAB)
+    $codes = @(
+        (Invoke-Installer @('-Zip', $zipA, '-Dir', $instA) -places $placesAB).Code
+        (Invoke-Installer @('-Zip', $zipA, '-Dir', $instB) -places $placesAB).Code
+        (Invoke-Installer @('update', '-Zip', $v110, '-Dir', $instA) -places $placesAB).Code
+    ) -join ','
+    $k = Get-ItemProperty -LiteralPath $keyAB
+    Check 'an update of the first of two installs' "$codes $($k.InstallLocation)|$($k.DisplayVersion) $($shell.CreateShortcut("$menuAB\Build Z3R0.lnk").TargetPath) $([IO.File]::ReadAllText("$instA\version.txt").Trim())" "0,0,0 $instB|1.0.0 $instB\VIctory-Launcher.cmd 1.1.0"
+    $r = Invoke-Installer @('uninstall', '-Dir', $instA) -places $placesAB
+    Check 'uninstalling the first of two installs' "$($r.Code) $(Test-Path $instA) $(Test-Path -LiteralPath $keyAB) $(Test-Path "$menuAB\Build Z3R0.lnk") $(Test-Path "$deskAB\Build Z3R0.lnk")" '0 False True True True'
+    $r = Invoke-Installer @('uninstall', '-Dir', $instB) -places $placesAB
+    Check 'uninstalling the second' "$($r.Code) $(Test-Path $instB) $(Test-Path -LiteralPath $keyAB) $(Test-Path "$menuAB\Build Z3R0.lnk") $(Test-Path "$deskAB\Build Z3R0.lnk")" '0 False False False False'
 
     $r = Invoke-Installer @('-Zip', 'Build-Z3R0-1.0.0.zip', '-Dir', '..\inst3') -cwd $zips
     Check 'relative -Zip and -Dir' "$($r.Code) $(if (Test-Path "$root\inst3\version.txt") { [IO.File]::ReadAllText("$root\inst3\version.txt").Trim() })" '0 1.0.0'

@@ -29,12 +29,14 @@ function Write-SettingsFile([string]$path, [Collections.IDictionary]$changed) {
     $text = New-Object Text.StringBuilder
     [void]$text.Append("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).`r`n")
     foreach ($p in $pairs) { [void]$text.Append("$($p.Key)=$($p.Value)`r`n") }
-    $partial = "$path.$PID.partial"
-    [IO.File]::WriteAllText($partial, $text.ToString(), (New-Object Text.UTF8Encoding($false)))
+    # (A temporary file of this call's own, made new: nothing already there is written over or through.)
+    $partial = "$path.$([guid]::NewGuid().ToString('n')).partial"
+    $s = New-Object IO.FileStream($partial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
+        try { $b = (New-Object Text.UTF8Encoding($false)).GetBytes($text.ToString()); $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
         if ([IO.File]::Exists($path)) { [IO.File]::Replace($partial, $path, [NullString]::Value) } else { [IO.File]::Move($partial, $path) }
     } catch {
-        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        [IO.File]::Delete($partial)
         throw
     }
 }

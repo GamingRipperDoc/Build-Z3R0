@@ -36,7 +36,8 @@ $runtime = Join-Path $repo 'target\release\D3D12\D3D12Core.dll'
 # An install made by Install-BuildZ3R0.cmd (a git checkout has neither file): it holds no sources to build.
 $isInstall = [IO.File]::Exists((Join-Path $repo 'release-files.txt'))
 $installVersion = $null
-if ($isInstall) { try { $installVersion = [IO.File]::ReadAllText((Join-Path $repo 'version.txt')).Trim() } catch { $installVersion = 'unknown' } }
+# (The installer writes version.txt last: an install without a version that reads is not whole.)
+if ($isInstall) { try { $installVersion = [version]([IO.File]::ReadAllText((Join-Path $repo 'version.txt')).Trim() -replace '^v', '') } catch { } }
 $installer = Join-Path $repo 'Install-BuildZ3R0.cmd'
 . (Join-Path $PSScriptRoot 'settings-file.ps1')
 
@@ -283,7 +284,7 @@ function Get-Needs([string]$gameDir, $system, $card) {
     $cargo = [bool](Find-Cargo)
     $repair = 'Missing from the install: run Install-BuildZ3R0.cmd again to repair it.'
     if ($isInstall) {
-        $needs.program = if (Test-Path -LiteralPath $program) { @{ state = 'ok'; text = "Installed: version $installVersion." } } else { @{ state = 'missing'; text = $repair } }
+        $needs.program = if ($installVersion -and (Test-Path -LiteralPath $program)) { @{ state = 'ok'; text = "Installed: version $installVersion." } } else { @{ state = 'missing'; text = $repair } }
     } elseif (Test-Path -LiteralPath $program) {
         $needs.program = @{ state = 'ok'; text = ('Built on {0:yyyy-MM-dd HH:mm}.' -f (Get-Item -LiteralPath $program).LastWriteTime) }
         if ($cargo) { $needs.program.button = 'Build again'; $needs.program.work = 'build' }
@@ -381,7 +382,7 @@ $menuOurs = 'VICTORY_MENU_CONSOLE', 'VICTORY_MENU_RT', 'VICTORY_MENU_RES', 'VICT
 function Get-MenuSaved {
     $saved = [ordered]@{}
     if (Test-Path -LiteralPath $menuFile) {
-        foreach ($l in Get-Content -LiteralPath $menuFile) { if ($l -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $saved[$Matches[1]] = $Matches[2].Trim() } }
+        foreach ($l in Get-Content -LiteralPath $menuFile -Encoding UTF8) { if ($l -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $saved[$Matches[1]] = $Matches[2].Trim() } }
     }
     $saved
 }
@@ -408,7 +409,8 @@ function Add-MenuChoices($c, $m) {
 # Before a start: the file without the lines for what this window chooses (the file goes when nothing else is in it).
 function Clear-MenuChoices {
     if (-not (Test-Path -LiteralPath $menuFile)) { return }
-    $lines = @(Get-Content -LiteralPath $menuFile)
+    # (The menu writes UTF-8; Windows PowerShell would read it as ANSI, and write a value outside ASCII back wrong.)
+    $lines = @(Get-Content -LiteralPath $menuFile -Encoding UTF8)
     $kept = @($lines | Where-Object { -not ($_ -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=' -and $menuOurs -contains $Matches[1]) })
     if ($kept.Count -eq $lines.Count) { return }
     if (@($kept | Where-Object { $_ -match '^\s*VICTORY_' }).Count) { [IO.File]::WriteAllLines($menuFile, [string[]]$kept, (New-Object Text.UTF8Encoding($false))) }
@@ -442,7 +444,7 @@ $choice.frameGen = if ($choice.frameGen -is [bool]) { if ($choice.frameGen) { 2 
 Add-MenuChoices $choice
 
 if ($Check) {
-    "Install        : $(if ($isInstall) { "version $installVersion" } else { 'none (a git checkout)' })"
+    "Install        : $(if ($installVersion) { "version $installVersion" } elseif ($isInstall) { 'not whole (no version.txt that reads)' } else { 'none (a git checkout)' })"
     "Windows        : $($system.Windows) $($system.Detail)"
     "Processor      : $($system.Processor) ($($system.Threads) threads)"
     "Memory         : $($system.MemoryGB) GB"
@@ -701,8 +703,8 @@ function Update-Window {
     $forget.Visible = [bool]$others.Count
 
     # What stands in the way of a start, and what to say at the bottom.
-    $built = Test-Path -LiteralPath $program
-    $ready = $script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
+    $built = $script:needs.program.state -eq 'ok'
+    $ready =$script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
     $preload.Enabled = $ready -and -not $busy
     $play.Enabled = $ready -and -not $busy
     $settingsButton.Enabled = $built -and -not $busy
@@ -829,6 +831,11 @@ function Save-Page {
         $now = Get-Picked $p.rows[$var]
         if ($now -cne $p.start[$var]) { $changed[$var] = if ($now -eq $playDefault) { $null } else { $now } }
     }
+    # The upscalers are saved as a pair: the file may still hold the other one, and FSR goes over DLSS at a start.
+    $pair = 'VICTORY_MENU_DLSS', 'VICTORY_MENU_FSR'
+    if (@($pair | Where-Object { $changed.Contains($_) }).Count) {
+        foreach ($k in $pair) { if ($p.rows.Contains($k) -and -not $changed.Contains($k)) { $changed[$k] = Get-Picked $p.rows[$k] } }
+    }
     if (-not $changed.Count) { return $true }
     try { Write-SettingsFile $menuFile $changed }
     catch { [void][Windows.Forms.MessageBox]::Show("The settings were not saved: $($_.Exception.Message)", $caption); return $false }
@@ -927,7 +934,7 @@ function Show-Settings([string]$picture) {
 $newer = $null      # the newer release found: version, tag, notes
 $checking = $null   # the check while it runs: its output, read as it comes, and when to give up
 function Start-UpdateCheck {
-    if (-not $isInstall -or -not [IO.File]::Exists($installer)) { return }
+    if (-not $installVersion -or -not [IO.File]::Exists($installer)) { return }
     try {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
@@ -945,7 +952,7 @@ function Start-UpdateCheck {
 # What the check answered: a newer version gets the link at the top, a failure a grey line (its reason as tip).
 function Show-Offer($a) {
     if ($a -and $a.version) {
-        try { $there = [version]"$($a.version)"; $here = [version]$installVersion } catch { return }
+        try { $there = [version]("$($a.version)" -replace '^v', ''); $here = $installVersion } catch { return }
         if ($there -gt $here) { $script:newer = $a; $update.Text = "Version $($a.version) is out"; $update.Visible = $true }
         return
     }
@@ -980,6 +987,7 @@ function Show-Notes([string]$picture) {
     $not = Add-Button $d 'Not now' 456 322 92 30
     $now.DialogResult = 'Yes'; $not.DialogResult = 'No'
     $d.CancelButton = $not
+    $d.ActiveControl = $not   # (not the notes, which would open all selected)
     $now.Enabled = $null -eq $script:work
     if ($picture) { Save-Picture $d $picture; return }
     $answer = $d.ShowDialog($form)

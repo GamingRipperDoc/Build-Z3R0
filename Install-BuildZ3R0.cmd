@@ -101,7 +101,9 @@ function Test-ReleasePath([string]$rel) {
     foreach ($part in $rel.Split([char]'\')) {
         if ($part -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $part.EndsWith('.') -or $part -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') { return $false }
     }
-    $rel -notin $kept -and $rel -ne $places -and -not @($fetched | Where-Object { $rel -eq $_ -or $rel -like "$_\*" }).Count
+    # (Their names are reserved whole: no release file goes under one either.)
+    $first = $rel.Split([char]'\')[0]
+    $first -notin $kept -and $first -ne $places -and $first -notin $fetched
 }
 
 # A list of release paths as a whole: each allowed, none twice (case ignored), none the folder of another.
@@ -179,11 +181,18 @@ function Remove-Listed([string]$rel) {
     }
 }
 
-# A small file written whole: a temporary file first, then put in its place.
+# A small file written whole: a temporary file of this run's own (made new, so nothing there is written over or
+# through), then put in its place.
 function Write-Atomic([string]$path, [string]$text) {
-    $tmp = "$path.new"
-    [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
-    if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
+    $tmp = "$path.$([guid]::NewGuid().ToString('n')).new"
+    $s = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try { $b = (New-Object Text.UTF8Encoding($false)).GetBytes($text); $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
+    } catch {
+        [IO.File]::Delete($tmp)
+        throw
+    }
 }
 
 # What runs from the install: its programs (the game, a preload) and its launcher windows, which are Windows'
@@ -323,7 +332,11 @@ function Set-Places([version]$version, [bool]$links) {
             $s.Save()
         }
     }
-    # shortcut: one registered install per user: an install elsewhere takes the key (and the shortcuts' names) over.
+    Write-Atomic (Join-Path $Dir $places) (Join-Lines (@("key=$($p.Key)") + @($p.Shortcuts | ForEach-Object { "shortcut=$_" })))
+    # shortcut: one registered install per user: an install elsewhere takes the key (and the shortcuts' names) over,
+    # and an update leaves a key another install took over as it is.
+    $owner = if (Test-Path -LiteralPath $p.Key) { "$((Get-ItemProperty -LiteralPath $p.Key).InstallLocation)".TrimEnd('\') } else { '' }
+    if (-not $links -and $owner -and $owner -ne $Dir) { return }
     New-Item -Path $p.Key -Force | Out-Null
     $cmd = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
     $size = [int]((Get-ChildItem -LiteralPath $Dir -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1KB)
@@ -334,7 +347,6 @@ function Set-Places([version]$version, [bool]$links) {
     foreach ($k in $text.Keys) { New-ItemProperty -Path $p.Key -Name $k -Value $text[$k] -PropertyType String -Force | Out-Null }
     foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $p.Key -Name $k -Value 1 -PropertyType DWord -Force | Out-Null }
     New-ItemProperty -Path $p.Key -Name EstimatedSize -Value $size -PropertyType DWord -Force | Out-Null
-    Write-Atomic (Join-Path $Dir $places) (Join-Lines (@("key=$($p.Key)") + @($p.Shortcuts | ForEach-Object { "shortcut=$_" })))
 }
 
 # --- Install, update, uninstall -----------------------------------------------------------------------------------
@@ -363,6 +375,7 @@ function Install-Files($new, [string[]]$oldList, [string]$zipFile, [string]$work
     try {
         foreach ($e in $z.Entries) {
             if (-not $e.Name) { continue }
+            if (-not $newSet.ContainsKey($e.FullName.Replace('/', '\'))) { throw "The zip changed while the installer was working: nothing was changed." }
             $to = Join-Path $stage $e.FullName.Replace('/', '\')
             New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($to)) | Out-Null
             [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
@@ -430,6 +443,13 @@ function Install-Release {
                 $zipFile = Save-Release $release $work
                 $new = Read-Zip $zipFile
                 if ($new.Version -ne $want) { throw "The download is named $want but holds $($new.Version): nothing was changed." }
+            } else {
+                # Checked again and unpacked from a copy of this run's own: the zip given cannot change in between.
+                $copy = Join-Path $work 'release.zip'
+                [IO.File]::Copy($zipFile, $copy)
+                $zipFile = $copy
+                $new = Read-Zip $zipFile
+                if ($new.Version -ne $want) { throw "The zip changed while the installer was working: nothing was changed." }
             }
             Say "Installing Build Z3R0 $($new.Version) into $Dir ..."
             Install-Files $new $oldList $zipFile $work
@@ -456,6 +476,17 @@ function Uninstall-Release {
             $settings = (Read-Host 'Remove your settings too (what the F1 menu and the launcher saved)? [y/N]') -match '^\s*(y|yes)\s*$'
         }
         $p = Read-Places
+        # The program first. The shortcuts, the entry, this installer and its list go only once it is gone, so a run
+        # stopped by a file in use can be run again (from Apps and features too).
+        $last = 'Install-BuildZ3R0.cmd', 'release-files.txt'
+        foreach ($f in $list) { if ($last -notcontains $f) { Remove-Listed $f } }
+        foreach ($d in $fetched) {
+            $full = Join-Path $Dir $d
+            $i = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+            if (-not $i) { continue }
+            # (A junction or link: only it goes, not what it leads to.)
+            if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($full) } else { [IO.Directory]::Delete($full, $true) }
+        }
         foreach ($l in $p.Shortcuts) {
             if (-not [IO.File]::Exists($l)) { continue }
             $target = (New-Object -ComObject WScript.Shell).CreateShortcut($l).TargetPath
@@ -464,21 +495,15 @@ function Uninstall-Release {
         if ((Test-Path -LiteralPath $p.Key) -and "$((Get-ItemProperty -LiteralPath $p.Key).InstallLocation)".TrimEnd('\') -eq $Dir) {
             Remove-Item -LiteralPath $p.Key -Recurse -Force
         }
-        foreach ($f in $list) { if ($f -ne 'release-files.txt') { Remove-Listed $f } }
-        foreach ($d in $fetched) {
-            $full = Join-Path $Dir $d
-            $i = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-            if (-not $i) { continue }
-            # (A junction or link: only it goes, not what it leads to.)
-            if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($full) } else { [IO.Directory]::Delete($full, $true) }
-        }
-        $gone = @($places, 'version.txt.new', 'release-files.txt.new', "$places.new")
+        # (With the temporary files a run cut short left: Write-Atomic's names, which no one else's file has.)
+        $gone = @($places) + @(Get-ChildItem -LiteralPath $Dir -File -Force | Where-Object { $_.Name -match '^(version\.txt|release-files\.txt|install-places\.txt)\.[0-9a-f]{32}\.new$' } | ForEach-Object Name)
         if ($settings) { $gone += $kept }
         foreach ($n in $gone) { $f = Join-Path $Dir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         if ($settings) {
             foreach ($n in 'launcher.json', 'launcher-preloaded.json') { $f = Join-Path $stateDir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         }
         # Last: until now a run again knows what to remove.
+        Remove-Listed 'Install-BuildZ3R0.cmd'
         Remove-Listed 'release-files.txt'
         $left = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
         if ($left.Count) { Say "Build Z3R0 is removed. Left in ${Dir}: $($left -join ', ')." }

@@ -11,10 +11,20 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
+/// This crate's folder in the tree the binary was compiled from; empty in a
+/// release build (`VICTORY_NO_SOURCE_ROOT`, set by `scripts/make-release.ps1`),
+/// so the builder's folder is not in the program. Check 1 of
+/// [`ensure_outside_repo`] is then skipped; check 2 still refuses that tree, as
+/// check 1 only refuses it while it has its marker.
+const COMPILED_CRATE_DIR: &str = match option_env!("VICTORY_NO_SOURCE_ROOT") {
+    Some(_) => "",
+    None => env!("CARGO_MANIFEST_DIR"),
+};
+
+/// The source tree this binary was compiled from (none in a release build).
+fn compiled_workspace_root() -> Option<PathBuf> {
     // crates/victory-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    (!COMPILED_CRATE_DIR.is_empty()).then(|| Path::new(COMPILED_CRATE_DIR).join("..").join(".."))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -35,13 +45,14 @@ pub enum PolicyError {
 /// Returns `Ok` only if `path` is outside every VIctory source tree.
 ///
 /// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
+/// 1. it is not below the source tree this binary was built from (a test or
+///    development build; see `COMPILED_CRATE_DIR`);
 /// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
 ///    other clones/copies of the repository).
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+    if let Some(Ok(root)) = compiled_workspace_root().map(std::fs::canonicalize)
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {
@@ -129,7 +140,10 @@ mod tests {
 
     #[test]
     fn rejects_paths_inside_this_repo() {
-        let inside = compiled_workspace_root().join("cache").join("textures");
+        let inside = compiled_workspace_root()
+            .expect("a test build")
+            .join("cache")
+            .join("textures");
         assert!(matches!(
             ensure_outside_repo(&inside),
             Err(PolicyError::InsideRepo { .. })
@@ -140,7 +154,7 @@ mod tests {
 
     #[test]
     fn rejects_dotdot_escapes_back_into_repo() {
-        let root = compiled_workspace_root();
+        let root = compiled_workspace_root().expect("a test build");
         let path = root
             .join("crates")
             .join("..")
