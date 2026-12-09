@@ -3645,8 +3645,9 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::Dxc::*;
-    use windows::Win32::Storage::FileSystem::SearchPathW;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW, LoadLibraryW,
+    };
     use windows::core::{GUID, HRESULT as WinHr, PCWSTR};
 
     /// One of these tests at a time: they count build waves in `STATS`, which
@@ -3695,8 +3696,8 @@ mod tests {
         assert_eq!(budget_of(Some("nonsense")), 768 << 20);
     }
 
-    /// None when no dxcompiler.dll is anywhere the loader looks (GitHub's runners have none);
-    /// one that is there but does not load is a failure, not a skip.
+    /// None when the loader finds no dxcompiler.dll (GitHub's runners have none); one that is
+    /// there but does not load is a failure, not a skip.
     fn dxc_compile_and_disasm(
         source: &str,
         entry: &str,
@@ -3711,7 +3712,15 @@ mod tests {
             let name = windows::core::w!("dxcompiler.dll");
             let module = match LoadLibraryW(name) {
                 Ok(module) => module,
-                Err(_) if SearchPathW(None, name, None, None, None) == 0 => return None,
+                // "Module not found" is also what a missing dependency gives: a skip only when the
+                // loader, looking at the name as a data file (imports not resolved), finds no file.
+                Err(e)
+                    if e.code() == WinHr::from_win32(126)
+                        && LoadLibraryExW(name, None, LOAD_LIBRARY_AS_DATAFILE)
+                            .is_err_and(|p| p.code() == WinHr::from_win32(2)) =>
+                {
+                    return None;
+                }
                 Err(e) => panic!("dxcompiler.dll is there but does not load: {e}"),
             };
             let sym = GetProcAddress(module, windows::core::s!("DxcCreateInstance"))
@@ -3819,9 +3828,6 @@ mod tests {
     #[test]
     fn dxr11_hardware_probe_and_dump() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = crate::host::host() else {
-            return;
-        };
 
         const HLSL: &str = r#"
 #define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), SRV(t0, space=1), UAV(u0, space=1), RootConstants(num32BitConstants=4, b0, space=0)"
@@ -3848,10 +3854,13 @@ void main() {
     g_out.Store4(16, uint4(q.CommittedTriangleFrontFace() ? 1u : 0u, q.CommittedInstanceID(), q.CommittedInstanceIndex(), q.CommittedInstanceContributionToHitGroupIndex()));
 }
 "#;
+        // DXC first: without it the test is skipped, whatever the card.
         let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
             return;
         };
-        // (After DXC: without it the test is skipped, whatever the card.)
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         assert!(supported(&host.device), "host GPU does not support DXR 1.1");
         let mgr = manager().expect("HwRtManager init");
         assert_ne!(mgr.empty_tlas.gpu_va, 0);
@@ -4009,9 +4018,6 @@ void main() {
     #[test]
     fn dxr11_blas_refit_and_concurrent_batch() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = crate::host::host() else {
-            return;
-        };
 
         const HLSL: &str = r#"
 #define RS "SRV(t0, space=1), UAV(u0, space=1)"
@@ -4032,10 +4038,13 @@ void main() {
     g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.CommittedInstanceID(), q.CommittedInstanceIndex()));
 }
 "#;
+        // DXC first: without it the test is skipped, whatever the card.
         let Some((dxil, _)) = dxc_compile_and_disasm(HLSL, "main", "cs_6_6") else {
             return;
         };
-        // (After DXC: without it the test is skipped, whatever the card.)
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         assert!(supported(&host.device), "host GPU does not support DXR 1.1");
         let mgr = manager().expect("HwRtManager init");
 
