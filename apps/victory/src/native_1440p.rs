@@ -32,9 +32,12 @@ const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 /// result by canvas / display (1.5) just before its two change-tracked
 /// stores, and the cursor code's reads of the place divide by 1.5 again:
 /// they get the stock place, or its float neighbour where two neighbouring
-/// places share one canvas value. The size helper and the snap's own
-/// calculations stay stock (a canvas size there moved where the game
-/// picks). Our routines go in three runs of `int3` padding no unwind entry
+/// places share one canvas value. The exception is a place within 2^-16 px
+/// of the screen's top or left edge: there the tracked store's absolute
+/// threshold (1e-12) can keep a value stock replaces, or the other way
+/// round, and the reads are off by less than 2^-16 px. The size helper and
+/// the snap's own calculations stay stock (a canvas size there moved where
+/// the game picks). Our routines go in three runs of `int3` padding no unwind entry
 /// covers; each is a leaf and leaves the stack alone. Each site's 16 stock
 /// bytes are checked as their blake3 hash (the title's code is not kept
 /// here), and each padding run as all `int3`, before anything is written.
