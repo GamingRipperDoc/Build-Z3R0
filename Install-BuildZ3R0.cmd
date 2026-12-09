@@ -15,9 +15,14 @@ rem which holds for that one run: the policy itself is never changed. ASCII only
 setlocal
 set "BZ3R0_SELF=%~f0"
 set "BZ3R0_CWD=%CD%"
-set "BZ3R0_PS=%TEMP%\Install-BuildZ3R0-%RANDOM%%RANDOM%.ps1"
 cd /d "%TEMP%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = [IO.File]::ReadAllText($env:BZ3R0_SELF); $i = $t.IndexOf('#' + '#BZ3R0-POWERSHELL'); if ($i -lt 0) { exit 1 }; [IO.File]::WriteAllText($env:BZ3R0_PS, $t.Substring($i), [Text.Encoding]::ASCII)" || (echo The installer could not prepare itself in the TEMP folder. & pause & exit /b 1)
+rem %RANDOM% starts from the clock, so runs started in the same second draw the same names: the copy is made only under
+rem a name no file has yet (exit code 2 when one has), and a taken name draws the next one.
+:bz3r0_name
+set "BZ3R0_PS=%TEMP%\Install-BuildZ3R0-%RANDOM%%RANDOM%.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = [IO.File]::ReadAllText($env:BZ3R0_SELF); $i = $t.IndexOf('#' + '#BZ3R0-POWERSHELL'); if ($i -lt 0) { exit 1 }; try { $f = [IO.File]::Open($env:BZ3R0_PS, 'CreateNew', 'Write') } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; if ($e.HResult -eq -2147024816) { exit 2 }; exit 1 }; try { $b = [Text.Encoding]::ASCII.GetBytes($t.Substring($i)); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() }"
+if errorlevel 2 goto bz3r0_name
+if errorlevel 1 (echo The installer could not prepare itself in the TEMP folder. & pause & exit /b 1)
 rem (One line: cmd reads a line whole before it runs it, so an update or an uninstall may replace or delete this file.
 rem "(goto)" ends the batch without reading this file again, which an uninstall has deleted, and keeps PowerShell's
 rem exit code; "exit /b" alone says "The batch file cannot be found" then, and ends with 1.)

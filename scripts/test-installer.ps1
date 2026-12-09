@@ -219,6 +219,14 @@ class StandIn {
     Check 'refused, a folder with a %' "$($r.Code -ne 0) $(Test-Path -LiteralPath $dir)" 'True False'
     $r = Invoke-Installer @('update', '-Zip', $zipA, '-Dir', (Join-Path $refused 'none'))
     Check 'refused, an update with no install' ($r.Code -ne 0) $true
+    # Runs started in the same second draw the same temporary names (%RANDOM% starts from the clock): each still runs.
+    $runs = foreach ($n in 1..8) {
+        $all = @('update', '-Zip', $zipA, '-Dir', (Join-Path $refused "none$n"), '-Yes', '-StartMenu', $menuDir, '-Desktop', $deskDir, '-UninstallKey', $key)
+        $s = Start-Program $cmdExe ('/c ""{0}" {1}"' -f $installerCmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' '))
+        $s.P.StandardInput.Close(); $s
+    }
+    $got = @($runs | ForEach-Object { $w = Wait-Program $_; "$($w.Code)$(if ($w.All -notmatch 'There is no install') { " $($w.All)" })" }) -join ','
+    Check 'eight runs started at once each refuse on their own' $got '1,1,1,1,1,1,1,1'
     Check 'refused: the file outside' ([IO.File]::ReadAllText($outside)) 'sentinel'
 
     # --- One install: install, update, refusals, a run cut short, uninstall ------------------------------------
