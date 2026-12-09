@@ -290,6 +290,13 @@ class StandIn {
     Write-SettingsFile "$inst\victory-settings.txt" ([ordered]@{ VICTORY_MENU_FPS = '60' })
     $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
     Check 'the launcher after a saved row' "$($r.Out -match 'Choices\s+: series-s\|.*\|v=1\.2\.0, frame rate 60') $($r.Out -match 'Install\s+: version 1\.2\.0')" 'True True'
+    # The installed launcher's window, its Settings page and the release notes, drawn into pictures (as a start
+    # builds them; -Check stops before).
+    foreach ($page in 'main', 'settings', 'notes') {
+        $png = Join-Path $root "$page.png"
+        $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Picture "{1}" -Page {2} -Offer "{{\"version\":\"9.9.9\",\"notes\":\"x\"}}"' -f "$inst\scripts\launcher.ps1", $png, $page) $inst
+        Check "the launcher: a picture of $page" "$($r.Code) $([IO.File]::Exists($png))" "0 True$(if ($r.Code -ne 0) { " $($r.All)" })"
+    }
 
     # A launcher window open (a Windows PowerShell running the install's launcher.ps1): no uninstall.
     $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru))

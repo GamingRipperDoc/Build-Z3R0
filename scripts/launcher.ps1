@@ -764,7 +764,7 @@ function Save-Picture($f, [string]$path) {
 $presetKeys = 'VICTORY_MENU_CONSOLE', 'VICTORY_MENU_RT', 'VICTORY_MENU_RES', 'VICTORY_MENU_S_RES', 'VICTORY_MENU_FSR', 'VICTORY_MENU_DLSS'
 $presetNames = 'quality', 'balanced', 'performance'
 $playDefault = '(play default)'
-$page = $null   # the open page: its window, its rows (variable -> drop-down) and their values when it opened
+$settingsPage = $null   # the open page: its window, its rows (variable -> drop-down) and their values when it opened
 
 function Get-MenuItems {
     $lines = @(& $program menu-items)
@@ -803,7 +803,7 @@ function Read-Presets($items) {
 # A change on the page: a preset fills its rows; DLSS and FSR exclude each other (after a preset FSR wins, as at
 # start-up); the Series X picture is for Series X.
 function Update-Page($changed) {
-    $p = $script:page
+    $p = $script:settingsPage
     if ($p.quiet) { return }
     $p.quiet = $true
     try {
@@ -822,7 +822,7 @@ function Update-Page($changed) {
 
 # Writes the rows changed since the page opened (true), or says why the file was not written (false).
 function Save-Page {
-    $p = $script:page
+    $p = $script:settingsPage
     $changed = [ordered]@{}
     foreach ($var in @($p.rows.Keys)) {
         if ($var -eq 'VICTORY_MENU_PRESET') { continue }   # (the menu never saves it either)
@@ -869,7 +869,7 @@ function Show-Settings([string]$picture) {
     $panel = New-Object Windows.Forms.Panel
     $panel.AutoScroll = $true
     $f.Controls.Add($panel)
-    $script:page = @{ form = $f; rows = [ordered]@{}; start = @{}; owned = $owned; presets = $presets; quiet = $true }
+    $script:settingsPage = @{ form = $f; rows = [ordered]@{}; start = @{}; owned = $owned; presets = $presets; quiet = $true }
     $intro = Add-Label $panel "What the in-game F1 menu sets, saved to victory-settings.txt and used at every start. $playDefault`: the start's own value." 12 8 580 34
     $intro.AutoEllipsis = $false
     $y = 46
@@ -895,11 +895,11 @@ function Show-Settings([string]$picture) {
             $tips.SetToolTip($label, "The launcher's start does not read it: on Series S the DLSS row sets the picture size.")
         }
         $combo.Add_SelectedIndexChanged({ Update-Page $this })
-        $script:page.rows[$it.Var] = $combo
-        $script:page.start[$it.Var] = Get-Picked $combo
+        $script:settingsPage.rows[$it.Var] = $combo
+        $script:settingsPage.start[$it.Var] = Get-Picked $combo
         $y += 30
     }
-    $script:page.quiet = $false
+    $script:settingsPage.quiet = $false
     Update-Page $null
     $high = [math]::Min($y + 8, 560)
     $panel.Location = New-Object Drawing.Point(0, 0)
@@ -911,13 +911,13 @@ function Show-Settings([string]$picture) {
     $cancel.DialogResult = 'Cancel'
     $f.CancelButton = $cancel
     $tips.SetToolTip($autoButton, "Picks the F1 menu's quality presets for this PC (victory optimize) and saves them;`r`nthe changes made here are saved first.")
-    $save.Add_Click({ if (Save-Page) { $script:page.form.Close() } })
-    $autoButton.Add_Click({ if (Save-Page) { $script:page.form.Tag = 'auto'; $script:page.form.Close() } })
-    if ($picture) { Save-Picture $f $picture; $script:page = $null; return }
+    $save.Add_Click({ if (Save-Page) { $script:settingsPage.form.Close() } })
+    $autoButton.Add_Click({ if (Save-Page) { $script:settingsPage.form.Tag = 'auto'; $script:settingsPage.form.Close() } })
+    if ($picture) { Save-Picture $f $picture; $script:settingsPage = $null; return }
     [void]$f.ShowDialog($form)
     $go = $f.Tag -eq 'auto'
     $f.Dispose()
-    $script:page = $null
+    $script:settingsPage = $null
     if ($go) { Start-Work 'auto' 'Auto settings' $null }
 }
 
