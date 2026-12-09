@@ -171,6 +171,7 @@ class StandIn {
         'a list that differs from the entries' = New-Release 'r-list' '1.0.0' -list (& $listOf @($base.Keys | Where-Object { $_ -ne 'LICENSE' }))
         'no Install-BuildZ3R0.cmd' = New-Release 'r-cmd' '1.0.0' -drop 'Install-BuildZ3R0.cmd'
         'no D3D12Core.dll' = New-Release 'r-d3d' '1.0.0' -drop 'target\release\D3D12\D3D12Core.dll'
+        'no d3d12SDKLayers.dll' = New-Release 'r-layers' '1.0.0' -drop 'target\release\D3D12\d3d12SDKLayers.dll'
         'no scripts\settings-file.ps1' = New-Release 'r-settings' '1.0.0' -drop 'scripts\settings-file.ps1'
         'no .victory-root' = New-Release 'r-root' '1.0.0' -drop '.victory-root'
         'a version.txt that does not parse' = New-Release 'r-version' 'one'
@@ -185,6 +186,13 @@ class StandIn {
         $r = Invoke-Installer @('-Zip', $cases[$what], '-Dir', $dir)
         Check "refused, $what" "$($r.Code -ne 0) $(Test-Path -LiteralPath $dir)" 'True False'
     }
+    # Some other folder's release-files.txt: not an install, nothing in it removed.
+    $dir = Join-Path $refused 'not-ours'
+    New-Item -ItemType Directory $dir | Out-Null
+    [IO.File]::WriteAllText("$dir\release-files.txt", "README.md`r`n")
+    [IO.File]::WriteAllText("$dir\README.md", 'theirs')
+    $r = Invoke-Installer @('uninstall', '-Dir', $dir)
+    Check "uninstall refused in a folder with another release-files.txt" "$($r.Code -ne 0) $(Test-Path "$dir\README.md") $(Test-Path "$dir\release-files.txt")" 'True True True'
     # (An alias of a player's file: victory.toml. is victory.toml to Windows.)
     $dir = Join-Path $refused 'kept'
     New-Item -ItemType Directory $dir | Out-Null
@@ -354,10 +362,15 @@ class StandIn {
     $open = [IO.File]::Open("$inst2\README.md", 'Open', 'Read', 'None')
     try { $r = Invoke-Installer @('uninstall', '-Dir', $inst2) -places @('-StartMenu', $menu2, '-Desktop', $desk2, '-UninstallKey', $key2) } finally { $open.Dispose() }
     Check 'uninstall stopped by a file in use' "$($r.Code -ne 0) $(Test-Path -LiteralPath $key2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path "$inst2\Install-BuildZ3R0.cmd") $(Test-Path "$inst2\release-files.txt")" 'True True True True True True'
+    # The same with a settings file in use, the settings asked to go: the program goes, the rest stays.
+    [IO.File]::WriteAllText("$inst2\victory-settings.txt", "VICTORY_MENU_FPS=60`r`n")
+    $open = [IO.File]::Open("$inst2\victory-settings.txt", 'Open', 'Read', 'None')
+    try { $r = Invoke-Installer @('uninstall', '-RemoveSettings', '-Dir', $inst2) -places @('-StartMenu', $menu2, '-Desktop', $desk2, '-UninstallKey', $key2) } finally { $open.Dispose() }
+    Check 'uninstall stopped by a settings file in use' "$($r.Code -ne 0) $(Test-Path "$inst2\README.md") $(Test-Path -LiteralPath $key2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path "$inst2\Install-BuildZ3R0.cmd") $(Test-Path "$inst2\release-files.txt")" 'True False True True True True True'
     # The registered command itself, from another folder, told to ask nothing (and finishing that uninstall).
     $u = "$((Get-ItemProperty -LiteralPath $key2).UninstallString)"
     $at = $u.IndexOf('" ')
-    $r = Invoke-Program $u.Substring(1, $at - 1) ($u.Substring($at + 2).TrimEnd('"') + ' -Yes"') $elsewhere
+    $r = Invoke-Program $u.Substring(1, $at - 1) ($u.Substring($at + 2).TrimEnd('"') + ' -Yes -RemoveSettings"') $elsewhere
     Check 'the registered uninstall' "$($r.Code) $(Test-Path $inst2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path -LiteralPath $key2) $(Test-Path "$elsewhere\Build Z3R0.lnk")" '0 False False False False True'
     Check 'the registered uninstall: no batch error' ($r.All -match 'cannot be found|cannot find the batch') $false
 

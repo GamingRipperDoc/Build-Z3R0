@@ -54,7 +54,8 @@ $defaultKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BuildZ3
 # What the launcher and a start need: a release without one of them is refused before anything changes.
 $required = '.victory-root', 'version.txt', 'release-files.txt', 'Install-BuildZ3R0.cmd', 'VIctory-Launcher.cmd',
     'scripts\launcher.ps1', 'scripts\settings-file.ps1', 'scripts\play-foxhound.ps1', 'scripts\card-lost.ps1',
-    'scripts\get-amd-fsr.ps1', 'scripts\get-nvidia-sdks.ps1', 'target\release\victory.exe', 'target\release\D3D12\D3D12Core.dll'
+    'scripts\get-amd-fsr.ps1', 'scripts\get-nvidia-sdks.ps1', 'target\release\victory.exe', 'target\release\D3D12\D3D12Core.dll',
+    'target\release\D3D12\d3d12SDKLayers.dll'
 
 function Say([string]$text) { if ($Mode -ne 'check') { Write-Host $text } }
 
@@ -154,6 +155,9 @@ function Get-InstalledList {
     if (-not [IO.File]::Exists($f)) { return }
     $list = @([IO.File]::ReadAllLines($f) | Where-Object { $_ })
     Test-List $list 'The installed release-files.txt'
+    # (Some other folder's file of that name: none of its files are this installer's to touch.)
+    $missing = @($required | Where-Object { $list -notcontains $_ })
+    if ($missing.Count) { throw "$f does not list a Build Z3R0 release (no $($missing[0])): nothing was changed." }
     $list
 }
 
@@ -428,7 +432,7 @@ function Install-Release {
             $want = $release.Version
         }
         if ($Mode -eq 'update' -and $old) {
-            if ($want -eq $old) { Say "Build Z3R0 $old is installed: it is up to date."; return }
+            if ($want -eq $old) { Say "Build Z3R0 $old is installed: it is up to date."; $script:done = $true; return }
             if ($want -lt $old) { throw "The release found ($want) is older than the one installed ($old): nothing was changed." }
         }
         if (-not $Yes -and $Mode -eq 'install') {
@@ -451,6 +455,9 @@ function Install-Release {
                 $new = Read-Zip $zipFile
                 if ($new.Version -ne $want) { throw "The zip changed while the installer was working: nothing was changed." }
             }
+            # Again, right before the first change: a launcher may have been opened during the download or question.
+            # shortcut: a launcher opened while the files are copied is not stopped; a lock the launcher checks would.
+            Wait-NotRunning
             Say "Installing Build Z3R0 $($new.Version) into $Dir ..."
             Install-Files $new $oldList $zipFile $work
         } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
@@ -476,8 +483,9 @@ function Uninstall-Release {
             $settings = (Read-Host 'Remove your settings too (what the F1 menu and the launcher saved)? [y/N]') -match '^\s*(y|yes)\s*$'
         }
         $p = Read-Places
-        # The program first. The shortcuts, the entry, this installer and its list go only once it is gone, so a run
-        # stopped by a file in use can be run again (from Apps and features too).
+        Wait-NotRunning   # (again, after the questions)
+        # The program and the settings asked for first. The shortcuts, the entry, this installer and its list go only
+        # once they are gone, so a run stopped by a file in use can be run again (from Apps and features too).
         $last = 'Install-BuildZ3R0.cmd', 'release-files.txt'
         foreach ($f in $list) { if ($last -notcontains $f) { Remove-Listed $f } }
         foreach ($d in $fetched) {
@@ -486,6 +494,10 @@ function Uninstall-Release {
             if (-not $i) { continue }
             # (A junction or link: only it goes, not what it leads to.)
             if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($full) } else { [IO.Directory]::Delete($full, $true) }
+        }
+        if ($settings) {
+            foreach ($n in $kept) { $f = Join-Path $Dir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
+            foreach ($n in 'launcher.json', 'launcher-preloaded.json') { $f = Join-Path $stateDir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         }
         foreach ($l in $p.Shortcuts) {
             if (-not [IO.File]::Exists($l)) { continue }
@@ -497,11 +509,7 @@ function Uninstall-Release {
         }
         # (With the temporary files a run cut short left: Write-Atomic's names, which no one else's file has.)
         $gone = @($places) + @(Get-ChildItem -LiteralPath $Dir -File -Force | Where-Object { $_.Name -match '^(version\.txt|release-files\.txt|install-places\.txt)\.[0-9a-f]{32}\.new$' } | ForEach-Object Name)
-        if ($settings) { $gone += $kept }
         foreach ($n in $gone) { $f = Join-Path $Dir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
-        if ($settings) {
-            foreach ($n in 'launcher.json', 'launcher-preloaded.json') { $f = Join-Path $stateDir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
-        }
         # Last: until now a run again knows what to remove.
         Remove-Listed 'Install-BuildZ3R0.cmd'
         Remove-Listed 'release-files.txt'

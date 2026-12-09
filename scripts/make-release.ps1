@@ -25,7 +25,8 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $v = $null
 if ($Version -notmatch '^\d+(\.\d+){1,3}$' -or -not [version]::TryParse($Version, [ref]$v)) { throw "-Version ${Version}: give one like 2026.12.9." }
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+# (Whole, from the folder this was started in: the build below runs in the repository's folder.)
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $env:CARGO_TARGET_DIR)) } else { Join-Path $repo 'target' }
 $Out = if ($Out) { [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $Out)) } else { Join-Path $target 'zip' }
 $dirty = @(git -C $repo status --porcelain --untracked-files=no)
 if ($LASTEXITCODE -ne 0) { throw "git status did not run in $repo." }
