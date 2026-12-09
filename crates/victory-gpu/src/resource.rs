@@ -1466,6 +1466,11 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // On a full card (`crate::pool::HolesOnly`) not replaced: that is new
+    // memory, and the copy is what other slots show. The slot waits.
+    if crate::pool::keep_level() {
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1474,6 +1479,24 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Whether title texture `this` has a host copy (`None`: none), and if so
+/// whether a view of it from level `first` on is shown without that copy
+/// being replaced, as [`want_level`] decides. Reads only.
+#[cfg(windows)]
+pub(crate) fn copy_holds(this: This, first: u32) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let levels = held_only() && r.host.placed.load(Relaxed);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map(|(host, _)| !levels || host.base == 0 || host.base <= base_level(&r.desc, first))
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1674,15 +1697,20 @@ fn shared_target(address: u64, other: This, desc: &ResourceDesc) {
 /// textures that read as noise or black where the title rendered them.
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
+    // The target's description is read under the table's lock: a texture
+    // leaves the table before it is freed.
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
+        targets
+            .range(..address)
+            .next_back()
+            .map(|(&start, &other)| (start, other, resource(other as This).desc))
     };
-    let Some((start, other)) = hit else {
+    let Some((start, other, o_desc)) = hit else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+    let r = resource(this);
+    let Some(size) = footprint(&o_desc).map(|f| f.size) else {
         return;
     };
     if address >= start.saturating_add(size) {
@@ -1695,10 +1723,10 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        o_desc.width as u32,
+        o_desc.height,
+        o_desc.format,
+        u32::from(o_desc.mip_levels),
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
@@ -1707,7 +1735,7 @@ fn placed_inside_target(address: u64, this: This) {
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            target_flags = format_args!("{:#x}", o_desc.flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -1803,7 +1831,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            // (Not within `crate::pool::HolesOnly`: that attempt may take a
+            // free piece itself, which would then rest unused while the
+            // plain one below looks for a piece.)
+            let reserved = if partly && !crate::pool::holes_only_now() {
+                host_texture_as(&r.desc, r.host.state, clear, true)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -4211,8 +4246,9 @@ fn host_texture_as(
     }
     // No block has a place for it and the card has no room for a new one
     // (`crate::pool::gate`), and it can wait: not made with memory of its
-    // own either, which would be the card's memory all the same.
-    if crate::pool::waits() {
+    // own either, which would be the card's memory all the same. And
+    // within `crate::pool::HolesOnly` (a full card) never otherwise.
+    if crate::pool::turned_away() || crate::pool::waits() {
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4767,22 +4803,63 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+    texture_at_made_now(address, desc)
+}
+
+/// The key [`texture_at`] files a placed texture under. Words 1 and 13 of
+/// the description are the filler of its layout (after the dimension, and
+/// at the end): the title leaves there what its stack held, and two views
+/// of one texture that differed only in them each got a resource and a
+/// host copy of their own, on a card that fills at world entry. They are
+/// not part of what a texture is. `VICTORY_PLACED_FILLER=1`: kept in the
+/// key, as before.
+#[cfg(windows)]
+fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Only the diagnostics-only filler-twins tracking below reads `raw`;
-    // the functional cache key is `key` alone.
-    #[cfg(feature = "diagnostics")]
-    let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
         key[13] = 0;
     }
+    key
+}
+
+/// The resource [`texture_at`] made for a texture placed at `address` with
+/// the description `desc`, by the very key it files it under, if it made
+/// one: nothing is made (`draw.rs` `heap_textures` asks before it may make
+/// anything on a full card).
+#[cfg(windows)]
+pub(crate) fn texture_at_existing(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = placed_key(desc);
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, key)).map(|&r| r as This)
+}
+
+/// What [`texture_at`] would make for a texture placed at `address` with
+/// the description `desc`, judged without making it
+/// (`crate::descriptor::host::full_card_serve`): `None`, not a texture the
+/// title fills; `Some(true)`, a texture the host writes starts at
+/// `address` (an alias's view, or memory the title reuses: it waits);
+/// `Some(false)`, neither.
+#[cfg(windows)]
+pub(crate) fn placed_would_be(address: u64, desc: &[u32; 14]) -> Option<bool> {
+    let key = placed_key(desc);
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if !fills(&d) {
+        return None;
+    }
+    Some(TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address))
+}
+
+/// [`texture_at`].
+#[cfg(windows)]
+fn texture_at_made_now(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // Only the diagnostics-only filler-twins tracking below reads `raw`;
+    // the functional cache key is `key` alone.
+    #[cfg(feature = "diagnostics")]
+    let raw = *desc;
+    let key = placed_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -5049,6 +5126,21 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The key a placed texture is filed and looked up under drops the
+    /// layout's filler words (1 and 13) and keeps the rest.
+    #[cfg(windows)]
+    #[test]
+    fn placed_key_drops_the_filler() {
+        if std::env::var_os("VICTORY_PLACED_FILLER").is_some() {
+            return;
+        }
+        let desc: [u32; 14] = std::array::from_fn(|i| i as u32 + 1);
+        let key = placed_key(&desc);
+        assert_eq!((key[1], key[13]), (0, 0));
+        assert_eq!(key[0], desc[0]);
+        assert_eq!(key[2..13], desc[2..13]);
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).

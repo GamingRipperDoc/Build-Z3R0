@@ -858,18 +858,31 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    let key = upload_key(resource, first);
+    if !list.first_use(key) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    let first_ask = list.first_use(resource as usize);
+    if !first_ask && staged_from(resource) <= first {
         return;
     }
+    // Nothing recorded (no copy, or its staging buffer deferred): the asks
+    // are taken back, or the slot left due would find them on its next try
+    // on this list and be shown without an upload.
+    let forget = || {
+        list.forget_use(key);
+        if first_ask {
+            list.forget_use(resource as usize);
+        }
+    };
     let Some(copy) = crate::resource::host_copy(resource) else {
+        forget();
         return;
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
+        forget();
         return;
     };
     UPLOAD_STAGED.set(true);

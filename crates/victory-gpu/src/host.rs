@@ -9080,6 +9080,12 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Takes back an ask ([`HostList::first_use`]) that recorded nothing:
+    /// a later ask on this list tries again.
+    pub(crate) fn forget_use(&self, key: usize) {
+        self.deferred().textures.remove(&key);
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
@@ -11339,6 +11345,17 @@ impl Meter {
                 if CENSUS.fetch_xor(true, Ordering::Relaxed) {
                     crate::resource::census_status(memory);
                 }
+                // Slots made while the card had no room (`VICTORY_HOLES_WHEN_FULL`), with or without
+                // the room line above.
+                let [placed, turned, level, alias] = crate::pool::HOLES_FULL.each_ref().map(|n| n.load(Ordering::Relaxed));
+                let [piece, copy, replace, aliased, no] = crate::draw::HOLES_SERVE.each_ref().map(|n| n.load(Ordering::Relaxed));
+                tracing::info!(
+                    "textures picked by index while the card had no room, since the start: {placed} placed in a free piece \
+                     of a block, {turned} turned away (no piece, or one that would leave less than a block free), {level} \
+                     held for a copy with more levels, {alias} held for an alias's copy; looks by what they needed: {piece} \
+                     a piece, {copy} nothing new, {replace} a copy replaced, {aliased} an alias, {no} not a texture the \
+                     title fills"
+                );
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
