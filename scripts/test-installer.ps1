@@ -46,6 +46,12 @@ $shell = New-Object -ComObject WScript.Shell
 
 # A program's exit code and output; LOCALAPPDATA is the temporary one, and nothing is typed to it.
 function Invoke-Program([string]$exe, [string]$arguments, [string]$cwd = $root, [hashtable]$vars = @{}) {
+    $s = Start-Program $exe $arguments $cwd $vars
+    $s.P.StandardInput.Close()
+    Wait-Program $s
+}
+# The same, started with its input left open: what it is asked is answered later, as a person would.
+function Start-Program([string]$exe, [string]$arguments, [string]$cwd = $root, [hashtable]$vars = @{}) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe; $psi.Arguments = $arguments; $psi.WorkingDirectory = $cwd
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -53,11 +59,13 @@ function Invoke-Program([string]$exe, [string]$arguments, [string]$cwd = $root, 
     $psi.EnvironmentVariables['LOCALAPPDATA'] = $local
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
     $p = [Diagnostics.Process]::Start($psi)
-    $p.StandardInput.Close()
-    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+    [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+function Wait-Program($s) {
+    $p = $s.P
     if (-not $p.WaitForExit(300000)) { try { $p.Kill() } catch { }; return [pscustomobject]@{ Code = 'timeout'; Out = ''; All = '' } }
     $p.WaitForExit()
-    [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result; All = $out.Result + $err.Result }
+    [pscustomobject]@{ Code = $p.ExitCode; Out = $s.Out.Result; All = $s.Out.Result + $s.Err.Result }
 }
 function Format-Argument([string]$s) { if (-not $s -or $s -match '[\s%]') { "`"$s`"" } else { $s } }
 # Install-BuildZ3R0.cmd (this one, or an install's) as cmd.exe runs it: never with the real shortcuts or entry.
@@ -336,6 +344,33 @@ class StandIn {
     $r = Invoke-Installer @('uninstall', '-Dir', $inst)
     Check 'uninstall with a launcher open' "$($r.Code -ne 0) $($r.All -match 'the launcher') $((Get-Snapshot $inst) -eq $before)" 'True True True'
     Stop-Started
+
+    # A launcher opened after the first check, while the installer waits at its question: the check made again right
+    # before the first change stops it. The stand-in starts 3 s after the run takes the folder's lock (just before
+    # its first check). The lock still held 25 s later shows that check passed: a refused run lets the lock go at
+    # once (after its 15 s wait), then waits only at its closing "Press Enter".
+    $lockName = 'Local\BuildZ3R0-' + (-join ([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($inst.ToLowerInvariant())) | ForEach-Object { $_.ToString('x2') }))
+    $asked = @(
+        @{ What = 'install over it (unpacked, then checked again)'; Arguments = @('-Zip', $v100, '-Dir', $inst); Answers = @('y') }
+        @{ What = 'uninstall'; Arguments = @('uninstall', '-Dir', $inst); Answers = @('y', 'n') }
+    )
+    foreach ($a in $asked) {
+        $before = Get-Snapshot $inst
+        $all = @($a.Arguments) + @('-StartMenu', $menuDir, '-Desktop', $deskDir, '-UninstallKey', $key)
+        $s = Start-Program $cmdExe ('/c ""{0}" {1}"' -f $installerCmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' '))
+        $m = $null; $until = [DateTime]::Now.AddSeconds(60)
+        while (-not [Threading.Mutex]::TryOpenExisting($lockName, [ref]$m) -and -not $s.P.HasExited -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 100 }
+        if ($m) { $m.Dispose() }
+        Start-Sleep -Seconds 3
+        $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru))
+        Start-Sleep -Seconds 25
+        $m = $null; $waited = [Threading.Mutex]::TryOpenExisting($lockName, [ref]$m); if ($m) { $m.Dispose() }
+        foreach ($answer in $a.Answers) { $s.P.StandardInput.WriteLine($answer) }
+        $s.P.StandardInput.Close()
+        $r = Wait-Program $s
+        Stop-Started
+        Check "$($a.What) with a launcher opened at its question" "$waited $($r.Code -ne 0) $($r.All -match 'the launcher') $((Get-Snapshot $inst) -eq $before) $(Test-Path -LiteralPath $key) $(Test-Path "$menuDir\Build Z3R0.lnk") $(Test-Path "$deskDir\Build Z3R0.lnk")" 'True True True True True True True'
+    }
 
     # Uninstall by the install's own copy (as Apps and features does), keeping the settings.
     $marks = (@($player | ForEach-Object { Get-Mark (Join-Path $inst $_) }) -join ',')
