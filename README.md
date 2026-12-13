@@ -1120,10 +1120,8 @@ The rules:
   The automatic run has no graphics card, and on a PC that has one some
   tests run on the card. Two hardware ray tracing tests also need DXC's
   `dxcompiler.dll` on the path (the Vulkan SDK has one) and pass without
-  running when it is missing, as on GitHub's runners. On the RX 9070 XT one `victory-shader` test
-  (`the_record_count_of_a_structured_buffer_read_by_index`) stops the test
-  program with an access violation; why is not yet known. The asset-policy
-  test in `xtask` fails while files it does not allow lie in your checkout,
+  running when it is missing, as on GitHub's runners. The asset-policy test
+  in `xtask` fails while files it does not allow lie in your checkout,
   untracked ones too.
 
 - The licence is GPL-3.0-or-later, and your changes come under it.

@@ -732,6 +732,9 @@ impl Module {
     }
 
     fn key(&self, i: u32) -> Option<Key> {
+        if self.apart.contains(&i) {
+            return None;
+        }
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
             Op::Bin(op, a, b) => {

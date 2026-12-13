@@ -226,6 +226,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// See [`Module::keep_apart`]: by instruction.
+    apart: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -383,6 +385,15 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Keeps the reuse of equal computations off instruction `v`: it takes
+    /// no other's value and gives none its own. Folding can still replace it.
+    /// Not for joins (phis): the pass that merges equal joins does not look.
+    pub fn keep_apart(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.apart.insert(i);
         }
     }
 

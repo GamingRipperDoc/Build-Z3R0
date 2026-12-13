@@ -783,8 +783,13 @@ impl Shader {
     /// The handle a buffer's size is asked through (`descriptor_data`):
     /// marked non-uniform for AMD's compiler, which reads a null pointer
     /// compiling the query through a uniform one, and not counted in
-    /// `nonuniform_handles`, its index being the same in every lane.
+    /// `nonuniform_handles`, its index being the same in every lane. `index`
+    /// stays a value of its own: shared with a load's handle, the mark did not
+    /// stop the same null read (driver 32.0.32029.2010). An index that folds
+    /// to a constant stays shared; in the one such program tried, that
+    /// compiled.
     pub fn size_handle(&mut self, block: usize, index: V, props: (u32, u32)) -> V {
+        self.m.keep_apart(index);
         self.marked_heap_handle(block, index, false, true, props, false)
     }
 
