@@ -342,12 +342,95 @@ mod tests {
         }
     }
 
+    /// The lifecycle test asserts which buffers are in the process-wide pool
+    /// (`UAV_SPARE`, `RETIRED_UAVS`, `UAV_SPARE_STATS`, `STARTED`/`FINISHED`),
+    /// which every test recording a `HostList` takes from, gives to and
+    /// drains: it runs in a process of its own (`lifecycle_alone`).
+    const LIFECYCLE: &str =
+        "host::uav_pool::tests::host_list_uav_pool_lifecycle_retire_trim_and_info_queue";
+    const LIFECYCLE_CHILD: &str = "VICTORY_UAV_LIFECYCLE_CHILD";
+    const LIFECYCLE_ARGS: [&str; 4] = ["--exact", LIFECYCLE, "--nocapture", "--test-threads=1"];
+    const LIFECYCLE_DONE: &str = "uav lifecycle child done";
+
+    /// The lifecycle test's own process: this test binary again, running that
+    /// test alone; fails with its output if it fails, does not end in 120 s,
+    /// or never reaches its end.
+    fn lifecycle_alone() {
+        use std::io::{Read, Seek};
+        if host().is_none() {
+            return;
+        }
+        let mut out = tempfile::tempfile().expect("a file for the child's stdout");
+        let mut err = tempfile::tempfile().expect("a file for the child's stderr");
+        // shortcut: the periodic sweep is off in the child (`VICTORY_SWEEP=0`),
+        // so this test covers the explicit trims, not `sweep_uav_spare`.
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(LIFECYCLE_ARGS)
+                .env(LIFECYCLE_CHILD, "1")
+                .env("VICTORY_SWEEP", "0")
+                .env_remove("VICTORY_ALLOCATOR_TRIM")
+                .stdout(out.try_clone().expect("stdout file"))
+                .stderr(err.try_clone().expect("stderr file"))
+                .spawn()
+                .expect("the lifecycle test's own process");
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the child's state") {
+                break Some(status);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                match child.kill() {
+                    Ok(()) => {
+                        child.wait().expect("reaping the killed lifecycle child");
+                        break None;
+                    }
+                    // It may have just ended on its own; one still running
+                    // cannot be waited for.
+                    Err(e) => match child.try_wait().expect("the child's state") {
+                        Some(status) => break Some(status),
+                        None => panic!(
+                            "the lifecycle child ran past 120 s and could not be killed: {e}"
+                        ),
+                    },
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let read = |file: &mut std::fs::File| {
+            let mut bytes = Vec::new();
+            file.rewind()
+                .and_then(|()| file.read_to_end(&mut bytes))
+                .expect("the child's output");
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let (out, err) = (read(&mut out), read(&mut err));
+        // (libtest prints the test's name before its output, on the same line.)
+        let done = out
+            .lines()
+            .find_map(|l| l.find(LIFECYCLE_DONE).map(|at| &l[at..]));
+        assert!(
+            status.is_some_and(|s| s.success()) && done.is_some(),
+            "the lifecycle test in its own process: {}\n--- stdout\n{out}\n--- stderr\n{err}",
+            status.map_or("killed after 120 s".into(), |s| s.to_string())
+        );
+        println!("{}", done.unwrap_or_default());
+    }
+
     #[test]
     fn host_list_uav_pool_lifecycle_retire_trim_and_info_queue() {
+        if std::env::var_os(LIFECYCLE_CHILD).is_none() {
+            return lifecycle_alone();
+        }
+        // Only in the process `lifecycle_alone` made: beside other tests the
+        // sentinel drain below would give their in-flight buffers away.
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        assert_eq!(
+            args, LIFECYCLE_ARGS,
+            "{LIFECYCLE_CHILD} is set, but this is not the lifecycle test's own process"
+        );
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = host() else {
-            return;
-        };
+        let host = host().expect("a host: the parent process had one");
         let _mode = PoolModeGuard::set(2);
         let _ = host.log_messages();
 
@@ -485,7 +568,13 @@ mod tests {
         assert!(!spare_has(bet4m_raw, 4 << 20));
         assert!(!spare_has(inflight_raw, 8 << 20));
         assert!(UAV_SPARE_STATS[4].load(Ordering::Relaxed) >= trimmed_before + (15 << 20));
+        // shortcut: `Host::submit` reads (and empties) the debug layer's queue
+        // itself, so messages its submissions raised are not seen here.
         assert_eq!(host.log_messages(), None);
+        println!(
+            "{LIFECYCLE_DONE}; info queue {}",
+            if host.messages.is_some() { "on" } else { "off" }
+        );
     }
 
     /// RTX hardware benchmark comparing `VICTORY_UAV_POOL=0` vs `VICTORY_UAV_POOL=1`

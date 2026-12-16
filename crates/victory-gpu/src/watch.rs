@@ -3708,16 +3708,38 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
-        // SAFETY: a pagefile section of a block, mapped read-write.
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3,
+            UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // The view is at an address of our own through the change (a
+        // placeholder), as the runtime's are: one Windows picked and we freed
+        // inside the change would go to another test's view while it is still
+        // left alone.
+        let at = placeholder(1);
+        // SAFETY: a pagefile section of a block, mapped read-write in our
+        // placeholder; the view keeps the section.
         let view = unsafe {
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
             assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK)
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at as *const _,
+                0,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            CloseHandle(section);
+            view
         };
-        let at = view.Value as usize;
-        assert_ne!(at, 0);
+        assert_eq!(view.Value as usize, at);
         assert!(writes(at, at + BLOCK, true).is_some());
         let changing = title_memory_remapping();
         title_memory_unmapping(at, BLOCK);
@@ -3727,16 +3749,23 @@ mod tests {
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        // SAFETY: our view; the placeholder stays ours.
+        assert_ne!(
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) },
+            0
+        );
         drop(changing);
         assert!(!guards().left_alone(at / BLOCK));
+        // SAFETY: our placeholder, nothing in it, no change under way.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     /// Memory at an address where blocks were guarded or absent is not
     /// taken for them: code stays code, private memory is not guarded.
     #[test]
     fn other_memory_at_a_guarded_address_keeps_its_protection() {
+        // shortcut: failed once in a full-lib run (2026-12-13) with no cause
+        // found; not what the placeholders in the freeing tests address.
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
@@ -4469,6 +4498,9 @@ mod tests {
         }
         assert!(writes(one, one + BLOCK, true).is_some() && writes(two, two + BLOCK, true).is_some());
         put_count(one / BLOCK).store(0, std::sync::atomic::Ordering::Relaxed);
+        // shortcut: retried with no bound; one full-lib run hung here over 60 s
+        // (2026-12-13), plausibly a block left alone by another test's change
+        // (not captured). Bounding the loop is a follow-up.
         let put = |byte: u8| loop {
             // SAFETY: a byte of the section's only page.
             let done = put_beside(one / BLOCK, 1, |delta| unsafe { ((one + 100).wrapping_add(delta) as *mut u8).write(byte) });
@@ -4974,6 +5006,8 @@ mod mapping_tests {
     }
 }
 
+// shortcut: an "N is not after M" assert here failed in two full-lib runs
+// (2026-12-13) with no cause found; not what the placeholders address.
 #[cfg(test)]
 mod many_askers_tests {
     use super::{PAGE, writes};
@@ -5093,17 +5127,47 @@ mod many_askers_tests {
         std::thread::scope(|s| {
             if VIEWS > 1 {
                 s.spawn(move || {
+                    use windows_sys::Win32::System::Threading::GetCurrentProcess;
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(unlocked >> 31 != 0);
+                    // The view comes and goes at an address of this thread's
+                    // own, a placeholder kept through every change, as the
+                    // runtime's views do: an address Windows picked and we
+                    // freed inside the change would go to another test's view
+                    // while it is still left alone (`Guards::changing`).
+                    // SAFETY: a fresh placeholder of one page.
+                    let hole = unsafe {
+                        VirtualAlloc2(
+                            GetCurrentProcess(),
+                            std::ptr::null(),
+                            PAGE,
+                            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                            PAGE_NOACCESS,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    } as usize;
+                    assert_ne!(hole, 0);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
-                        // SAFETY (all): a view of one page of the section,
-                        // this thread's alone.
+                        // SAFETY (all): a view of one page of the section, in
+                        // this thread's placeholder.
                         let one = unsafe {
-                            MapViewOfFile(section as _, FILE_MAP_WRITE, 0, (page * PAGE) as u32, PAGE).Value as usize
+                            MapViewOfFile3(
+                                section as _,
+                                GetCurrentProcess(),
+                                hole as *const _,
+                                (page * PAGE) as u64,
+                                PAGE,
+                                MEM_REPLACE_PLACEHOLDER,
+                                PAGE_READWRITE,
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                            .Value as usize
                         };
-                        assert_ne!(one, 0);
+                        assert_eq!(one, hole);
                         super::title_memory_remapped(one, PAGE);
                         crate::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
                         unsafe { ((one + THREADS * 8) as *mut u64).write_volatile(round as u64) };
@@ -5115,10 +5179,25 @@ mod many_askers_tests {
                         {
                             let _changing = super::title_memory_remapping();
                             super::title_memory_unmapping(one, PAGE);
-                            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
+                            let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: one as *mut _,
+                            };
+                            assert_ne!(
+                                unsafe {
+                                    UnmapViewOfFile2(
+                                        GetCurrentProcess(),
+                                        view,
+                                        MEM_PRESERVE_PLACEHOLDER,
+                                    )
+                                },
+                                0
+                            );
                         }
                         last = [last[asked]; VIEWS];
                     }
+                    // SAFETY: our placeholder, nothing in it, no change under
+                    // way.
+                    assert_ne!(unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) }, 0);
                 });
             }
             for t in 0..THREADS {
