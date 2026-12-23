@@ -4760,7 +4760,7 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// a buffer, a texture with planes or a layout without addressing.
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -4774,7 +4774,8 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let [plane] = &t.planes[..] else {
         return None;
     };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    // (A render target's own layout has no addressing here: a copy of one could never be put back.)
+    plane.layout.addressable().then(|| (plane.layout.clone(), r.data() as usize, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -5396,6 +5397,22 @@ mod tests {
         assert!(!at_title_address(null));
         for r in [committed, placed, at, heap] {
             slot::<Release>(r, 0x10)(r);
+        }
+    }
+
+    #[test]
+    fn a_title_texture_without_addressing_is_not_copied_back() {
+        let null = std::ptr::null();
+        let title = vec![0u8; 5 * KIB_64 as usize];
+        // (At a 64 KiB boundary, as a title places it.)
+        let at = (title.as_ptr() as u64).next_multiple_of(KIB_64);
+        let heights = texture(256, 256, 41, 1);
+        for (flags, copied) in [(0, true), (1, false)] {
+            let mut made = null;
+            let desc = ResourceDesc { flags, ..heights };
+            assert_eq!(create_at_address(null, at, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut made), S_OK);
+            assert_eq!(title_texture(made).is_some(), copied, "flags {flags}");
+            slot::<Release>(made, 0x10)(made);
         }
     }
 
