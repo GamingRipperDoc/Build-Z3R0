@@ -53,19 +53,10 @@ enum Cause<'a> {
     Failure(std::fmt::Arguments<'a>),
 }
 
-/// Writes the report, once, if the host device is gone. Called by whoever finds it gone, before anything that
-/// may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits for it.
+/// Writes the report, once, for a host device that is gone. Called only by who has just found it gone, before
+/// anything that may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits for it.
 pub(super) fn report() {
-    if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
-        return;
-    }
-    let Some(host) = super::host() else {
-        return;
-    };
-    // SAFETY: a plain query.
-    if let Err(removed) = unsafe { host.device.GetDeviceRemovedReason() } {
-        write_once(|_| Cause::Lost(removed));
-    }
+    report_failure(format_args!("the host device was removed"));
 }
 
 /// Writes the report, once, for a host failure that ends the run (`fail`, with its words): a card loss if the
@@ -122,15 +113,16 @@ fn write_once<'a>(cause: impl FnOnce(bool) -> Cause<'a>) {
             "off"
         };
         let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-        // On disk before anything else is asked: with a time alone the script starts the game again. A new file only:
-        // nothing already there is written over.
-        let head = head(at, &time, mode, &switches(vars), super::submitting_phase());
+        // The time and the mode are on disk before the switches are gathered (memory may have run out) and before
+        // anything else is asked: with them alone the script starts the game again. A new file only: nothing already
+        // there is written over.
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .and_then(|mut file| {
-                file.write_all(head.as_bytes())?;
+                file.write_all(head(at, &time, mode).as_bytes())?;
+                file.write_all(settings(&switches(vars), super::submitting_phase()).as_bytes())?;
                 file.write_all(ended(cause(deadline), deadline).as_bytes()).map(|()| file)
             });
         if !deadline {
@@ -187,13 +179,14 @@ fn write_once<'a>(cause: impl FnOnce(bool) -> Cause<'a>) {
     });
 }
 
-/// The report's first lines: when (`at`: UTC seconds, `time`: local), the ray tracing it ran with, the switches and
-/// the submitting thread's phase.
-fn head(at: u64, time: &str, mode: &str, switches: &str, submitting: &str) -> String {
-    format!(
-        "Build Z3R0: the game had to close\r\nat={at}\r\ntime={time}\r\nmode={mode}\r\nswitches={switches}\r\n\
-         submitting={submitting}\r\n"
-    )
+/// The report's first lines: when (`at`: UTC seconds, `time`: local) and the ray tracing it ran with.
+fn head(at: u64, time: &str, mode: &str) -> String {
+    format!("Build Z3R0: the game had to close\r\nat={at}\r\ntime={time}\r\nmode={mode}\r\n")
+}
+
+/// The next lines: the switches and the submitting thread's phase.
+fn settings(switches: &str, submitting: &str) -> String {
+    format!("switches={switches}\r\nsubmitting={submitting}\r\n")
 }
 
 /// The lines after them: what ended the run. `words`: whether an error's words may be asked for (they may ask the
@@ -401,7 +394,9 @@ mod tests {
 
     fn failure_head(what: std::fmt::Arguments) -> String {
         let phase = "preparing a submission (nothing of ours was running on the card)";
-        head(1796738569, "2026-12-08 09:02:49", "hw-rt", "VICTORY_HW_RT=1 VICTORY_THIN=1", phase) + &ended(Cause::Failure(what), true)
+        head(1796738569, "2026-12-08 09:02:49", "hw-rt")
+            + &settings("VICTORY_HW_RT=1 VICTORY_THIN=1", phase)
+            + &ended(Cause::Failure(what), true)
     }
 
     #[test]
