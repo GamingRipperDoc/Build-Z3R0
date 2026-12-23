@@ -42,6 +42,41 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The translator's switches whose values are always part of [`build`]. One
+/// that is missing (there or in [`KEYED_WHILE_SET`]) has no effect against a
+/// warm cache: a run is served what an earlier one cached without it. It has
+/// happened with seven of them, so a test compares these lists with the
+/// translator's source.
+const KEYED: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LOOPS_WAVE",
+];
+
+/// As [`KEYED`], but part of it only while set.
+const KEYED_WHILE_SET: &[&str] = &[
+    "VICTORY_CONSTANT_MARKS",
+    "VICTORY_LDS_START",
+    "VICTORY_WATER_TILE_SLOTS",
+    "VICTORY_WAVE_LOOP_SKIPS",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -67,37 +102,23 @@ fn build() -> [u8; 32] {
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-            // (It was not here at first: a run with it set to 0 was served
-            // the translations cached with it on, and the test said nothing.)
-            "VICTORY_MEMORY_NEAR",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            // (Read by the translator like the two above, and missing here
-            // when they came: found by a review of the port.)
-            "VICTORY_LDS_FIRST_INIT",
-            "VICTORY_LOOPS_WAVE",
-        ] {
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // So are these, only while they are set: without them the translations
+        // cached before they were part of this are still served.
+        for name in KEYED_WHILE_SET {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -428,6 +449,67 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every switch the translator reads is in the key, or known not to change
+    /// a translation.
+    #[test]
+    fn every_translator_switch_is_in_the_key() {
+        // In the key by their meaning (`build`, `host_settings`).
+        let by_meaning = [
+            "VICTORY_BINDLESS_FEEDBACK",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_HW_RT",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_RDNA_FLOAT",
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_SHADER_OPT",
+        ];
+        // They only report, or only the translator's tests read them.
+        let no_part = [
+            "VICTORY_ADAPTER",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DESC_WHY",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_DXIL",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_HW_RT_WHY",
+            "VICTORY_KNOWN_SHADERS",
+            "VICTORY_PC_DXC",
+            "VICTORY_PROBE",
+            "VICTORY_REF_PS",
+            "VICTORY_REF_VS",
+            "VICTORY_SHADER_CENSUS",
+            "VICTORY_SHADER_FILTER",
+            "VICTORY_WARP",
+            "VICTORY_WAVE_WHY",
+        ];
+        fn read(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    found.extend(text.split('"').filter(|s| {
+                        s.strip_prefix("VICTORY_").is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        })
+                    }).map(str::to_owned));
+                }
+            }
+        }
+        let mut found = std::collections::BTreeSet::new();
+        read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../victory-shader/src"), &mut found);
+        let known: std::collections::BTreeSet<String> = [KEYED, KEYED_WHILE_SET, &by_meaning, &no_part]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(found, known, "left: read by the translator; right: in the key, or listed as no part of it");
+    }
 
     fn shader() -> HostShader {
         HostShader {

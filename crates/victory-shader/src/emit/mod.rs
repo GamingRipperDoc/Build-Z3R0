@@ -205,10 +205,8 @@ pub fn early_depth() -> bool {
 /// default): compute programs that walk the title's BVH in a software loop
 /// get the loop lifted into SM 6.6 DXIL `RayQuery` operations against DXR
 /// 1.1 acceleration structures the host builds ([`HostShader::tlas_srvs`]).
-/// Part of the translation: a shader cache must key on it while it is on
-/// ([`translation_fingerprint`] does; `victory-gpu`'s must as it does for
-/// [`early_depth`]), and only then, so translations cached without it stay
-/// valid. (From dakisback2's translator by way of Leslie-d-a's fork.)
+/// Part of the translation: `victory-gpu`'s shader cache keys on it while it
+/// is on, and only then, so translations cached without it stay valid. (From dakisback2's translator by way of Leslie-d-a's fork.)
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = lower::TEST_HW_RT.get() {
@@ -234,14 +232,6 @@ pub fn set_hw_rt_supported(supported: bool) {
     let value = if supported { 1 } else { HW_RT_UNSUPPORTED };
     HW_RT_HOST.store(value, std::sync::atomic::Ordering::Relaxed);
 }
-
-/// Switches named in the translator's source that are not part of every
-/// translation's fingerprint ([`translation_fingerprint`]): `RayQuery`
-/// lifting's, keyed only while [`hw_rt`] is on, its diagnostics, a test's
-/// input file, and bindless usage feedback's, keyed only while
-/// [`bindless_feedback`] is on.
-const OPT_IN_SWITCHES: [&str; 4] =
-    ["VICTORY_HW_RT", "VICTORY_HW_RT_WHY", "VICTORY_KNOWN_SHADERS", "VICTORY_BINDLESS_FEEDBACK"];
 
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,50 +430,6 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(unset, |n| n & all)
-}
-
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES")
-        .split(',')
-        .filter(|n| !n.is_empty() && !OPT_IN_SWITCHES.contains(n))
-    {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    // `RayQuery` lifting only while it is on: without it the fingerprint is
-    // the one it was before the lifting came.
-    if hw_rt() {
-        out.extend_from_slice(b"VICTORY_HW_RT=1");
-        out.push(0);
-    }
-    // Bindless usage feedback likewise: it changes every program that takes
-    // a texture from the heap, and nothing without it.
-    if shader::bindless_feedback() {
-        out.extend_from_slice(b"VICTORY_BINDLESS_FEEDBACK=1");
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
