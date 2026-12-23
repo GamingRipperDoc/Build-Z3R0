@@ -1,9 +1,9 @@
 //! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
-//! shortcut: every submission is waited for, so CPU and GPU never overlap
-//! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
-//! overlap them with per-submission fences once more than clears run.
+//! With `VICTORY_RELAY` or `VICTORY_LATE_WAIT` (both start paths set the
+//! first) submissions are waited for late, so that CPU and GPU overlap (see
+//! [`late`]); without them each one is waited for before the next.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11719,15 +11719,10 @@ impl Meter {
 
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    #[allow(dead_code)]
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
-    }
-
-    /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
-    /// over it (Series S two-plane presentation), and returns them to their states.
+    /// as frame `frame` (saved if captures are on), with a second `overlay`
+    /// plane composited over it if there is one (Series S two-plane
+    /// presentation). `None` if nothing was shown; else, in diagnostics
+    /// builds, whether the frame was black.
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,

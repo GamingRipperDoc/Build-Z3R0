@@ -62,17 +62,6 @@ impl Mode {
         }
     }
 
-    /// The `sl::DLSSMode` of the same ratio.
-    pub fn sl_mode(self) -> u32 {
-        match self {
-            Mode::Dlaa => abi::DLSS_DLAA,
-            Mode::Quality => abi::DLSS_MAX_QUALITY,
-            Mode::Balanced => abi::DLSS_BALANCED,
-            Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
-            Mode::UltraPerformance => abi::DLSS_ULTRA_PERFORMANCE,
-        }
-    }
-
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
@@ -369,7 +358,6 @@ mod tests {
         ] {
             let render = mode.render_size(out);
             assert_eq!(pick_mode(render, out, optimal_1440p), Some(sl), "{mode:?} {render:?}");
-            assert_eq!(mode.sl_mode(), sl);
             assert_eq!(Mode::from_name(mode.name()), Some(mode));
         }
         assert_eq!(Mode::Quality.render_size(out), [1706, 960]);
