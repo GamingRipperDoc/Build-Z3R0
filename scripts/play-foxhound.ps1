@@ -225,6 +225,9 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [str
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
+# (In full: the program, and a restart from the menu, run from other folders than this script was called from.)
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+$Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($NoWarmup) { ' -NoWarmup' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
@@ -239,7 +242,6 @@ if (-not (Test-Path -LiteralPath $victory)) {
     } finally { Pop-Location }
     if (-not (Test-Path -LiteralPath $victory)) { Write-Host "The build did not make $victory."; return }
 }
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FSR_DIR', 'VICTORY_SAVE_BACKUPS'
 function Set-Switches {
@@ -251,7 +253,7 @@ $settings.Remove('VICTORY_CARD_REPORT')
 Set-Switches
 
 if ($Precache) {
-    $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
+    $folder = Split-Path -Parent $Exe
     Write-Host "Profile: $playing"
     Push-Location -LiteralPath $repo   # victory.toml is read from here
     try {
@@ -300,7 +302,7 @@ while ($true) {
     if (-not $NoWarmup) {
         # With the switches this start plays with (a restart's too), and no report asked for: it is not the game.
         $settings.Remove('VICTORY_CARD_REPORT'); Set-Switches
-        $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
+        $folder = Split-Path -Parent $Exe
         Push-Location -LiteralPath $repo   # victory.toml is read from here
         # (Not through the log's pipe: the progress line rewrites itself and Esc is read from this window.)
         try { & $victory warm --before-play --game $folder } finally { Pop-Location }

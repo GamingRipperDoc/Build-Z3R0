@@ -114,16 +114,16 @@ if (Get-Process victory -ErrorAction SilentlyContinue) {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "A game is running: the restart was not tested ($failed failed above)."; exit 95
 }
-$tree = Join-Path $root 'tree'
+$tree = Join-Path $root 'tree [1]'   # (brackets: a pattern to every path that is not taken literally)
 New-Item -ItemType Directory -Force (Join-Path $tree 'scripts'), (Join-Path $tree 'target\release') | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'play-foxhound.ps1'), (Join-Path $PSScriptRoot 'card-lost.ps1') (Join-Path $tree 'scripts')
+Copy-Item ('play-foxhound.ps1', 'card-lost.ps1', 'play.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }) (Join-Path $tree 'scripts')
 # The box, in the copy only: noted, and answered by STANDIN_ANSWER.
-Add-Content (Join-Path $tree 'scripts\card-lost.ps1') 'function Show-CardLossBox($Text, $Buttons, $Seconds) { Add-Content $env:STANDIN_BOXES "$Buttons/$Seconds"; Add-Content $env:STANDIN_TEXTS ($Text -replace "`r?`n", " "); [int]$env:STANDIN_ANSWER }'
+Add-Content -LiteralPath (Join-Path $tree 'scripts\card-lost.ps1') 'function Show-CardLossBox($Text, $Buttons, $Seconds) { Add-Content $env:STANDIN_BOXES "$Buttons/$Seconds"; Add-Content $env:STANDIN_TEXTS ($Text -replace "`r?`n", " "); [int]$env:STANDIN_ANSWER }'
 # The failure's report the stand-in writes when STANDIN_FAILURE names this file.
 $failureFile = Join-Path $root 'failure-head.txt'; [IO.File]::WriteAllText($failureFile, $failureHead)
-# Notes the switches it was started with; on its first start writes the report, and saves other choices the way
+# Notes the switches and the title it was started with; on its first start writes the report, and saves other choices the way
 # the F1 menu would.
-Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $tree 'target\release\victory.exe') -TypeDefinition @'
+Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $root 'victory.exe') -TypeDefinition @'
 using System; using System.Collections; using System.Collections.Generic; using System.IO;
 class StandIn {
     static int Main(string[] args) {
@@ -134,6 +134,8 @@ class StandIn {
         var all = new List<string>();
         foreach (DictionaryEntry e in Environment.GetEnvironmentVariables())
             if (((string)e.Key).StartsWith("VICTORY_")) all.Add(e.Key + "=" + e.Value);
+        // (run <title> ...; warm --before-play --game <folder>)
+        all.Add("TITLE=" + Path.GetFullPath(args[warm ? args.Length - 1 : 1]));
         all.Sort();
         File.AppendAllText(record, "|" + string.Join("|", all.ToArray()) + "|\n");
         string report = Environment.GetEnvironmentVariable("VICTORY_CARD_REPORT");
@@ -154,12 +156,13 @@ class StandIn {
     }
 }
 '@
-$title = Join-Path $tree 'title.exe'; '' | Set-Content $title
+Move-Item -LiteralPath (Join-Path $root 'victory.exe') (Join-Path $tree 'target\release')
+$title = Join-Path $tree 'title.exe'; '' | Set-Content -LiteralPath $title
 # Empty stand-ins for AMD's files, so that the launcher makes frame generation ready.
 $ffx = Join-Path $tree 'ffx'; New-Item -ItemType Directory $ffx | Out-Null
-foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
+foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content -LiteralPath (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
 $keep = $env:LOCALAPPDATA
-function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [switch]$Failure, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt') {
+function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [switch]$Failure, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt', [string]$exe = $title) {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
     $env:STANDIN_TEXTS = Join-Path $root "$name.texts"
@@ -170,8 +173,8 @@ function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]
     if ($earlier -or $Marker) { New-Item -ItemType Directory -Force $cards | Out-Null }
     if ($earlier) { "at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $earlier)`r`nmode=game-rt" | Set-Content (Join-Path $cards 'card-lost-old.txt') }
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
-    $saved | Set-Content (Join-Path $tree 'victory-settings.txt')
-    $out = & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $title -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *>&1 | Out-String
+    $saved | Set-Content -LiteralPath (Join-Path $tree 'victory-settings.txt')
+    $out = & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $exe -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *>&1 | Out-String
     @{ starts = @(Get-Content $env:STANDIN_RECORD); warms = @(Get-Content "$env:STANDIN_RECORD.warm" -ErrorAction SilentlyContinue); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt'); out = $out
        markerText = Get-Content -LiteralPath (Join-Path $cards 'next-start-without-rt.txt') -ErrorAction SilentlyContinue
@@ -235,9 +238,20 @@ try {
     Check 'next time: choice used up' $r.marker $false
     Check 'next time: said why, not naming the card' ($r.out -like '*as you chose after the game had to close*') $true
 
+    # Paths as the caller's folder has them: the report folder and the title, whose name has brackets too.
+    $there = Join-Path $root 'title [2].exe'; '' | Set-Content -LiteralPath $there
     Push-Location $root
-    try { $rel = $asked.Clone(); $rel.VICTORY_CARD_DIR = 'rel-cards'; $r = Start-Tree 'relative' $rel } finally { Pop-Location }
+    try {
+        $rel = $asked.Clone(); $rel.VICTORY_CARD_DIR = 'rel-cards'; $r = Start-Tree 'relative' $rel -Warm -exe '.\title [2].exe'
+        $env:STANDIN_RECORD = Join-Path $root 'play.record'; Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue
+        & (Join-Path $tree 'scripts\play.ps1') -Build release -Exe '.\title [2].exe'
+    } finally { Pop-Location }
     Check 'relative report folder: recovered' $r.starts.Count 2
+    $named = { param($lines) @($lines | Where-Object { $_.Contains("|TITLE=$there|") }).Count }
+    Check 'relative title: started, and again' (& $named $r.starts) 2
+    Check 'relative title: the warm-up' @($r.warms | Where-Object { $_.Contains("|TITLE=$root|") }).Count 2
+    Check "relative title: the menu's restart" @($r.starts | Where-Object { $_.Contains("|VICTORY_MENU_ARGS=-Exe '$there' ") }).Count 2
+    Check 'relative title: play.ps1' (& $named (Get-Content (Join-Path $root 'play.record') -ErrorAction SilentlyContinue)) 1
 
     $r = Start-Tree 'empty' @{ VICTORY_KEYS = '' }
     Check 'empty key schedule: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
