@@ -480,8 +480,20 @@ pub fn use_translations(dir: PathBuf) {
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// there is one. It ends early without a device: that says nothing about the
+/// pipelines, which would be taken for made ones and not tried again.
+pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    // SAFETY: a query of a live device.
+    let alive = || crate::host::host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+    make_while(alive, dir, which, each);
+}
+
+fn make_while(
+    alive: impl Fn() -> bool,
+    dir: &Path,
+    which: &[usize],
+    mut each: impl FnMut(usize, Option<(f64, bool)>),
+) {
     let mut places = HashMap::new();
     let _ = walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -508,6 +520,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
+        if !made && !alive() {
+            return;
+        }
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
@@ -762,6 +777,25 @@ mod tests {
             Some(Walk { end: one, len: one + 20 })
         );
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pipeline without shaders gets none on any host: told as tried, but
+    /// not when there is no device to try it on.
+    #[test]
+    fn without_a_device_no_pipeline_is_told_as_tried() {
+        let dir = folder("no-device");
+        // A key, no shaders, not graphics.
+        let entry = [&18u32.to_le_bytes()[..], &[7; 16], &[0, 0]].concat();
+        std::fs::write(dir.join(PIPELINES), [&entry[..], &entry[..]].concat()).unwrap();
+        std::fs::write(dir.join(SHADERS), []).unwrap();
+        let told = |alive: bool| {
+            let mut told = Vec::new();
+            make_while(|| alive, &dir, &[0, 1], |n, came| told.push((n, came.map(|c| c.1))));
+            told
+        };
+        assert_eq!(told(true), [(0, None), (0, Some(false)), (1, None), (1, Some(false))]);
+        assert_eq!(told(false), [(0, None)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
