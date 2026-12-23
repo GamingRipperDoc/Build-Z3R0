@@ -1061,8 +1061,8 @@ static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 // 15: title buffer releases that held something of ours, 16: BLAS let go for
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
 // instances naming a structure we did not have, 20: BLAS let go for the budget,
-// 21: meshes left out of a structure (not decoded, of a kind we cannot build, or
-// with an index past their vertices)
+// 21: meshes left out of a structure (not decoded, of a kind we cannot build, not
+// in memory we follow, with an index past their vertices), empty ones aside
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -2277,6 +2277,7 @@ impl HwRtManager {
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
+            let mut empty = 0;
 
             for g in &b.geometries {
                 match *g {
@@ -2292,6 +2293,7 @@ impl HwRtManager {
                         vertex_stride,
                     } => {
                         if vertex_buffer == 0 || vertex_count == 0 {
+                            empty += 1;
                             continue;
                         }
                         // Bit 15 of StrideInBytes is the title's winding-flip flag
@@ -2309,7 +2311,6 @@ impl HwRtManager {
                                         &mut stage,
                                     )
                                 else {
-                                    STATS[21].fetch_add(1, Ordering::Relaxed);
                                     static BAD_Q24: AtomicU64 = AtomicU64::new(0);
                                     if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
                                         tracing::warn!(
@@ -2341,7 +2342,6 @@ impl HwRtManager {
                             } else {
                                 let vfmt = pc_vertex_format(vertex_format);
                                 let Some(valign) = dxr_vertex_align(vfmt) else {
-                                    STATS[21].fetch_add(1, Ordering::Relaxed);
                                     static BAD_FMT: AtomicU64 = AtomicU64::new(0);
                                     if BAD_FMT.fetch_add(1, Ordering::Relaxed) < 16 {
                                         tracing::warn!(
@@ -2393,7 +2393,6 @@ impl HwRtManager {
                                         vertex_count,
                                         flip_winding,
                                     ) else {
-                                        STATS[21].fetch_add(1, Ordering::Relaxed);
                                         static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                                         if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
@@ -2418,7 +2417,6 @@ impl HwRtManager {
                                         flip_winding,
                                         &mut stage,
                                     ) else {
-                                        STATS[21].fetch_add(1, Ordering::Relaxed);
                                         static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                                         if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
@@ -2552,7 +2550,6 @@ impl HwRtManager {
                                             list.keep(&sh_exp.buffer);
                                             eff_vc = exp_vc;
                                         } else {
-                                            STATS[21].fetch_add(1, Ordering::Relaxed);
                                             static OOB_IB: AtomicU64 = AtomicU64::new(0);
                                             if OOB_IB.fetch_add(1, Ordering::Relaxed) < 16 {
                                                 tracing::warn!(
@@ -2639,6 +2636,7 @@ impl HwRtManager {
                         stride,
                     } => {
                         if start_address == 0 || count == 0 || stride < 24 {
+                            empty += 1;
                             continue;
                         }
                         let bytes = count.saturating_mul(stride);
@@ -2668,6 +2666,7 @@ impl HwRtManager {
                 }
             }
 
+            STATS[21].fetch_add((b.geometries.len() - empty - host_geoms.len()) as u64, Ordering::Relaxed);
             if !host_geoms.is_empty() {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,

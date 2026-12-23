@@ -5400,6 +5400,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_title_texture_without_addressing_is_not_copied_back() {
         let null = std::ptr::null();
