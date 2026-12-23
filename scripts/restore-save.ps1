@@ -38,6 +38,8 @@ function Resolve-Links([string]$Path) {
             if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $at = $up; $to = "$(@($item.Target)[0])" }
         }
         if (-not $at) { return $Path }
+        # (A symbolic link may name its place from the folder it is in; a drive mounted in a folder names a volume.)
+        if ($to -and $to -notmatch '^(\\|[A-Za-z]:|Volume\{)') { $to = [IO.Path]::GetFullPath((Join-Path (Split-Path $at -Parent) $to)) }
         if ($to -notmatch '^([A-Za-z]:\\|\\\\)') { throw "$at is a link that does not say where it leads: give the save's own folder with -DataDir." }
         $Path = $to.TrimEnd('\') + $Path.Substring($at.Length)
     }
@@ -45,6 +47,7 @@ function Resolve-Links([string]$Path) {
 }
 
 $DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
+$asGiven = Join-Path (Split-Path $DataDir -Parent) 'save-backups'
 # (Only above the data folder, as the backups lie beside it. From here on no link is followed.)
 $place = Join-Path (Resolve-Links (Split-Path $DataDir -Parent)) (Split-Path $DataDir -Leaf)
 if ($place -ne $DataDir) { Write-Host "$DataDir is reached through a link; the folder itself is $place"; $DataDir = $place }
@@ -67,9 +70,12 @@ function Test-Copy([string]$Path) {
 if ($Title -and $Title -notmatch '^[0-9A-Fa-f]{8}$') { throw "-Title is 8 hex digits, not '$Title'." }
 
 if (-not $From) {
+    # (A restore refuses copies behind a link, so none are offered.)
+    foreach ($f in $backups, $sets) { Assert-NoLink $f }
     $found = 0
     $titles = if ($Title) { @($Title) } else { @(Get-Titles $sets | ForEach-Object Name) }
     foreach ($t in $titles) {
+        Assert-NoLink (Join-Path $sets $t)
         $copies = @(Get-ChildItem -LiteralPath (Join-Path $sets $t) -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-Copy $_.FullName } | Sort-Object Name)
         if ($copies.Count -eq 0) { continue }
         $found += $copies.Count
@@ -92,6 +98,8 @@ $live = Join-Path $DataDir $Title
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game is running: close it first.' }
 $source = if ([IO.Path]::IsPathRooted($From)) { $From } else { Join-Path $set $From }
 $source = [IO.Path]::GetFullPath($source).TrimEnd('\')
+# A copy named by its full path, as the start's log names it: in its real folder, as the rest.
+if (Test-Inside $source $asGiven) { $source = $backups + $source.Substring($asGiven.Length) }
 if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "No folder $source." }
 Assert-NoLink $source
 if ((Split-Path $source -Leaf) -like 'auto-*') {
@@ -109,6 +117,9 @@ $have = @($roots | Where-Object { Test-Path -LiteralPath (Join-Path $source $_) 
 if ($have.Count -eq 0) { throw "$source has neither saves nor storage." }
 foreach ($r in $have) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $r) -PathType Container)) { throw "$(Join-Path $source $r) is not a folder." }
+}
+if ((Test-Path -LiteralPath $DataDir) -and ((Get-Item -LiteralPath $DataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "$DataDir is a link: give the folder it leads to with -DataDir, and the copy's full path with -From."
 }
 if ((Test-Inside $source $live) -or (Test-Inside $live $source)) { throw 'The backup and the save overlap.' }
 # Neither the save nor where it is moved to may be reached through a link or lie in a checkout.

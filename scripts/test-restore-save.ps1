@@ -53,6 +53,7 @@ Refuses 'link inside the source' '*is a link*' { & $Script -DataDir $data -Title
 cmd /c rmdir "$copy\saves\j"
 Rename-Item "$Root\save-backups\data" 'real'; cmd /c mklink /J "$Root\save-backups\data" "$Root\save-backups\real" | Out-Null
 Refuses 'link above the set' '*is a link*' { & $Script -DataDir $data -Title 0000ABCD -From auto-000001-20260101-120000 }
+Refuses 'link above the set: nothing is listed either' '*is a link*' { & $Script -DataDir $data }
 cmd /c rmdir "$Root\save-backups\data"; Rename-Item "$Root\save-backups\real" 'data'
 
 & $Script -DataDir $data -Title 0000ABCD -From auto-000001-20260101-120000
@@ -146,10 +147,20 @@ cmd /c mklink /J "$Root\r6\again" "$Root\r6\link" | Out-Null
 $said = try { & $Script -DataDir "$Root\r6\again\data" -From auto-000001-20260101-120000 6>&1 | Out-String } catch { "$_" }
 Check 'R6: restored through a link above the data folder' ((Is "$Root\r6\real\data\0000ABCD\saves\s" 'copy6') -and $said -like '*reached through a link*')
 Check 'R6: the save before it is kept' (@(Get-ChildItem "$Root\r6\real\save-backups\data\0000ABCD\before-restore-*\0000ABCD\saves\s" | Where-Object { Is $_.FullName 'live6' }).Count -eq 1)
-# (The data folder itself a link: its backups would not lie beside it. Refused, as before.)
+# (The command a start prints: every path through the link.)
+Put "$Root\r6\real\data\0000ABCD\saves\s" 'live6b'
+$said = try { & $Script -DataDir "$Root\r6\again\data" -Title 0000ABCD -From "$Root\r6\again\save-backups\data\0000ABCD\auto-000001-20260101-120000" 6>&1 | Out-String } catch { "$_" }
+Check 'R6: restored with the full paths a start prints' (Is "$Root\r6\real\data\0000ABCD\saves\s" 'copy6')
+# (A symbolic link that names its place from its own folder: needs developer mode or elevation to make.)
+cmd /c "mklink /D `"$Root\r6\near`" real >nul 2>nul"
+if ($LASTEXITCODE -eq 0) {
+    $said = try { & $Script -DataDir "$Root\r6\near\data" 6>&1 | Out-String } catch { "$_" }
+    Check 'R6: listed through a relative symbolic link' ($said -like '*auto-000001-20260101-120000*'); cmd /c rmdir "$Root\r6\near"
+} else { Write-Host 'not covered: a relative symbolic link (it needs elevation here)' }
+# (The data folder itself a link: a restore moves folders beside it, which may be another drive. Refused.)
 cmd /c mklink /J "$Root\r6\real\data2" "$Root\r6\real\data" | Out-Null
 $said = try { & $Script -DataDir "$Root\r6\real\data2" -Title 0000ABCD -From $c6 6>&1 | Out-String } catch { "$_" }
-Check "R6: a data folder that is itself a link is refused ($said)" ($said -like '*data2 is a link*' -and (Is "$Root\r6\real\data\0000ABCD\saves\s" 'copy6'))
+Check "R6: a data folder that is itself a link is refused ($said)" ($said -like '*data2 is a link: give the folder it leads to*' -and (Is "$Root\r6\real\data\0000ABCD\saves\s" 'copy6'))
 foreach ($l in "$Root\r6\real\data2", "$Root\r6\again", "$Root\r6\link") { cmd /c rmdir "$l" }
 
 # R4: hidden entries are listed (last: the extra title changes the -Title default)
