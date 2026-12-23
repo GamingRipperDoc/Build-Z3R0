@@ -1954,7 +1954,10 @@ unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Close)(this);
         // A close sets the list's table pointer anew (D3D12 runtimes that come with the program), as a reset does.
         hook::again(this, table, list_table);
-        if let Some((_, state)) = of(this) {
+        // (A close that fails, such as a second one, leaves what the first recorded.)
+        if let Some((_, state)) = of(this)
+            && hr.is_ok()
+        {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
             let changes = Arc::new(std::mem::take(&mut inner.changes));

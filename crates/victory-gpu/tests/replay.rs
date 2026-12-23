@@ -1403,6 +1403,8 @@ impl Scene {
             l.CopyBufferRegion(&self.shared.0, 30_000, &self.sum, 0, 1024);
             l.ResourceBarrier(&[moved(&self.target, TARGET, FROM)]);
             l.Close().unwrap();
+            // A close too many fails, and the list is still what it was.
+            assert!(l.Close().is_err());
             self.send(&[&second, &l]);
             self.wait();
             // Another queue fetches a result, as the host layer's relay does.
