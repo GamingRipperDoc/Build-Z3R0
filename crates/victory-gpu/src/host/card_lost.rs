@@ -47,7 +47,7 @@ const WHAT_SHOWN: usize = 300;
 /// What ended the run.
 enum Cause<'a> {
     /// The host device is gone, for this reason.
-    Lost(&'a windows::core::Error),
+    Lost(windows::core::Error),
     /// Another host failure, in `fail`'s words, not rendered yet (an error's words may ask the COM error
     /// provider: only once the deadline runs).
     Failure(std::fmt::Arguments<'a>),
@@ -64,7 +64,7 @@ pub(super) fn report() {
     };
     // SAFETY: a plain query.
     if let Err(removed) = unsafe { host.device.GetDeviceRemovedReason() } {
-        write_once(Cause::Lost(&removed));
+        write_once(|_| Cause::Lost(removed));
     }
 }
 
@@ -75,16 +75,21 @@ pub(super) fn report_failure(what: std::fmt::Arguments) {
     if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
         return;
     }
-    // (Never makes the host: a failure before it was made is no card loss.)
-    // SAFETY: a plain query.
-    match super::host_made().map(|host| unsafe { host.device.GetDeviceRemovedReason() }) {
-        Some(Err(removed)) => write_once(Cause::Lost(&removed)),
-        _ => write_once(Cause::Failure(what)),
-    }
+    // (Never makes the host: a failure before it was made is no card loss. The driver may stall on the question, so
+    // it is asked only once the deadline runs.)
+    write_once(|deadline| {
+        // SAFETY: a plain query.
+        let removed = |host: &super::Host| unsafe { host.device.GetDeviceRemovedReason() }.err();
+        match deadline.then(super::host_made).flatten().and_then(removed) {
+            Some(removed) => Cause::Lost(removed),
+            None => Cause::Failure(what),
+        }
+    });
 }
 
-/// The report, by whichever thread comes first; the others wait for it.
-fn write_once(cause: Cause) {
+/// The report, by whichever thread comes first; the others wait for it. `cause` is asked for once the first lines
+/// are on disk, and told whether the deadline runs.
+fn write_once<'a>(cause: impl FnOnce(bool) -> Cause<'a>) {
     let Some(path) = std::env::var_os("VICTORY_CARD_REPORT") else {
         return;
     };
@@ -117,14 +122,17 @@ fn write_once(cause: Cause) {
             "off"
         };
         let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-        let head = head(cause, deadline, at, &time, mode, &switches(vars), super::submitting_phase());
-        // On disk before anything else is asked: the script needs no more than this. A new file only: nothing
-        // already there is written over.
+        // On disk before anything else is asked: with a time alone the script starts the game again. A new file only:
+        // nothing already there is written over.
+        let head = head(at, &time, mode, &switches(vars), super::submitting_phase());
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(head.as_bytes()).map(|()| file));
+            .and_then(|mut file| {
+                file.write_all(head.as_bytes())?;
+                file.write_all(ended(cause(deadline), deadline).as_bytes()).map(|()| file)
+            });
         if !deadline {
             end_process();
         }
@@ -164,10 +172,14 @@ fn write_once(cause: Cause) {
                 );
             }
         }
-        if let Ok(trail) = super::TRAIL.try_lock() {
+        // (Its own copy: nobody waits for the trail's lock while the disk writes.)
+        let trail = super::TRAIL
+            .try_lock()
+            .map(|t| t.iter().skip(t.len().saturating_sub(TRAIL_SHOWN)).cloned().collect::<Vec<_>>());
+        if let Ok(trail) = trail {
             let now = super::now_us();
             let _ = write!(file, "last things done, newest last:\r\n");
-            for (at, thread, what) in trail.iter().skip(trail.len().saturating_sub(TRAIL_SHOWN)) {
+            for (at, thread, what) in &trail {
                 let before = now.saturating_sub(*at) as f64 / 1000.0;
                 let _ = write!(file, "  {before:.1} ms before, thread {thread}: {}\r\n", masked(what));
             }
@@ -175,15 +187,22 @@ fn write_once(cause: Cause) {
     });
 }
 
-/// The report's first lines, all the launcher reads: what ended the run, when (`at`: UTC seconds, `time`: local),
-/// the ray tracing it ran with, the switches and the submitting thread's phase. `words`: whether an error's
-/// words may be asked for (they may ask the COM error provider: only once the deadline runs); without them a
-/// card loss has its code alone, a failure no code and no words.
-fn head(cause: Cause, words: bool, at: u64, time: &str, mode: &str, switches: &str, submitting: &str) -> String {
+/// The report's first lines: when (`at`: UTC seconds, `time`: local), the ray tracing it ran with, the switches and
+/// the submitting thread's phase.
+fn head(at: u64, time: &str, mode: &str, switches: &str, submitting: &str) -> String {
+    format!(
+        "Build Z3R0: the game had to close\r\nat={at}\r\ntime={time}\r\nmode={mode}\r\nswitches={switches}\r\n\
+         submitting={submitting}\r\n"
+    )
+}
+
+/// The lines after them: what ended the run. `words`: whether an error's words may be asked for (they may ask the
+/// COM error provider: only once the deadline runs); without them a card loss has its code alone, a failure no code
+/// and no words.
+fn ended(cause: Cause, words: bool) -> String {
     match cause {
         Cause::Lost(removed) => format!(
-            "Build Z3R0: the graphics card was lost\r\nat={at}\r\ntime={time}\r\nkind=lost\r\n\
-             code=0x{:08X}{}\r\nmode={mode}\r\nswitches={switches}\r\nsubmitting={submitting}\r\n",
+            "kind=lost\r\ncode=0x{:08X}{}\r\n",
             removed.code().0,
             if words { format!(" {}", removed.message().trim()) } else { String::new() },
         ),
@@ -191,10 +210,7 @@ fn head(cause: Cause, words: bool, at: u64, time: &str, mode: &str, switches: &s
             let what = if words { what.to_string() } else { String::new() };
             let code = failure_code(&what).map_or_else(|| "none".to_owned(), |c| format!("0x{c:08X}"));
             let what: String = masked(own_words(&what)).chars().take(WHAT_SHOWN).collect();
-            format!(
-                "Build Z3R0: the game had to close on a host failure\r\nat={at}\r\ntime={time}\r\nkind=failure\r\n\
-                 code={code}\r\nmode={mode}\r\nswitches={switches}\r\nsubmitting={submitting}\r\nwhat={what}\r\n"
-            )
+            format!("kind=failure\r\ncode={code}\r\nwhat={what}\r\n")
         }
     }
 }
@@ -384,15 +400,8 @@ mod tests {
                         VICTORY_D3D12_DEBUG=1 names the command";
 
     fn failure_head(what: std::fmt::Arguments) -> String {
-        head(
-            Cause::Failure(what),
-            true,
-            1796738569,
-            "2026-12-08 09:02:49",
-            "hw-rt",
-            "VICTORY_HW_RT=1 VICTORY_THIN=1",
-            "preparing a submission (nothing of ours was running on the card)",
-        )
+        let phase = "preparing a submission (nothing of ours was running on the card)";
+        head(1796738569, "2026-12-08 09:02:49", "hw-rt", "VICTORY_HW_RT=1 VICTORY_THIN=1", phase) + &ended(Cause::Failure(what), true)
     }
 
     #[test]
@@ -415,21 +424,19 @@ mod tests {
         // The launcher's test (scripts/test-card-lost.ps1) reads this same text.
         assert_eq!(
             failure_head(format_args!("{SEEN}")),
-            "Build Z3R0: the game had to close on a host failure\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
-             kind=failure\r\ncode=0x8007000E\r\nmode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
+            "Build Z3R0: the game had to close\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
+             mode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
              submitting=preparing a submission (nothing of ours was running on the card)\r\n\
-             what=a host command list did not close\r\n"
+             kind=failure\r\ncode=0x8007000E\r\nwhat=a host command list did not close\r\n"
         );
     }
 
     #[test]
-    fn card_lost_report_head_both_forms() {
-        let removed = windows::core::Error::from(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
-        let start = "Build Z3R0: the graphics card was lost\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\nkind=lost\r\n";
-        let lost = head(Cause::Lost(&removed), true, 1796738569, "2026-12-08 09:02:49", "off", "", "");
-        assert!(lost.starts_with(&format!("{start}code=0x887A0005 {}\r\nmode=off\r\n", removed.message().trim())));
-        let lost = head(Cause::Lost(&removed), false, 1796738569, "2026-12-08 09:02:49", "off", "", "");
-        assert_eq!(lost, format!("{start}code=0x887A0005\r\nmode=off\r\nswitches=\r\nsubmitting=\r\n"));
+    fn card_lost_report_end_both_forms() {
+        let removed = || windows::core::Error::from(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
+        let words = format!("kind=lost\r\ncode=0x887A0005 {}\r\n", removed().message().trim());
+        assert_eq!(ended(Cause::Lost(removed()), true), words);
+        assert_eq!(ended(Cause::Lost(removed()), false), "kind=lost\r\ncode=0x887A0005\r\n");
     }
 
     #[test]
@@ -440,10 +447,10 @@ mod tests {
         ));
         assert_eq!(
             head,
-            "Build Z3R0: the game had to close on a host failure\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
-             kind=failure\r\ncode=0x887A0007\r\nmode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
+            "Build Z3R0: the game had to close\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
+             mode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
              submitting=preparing a submission (nothing of ours was running on the card)\r\n\
-             what=a host command list did not close\r\n"
+             kind=failure\r\ncode=0x887A0007\r\nwhat=a host command list did not close\r\n"
         );
         assert!(!head.contains('\\') && !head.contains("Games") && !head.contains("8000F000"));
         // A long text without an error: cut on a character's boundary.
@@ -464,13 +471,12 @@ mod tests {
 
     #[test]
     fn card_lost_failure_without_a_deadline_is_not_rendered() {
-        let head = head(Cause::Failure(format_args!("{Boom}")), false, 1, "t", "off", "", "");
-        assert!(head.contains("\r\ncode=none\r\n") && head.ends_with("\r\nwhat=\r\n"));
+        assert_eq!(ended(Cause::Failure(format_args!("{Boom}")), false), "kind=failure\r\ncode=none\r\nwhat=\r\n");
     }
 
     #[test]
     #[should_panic(expected = "rendered")]
     fn card_lost_failure_with_a_deadline_is_rendered() {
-        head(Cause::Failure(format_args!("{Boom}")), true, 1, "t", "off", "", "");
+        ended(Cause::Failure(format_args!("{Boom}")), true);
     }
 }

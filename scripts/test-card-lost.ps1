@@ -19,9 +19,10 @@ $texts = [Collections.Generic.List[string]]::new()
 $answer = -1
 $ask = { param($text, $buttons, $seconds) $boxes.Add("$buttons/$seconds"); $texts.Add($text); $answer }
 # A failure's report as the layer writes it: the same text card_lost.rs's test card_lost_failure_report_head pins.
-$failureHead = "Build Z3R0: the game had to close on a host failure`r`nat=1796738569`r`ntime=2026-12-08 09:02:49`r`n" +
-    "kind=failure`r`ncode=0x8007000E`r`nmode=hw-rt`r`nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1`r`n" +
-    "submitting=preparing a submission (nothing of ours was running on the card)`r`nwhat=a host command list did not close`r`n"
+$failureHead = "Build Z3R0: the game had to close`r`nat=1796738569`r`ntime=2026-12-08 09:02:49`r`n" +
+    "mode=hw-rt`r`nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1`r`n" +
+    "submitting=preparing a submission (nothing of ours was running on the card)`r`n" +
+    "kind=failure`r`ncode=0x8007000E`r`nwhat=a host command list did not close`r`n"
 function Format-Failure([long]$at, [string]$code = '0x8007000E') {
     $failureHead.Replace('at=1796738569', "at=$at").Replace('code=0x8007000E', "code=$code")
 }
