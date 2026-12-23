@@ -221,15 +221,17 @@ class StandIn {
         $r = Invoke-Installer @('-Zip', $cases[$what], '-Dir', $dir)
         Check "refused, $what" "$($r.Code -ne 0) $(Test-Path -LiteralPath $dir)" 'True False'
     }
-    # A place that holds another program's: a key (its values are all ones the installer writes too), a shortcut. And a
-    # key's path that leads elsewhere.
-    New-Item "$testKey\Other" -Force | Out-Null
-    foreach ($v in @('DisplayName', 'Other app'), @('UninstallString', 'other.exe')) { New-ItemProperty "$testKey\Other" -Name $v[0] -Value $v[1] | Out-Null }
+    # A place that holds another program's: a key with another name, one with this name and its own uninstall command, a
+    # shortcut. And a key's path that leads elsewhere.
+    foreach ($v in @('Other', 'DisplayName', 'Other app'), @('Same', 'DisplayName', 'Build Z3R0'), @('Same', 'UninstallString', 'other.exe')) {
+        if (-not (Test-Path "$testKey\$($v[0])")) { New-Item "$testKey\$($v[0])" -Force | Out-Null }
+        New-ItemProperty "$testKey\$($v[0])" -Name $v[1] -Value $v[2] | Out-Null
+    }
     New-Item -ItemType Directory "$root\menu-other" | Out-Null
     $s = $shell.CreateShortcut("$root\menu-other\Build Z3R0.lnk"); $s.TargetPath = "$env:windir\notepad.exe"; $s.Save()
-    $theirs = { $k = Get-Item "$testKey\Other"; "$(@($k.GetValueNames() | Sort-Object | ForEach-Object { "$_=$($k.GetValue($_))" }) -join '|') $(Get-Mark "$root\menu-other\Build Z3R0.lnk")" }
+    $theirs = { "$(@(foreach ($k in Get-Item "$testKey\Other", "$testKey\Same") { $k.GetValueNames() | Sort-Object | ForEach-Object { "$_=$($k.GetValue($_))" } }) -join '|') $(Get-Mark "$root\menu-other\Build Z3R0.lnk")" }
     $before = & $theirs
-    foreach ($c in @("another program's key", 'menu5', 'Other'), @('a key with ..', 'menu5', 'up\..\Escaped'), @("another program's shortcut", 'menu-other', 'Links')) {
+    foreach ($c in @("another program's key", 'menu5', 'Other'), @("another program's key of this name", 'menu5', 'Same'), @('a key with ..', 'menu5', 'up\..\Escaped'), @("another program's shortcut", 'menu-other', 'Links')) {
         $dir = Join-Path $refused ([guid]::NewGuid().ToString('n'))
         $r = Invoke-Installer @('-Zip', $zipA, '-Dir', $dir) -places @('-StartMenu', "$root\$($c[1])", '-Desktop', "$root\desk5", '-UninstallKey', "$testKey\$($c[2])")
         Check "refused, $($c[0])" "$($r.Code -ne 0) $($r.All -match 'Nothing was changed') $(Test-Path -LiteralPath $dir) $((& $theirs) -ceq $before) $(Test-Path "$testKey\Escaped")" 'True True False True False'

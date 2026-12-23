@@ -71,7 +71,6 @@ $lockFile = 'launcher.lock'
 $fetched = 'amd-sdk', 'nvidia-sdk'
 $stateDir = Join-Path $env:LOCALAPPDATA 'victory'
 $defaultKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BuildZ3R0'
-$keyValues = 'DisplayName', 'URLInfoAbout', 'DisplayVersion', 'InstallLocation', 'UninstallString', 'NoModify', 'NoRepair', 'EstimatedSize'
 # What the launcher and a start need: a release without one of them is refused before anything changes.
 $required = '.victory-root', 'version.txt', 'release-files.txt', 'Install-BuildZ3R0.cmd', 'VIctory-Launcher.cmd',
     'scripts\launcher.ps1', 'scripts\settings-file.ps1', 'scripts\play-foxhound.ps1', 'scripts\card-lost.ps1',
@@ -375,8 +374,8 @@ function Read-Places {
     $r
 }
 
-# Whose a key is: 'none' (not there), 'empty', 'ours' or 'other'. Ours has this repository's address, or, from a run cut
-# short before it wrote that, no value but the installer's; the name alone could be another program's. (Should the
+# Whose a key is: 'none' (not there), 'empty', 'ours' or 'other'. Ours has this repository's address with the name, or,
+# from a run cut short before it wrote that, the name and nothing else (Set-Places writes these two first). (Should the
 # repository get another address, installs from before have this one: both are ours then.)
 function Get-KeyOwner([string]$path) {
     $k = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
@@ -384,7 +383,7 @@ function Get-KeyOwner([string]$path) {
     if ($k.SubKeyCount) { return 'other' }
     if (-not $k.ValueCount) { return 'empty' }
     $url = $k.GetValue('URLInfoAbout')
-    $known = if ($null -eq $url) { -not @($k.GetValueNames() | Where-Object { $_ -notin $keyValues }).Count } else { "$url" -ceq "https://github.com/$repoName" }
+    $known = if ($null -eq $url) { $k.ValueCount -eq 1 } else { "$url" -ceq "https://github.com/$repoName" }
     if ($known -and "$($k.GetValue('DisplayName'))" -ceq 'Build Z3R0') { 'ours' } else { 'other' }
 }
 

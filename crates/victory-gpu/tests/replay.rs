@@ -136,7 +136,7 @@ fn mesh(device: &ID3D12Device, blend: D3D12_BLEND_DESC) -> Option<(Made, ID3D12C
         let size = size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32;
         device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o).cast(), size)
-            .ok()?;
+            .expect("asking for mesh shaders");
         if o.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
             return None;
         }

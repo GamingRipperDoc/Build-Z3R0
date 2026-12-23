@@ -116,7 +116,7 @@ if (Get-Process victory -ErrorAction SilentlyContinue) {
 }
 $tree = Join-Path $root 'tree [1]'   # (brackets: a pattern to every path that is not taken literally)
 New-Item -ItemType Directory -Force (Join-Path $tree 'scripts'), (Join-Path $tree 'target\release') | Out-Null
-Copy-Item ('play-foxhound.ps1', 'card-lost.ps1', 'play.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }) (Join-Path $tree 'scripts')
+Copy-Item -LiteralPath ('play-foxhound.ps1', 'card-lost.ps1', 'play.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }) -Destination (Join-Path $tree 'scripts')
 # The box, in the copy only: noted, and answered by STANDIN_ANSWER.
 Add-Content -LiteralPath (Join-Path $tree 'scripts\card-lost.ps1') 'function Show-CardLossBox($Text, $Buttons, $Seconds) { Add-Content $env:STANDIN_BOXES "$Buttons/$Seconds"; Add-Content $env:STANDIN_TEXTS ($Text -replace "`r?`n", " "); [int]$env:STANDIN_ANSWER }'
 # The failure's report the stand-in writes when STANDIN_FAILURE names this file.
@@ -247,7 +247,7 @@ try {
         & (Join-Path $tree 'scripts\play.ps1') -Build release -Exe '.\title [2].exe'
     } finally { Pop-Location }
     Check 'relative report folder: recovered' $r.starts.Count 2
-    $named = { param($lines) @($lines | Where-Object { $_.Contains("|TITLE=$there|") }).Count }
+    $named = { param($lines) @($lines | Where-Object { "$_".Contains("|TITLE=$there|") }).Count }
     Check 'relative title: started, and again' (& $named $r.starts) 2
     Check 'relative title: the warm-up' @($r.warms | Where-Object { $_.Contains("|TITLE=$root|") }).Count 2
     Check "relative title: the menu's restart" @($r.starts | Where-Object { $_.Contains("|VICTORY_MENU_ARGS=-Exe '$there' ") }).Count 2
