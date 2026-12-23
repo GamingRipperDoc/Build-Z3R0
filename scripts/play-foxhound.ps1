@@ -230,7 +230,7 @@ if (-not (Test-Path -LiteralPath $victory)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
         else { cargo build --release --locked -p victory }
@@ -251,7 +251,7 @@ Set-Switches
 if ($Precache) {
     $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
     Write-Host "Profile: $playing"
-    Push-Location $repo   # victory.toml is read from here
+    Push-Location -LiteralPath $repo   # victory.toml is read from here
     try {
         Write-Host "Translating every shader under $folder into the shader cache (some minutes, every core) ..."
         & $victory shaders $folder
@@ -299,7 +299,7 @@ while ($true) {
         # With the switches this start plays with (a restart's too), and no report asked for: it is not the game.
         $settings.Remove('VICTORY_CARD_REPORT'); Set-Switches
         $folder = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
-        Push-Location $repo   # victory.toml is read from here
+        Push-Location -LiteralPath $repo   # victory.toml is read from here
         # (Not through the log's pipe: the progress line rewrites itself and Esc is read from this window.)
         try { & $victory warm --before-play --game $folder } finally { Pop-Location }
     }
@@ -315,7 +315,7 @@ while ($true) {
     $writer.WriteLine("# console=$console build=$Build profile=$playing switches: " +(($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
     Write-Host "Profile: $playing"
     Write-Host "Log: $log"
-    Push-Location $repo   # victory.toml is read from here
+    Push-Location -LiteralPath $repo   # victory.toml is read from here
     try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
     finally { Pop-Location; $writer.Dispose(); Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue }
 

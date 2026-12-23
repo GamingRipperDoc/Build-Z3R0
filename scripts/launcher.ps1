@@ -81,7 +81,7 @@ if ($Job) {
             }
             'build' {
                 if (-not $cargo) { throw 'cargo was not found: install Rust (https://rustup.rs), then press the button again.' }
-                Push-Location $repo
+                Push-Location -LiteralPath $repo
                 try {
                     # Windows 10's own Direct3D stops below what the title's shaders need; Microsoft's newer
                     # runtime goes beside the program first, because the build looks whether it is there.

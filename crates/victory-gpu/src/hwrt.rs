@@ -330,6 +330,18 @@ fn pc_index_format(console_fmt: u32) -> DXGI_FORMAT {
     }
 }
 
+/// Whether a mesh is drawn from indices, and how many corners it then has.
+fn corners(format: u32, buffer: u64, indices: u32, vertices: u32) -> (bool, u32) {
+    let indexed = format == TITLE_MESHLET_IFMT
+        || indices > 0
+        || (buffer != 0 && pc_index_format(format) != DXGI_FORMAT_UNKNOWN);
+    match (indexed, buffer) {
+        (false, _) => (false, vertices),
+        (true, 0) => (true, 0),
+        (true, _) => (true, indices),
+    }
+}
+
 fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
@@ -2293,7 +2305,9 @@ impl HwRtManager {
                         vertex_buffer,
                         vertex_stride,
                     } => {
-                        if vertex_buffer == 0 || vertex_count == 0 {
+                        let (indexed, corners) =
+                            corners(index_format, index_buffer, index_count, vertex_count);
+                        if vertex_buffer == 0 || vertex_count == 0 || corners < 3 {
                             empty += 1;
                             continue;
                         }
@@ -2381,10 +2395,6 @@ impl HwRtManager {
 
                         let (host_ib, icount, ifmt_eff, vcount_eff, ib_staged) =
                             if index_format == TITLE_MESHLET_IFMT {
-                                if index_buffer == 0 || index_count < 3 {
-                                    empty += 1;
-                                    continue;
-                                }
                                 if !b.is_rehydrate {
                                     // Dynamic/skinned BLASes rebuild every frame with the same
                                     // immutable meshlet IB: cache the decoded buffer once.
@@ -2437,17 +2447,8 @@ impl HwRtManager {
                                 }
                             } else {
                                 let ifmt = pc_index_format(index_format);
-                                if index_count > 0
-                                    || (index_buffer != 0 && ifmt != DXGI_FORMAT_UNKNOWN)
-                                {
-                                    if index_buffer == 0
-                                        || index_count < 3
-                                        || !matches!(
-                                            ifmt,
-                                            DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT
-                                        )
-                                    {
-                                        empty += usize::from(index_buffer == 0 || index_count < 3);
+                                if indexed {
+                                    if !matches!(ifmt, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
                                         continue;
                                     }
                                     let icount = (index_count / 3) * 3;
@@ -2570,12 +2571,7 @@ impl HwRtManager {
                                     }
                                     (host_ib, icount, ifmt, eff_vc, false)
                                 } else {
-                                    let vc = (vertex_count / 3) * 3;
-                                    if vc < 3 {
-                                        empty += 1;
-                                        continue;
-                                    }
-                                    (0, 0, DXGI_FORMAT_UNKNOWN, vc, false)
+                                    (0, 0, DXGI_FORMAT_UNKNOWN, (vertex_count / 3) * 3, false)
                                 }
                             };
 
@@ -3667,6 +3663,21 @@ mod tests {
     /// the whole process shares, so one running beside the other sees its
     /// waves too.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The corners a mesh is drawn with: its indices where it has any, or
+    /// where its format or buffer says so, else its vertices.
+    #[test]
+    fn corners_come_from_the_indices_where_a_mesh_has_them() {
+        let r16 = 57;
+        assert_eq!(corners(0, 0, 0, 7), (false, 7));
+        assert_eq!(corners(r16, 0, 0, 7), (false, 7));
+        assert_eq!(corners(r16, 0x1000, 6, 7), (true, 6));
+        assert_eq!(corners(r16, 0x1000, 0, 7), (true, 0));
+        assert_eq!(corners(r16, 0, 6, 7), (true, 0));
+        assert_eq!(corners(0, 0x1000, 6, 7), (true, 6));
+        assert_eq!(corners(TITLE_MESHLET_IFMT, 0, 0, 7), (true, 0));
+        assert_eq!(corners(TITLE_MESHLET_IFMT, 0x1000, 6, 7), (true, 6));
+    }
 
     /// (last seen, bytes, address) of four structures of 100 bytes each.
     fn four() -> Vec<(u64, u64, u64)> {
