@@ -514,6 +514,7 @@ class StandIn {
         Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.interposer'
         Check 'an NVIDIA download that stopped after its first file' (Get-Found) 'optional True False dlss|optional False fsr'
         Check 'what to do about it' (Get-How $rtx) 'Download gets what is missing.'
+        Check 'and that it may not work' (Get-Effect @{ upscaling = 'dlss-quality'; frameGen = 2 } (Get-Needs '' $on10 $rtx) $rtx).say "Some of NVIDIA's files are missing: DLSS or its frame generation may not run. Download gets what is missing."
         Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.common', 'sl.dlss', 'sl.dlss_g', 'nvngx_dlss', 'sl.reflex', 'sl.pcl'
         Check 'an NVIDIA download without its last file' (Get-Found) 'optional True False dlss|optional False fsr'
         Check 'no card found and no folder named: neither is said' (Get-How $null) ''
