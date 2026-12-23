@@ -190,15 +190,8 @@ pub fn warnings(f: &Facts) -> Vec<String> {
         } else {
             "NVIDIA's DLSS files (Get-NVIDIA-DLSS.cmd in the repository folder)".to_owned()
         }),
-        // The folder spelled out: Command Prompt and PowerShell each leave the other's variables as they are, and a
-        // `.cmd` named `.\` runs alike in both. A command only for a folder neither shell changes ($ ` % & ! do).
-        Some(FSR) if f.fsr_files == Some(false) => Some(match f.play_home.as_ref().map(|h| h.join("amd-sdk").display().to_string()) {
-            Some(to) if to.chars().all(|c| c.is_ascii_alphanumeric() || r" \:._-".contains(c)) => {
-                format!(r#"AMD's FSR files (`.\Get-AMD-FSR.cmd -To "{to}"` in the repository folder)"#)
-            }
-            Some(to) => {
-                format!("AMD's FSR files (Get-AMD-FSR.cmd in the repository folder, with -To and this folder, quoted for your shell: {to})")
-            }
+        Some(FSR) if f.fsr_files == Some(false) => Some(match &f.play_home {
+            Some(home) => format!("AMD's FSR files ({})", play::get_fsr(home)),
             None => "AMD's FSR files (Get-AMD-FSR.cmd in the repository folder)".to_owned(),
         }),
         _ => None,

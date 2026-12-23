@@ -360,10 +360,22 @@ fn settings_with(
     (s, series_s)
 }
 
+/// How to put AMD's files where [`fsr_dir`] looks (`home`: the folder of settings;
+/// the script's own default, `amd-sdk` beside itself, is not one of its places).
+/// The folder spelled out: Command Prompt and PowerShell each leave the other's
+/// variables as they are, and a `.cmd` named `.\` runs alike in both. A command only
+/// for a folder neither shell changes ($ ` % & ! do).
+pub(crate) fn get_fsr(home: &Path) -> String {
+    let to = home.join("amd-sdk").display().to_string();
+    if to.chars().all(|c| c.is_ascii_alphanumeric() || r" \:._-".contains(c)) {
+        format!(r#"`.\Get-AMD-FSR.cmd -To "{to}"` in the repository folder"#)
+    } else {
+        format!("Get-AMD-FSR.cmd in the repository folder, with -To and this folder, quoted for your shell: {to}")
+    }
+}
+
 /// What to say when AMD FSR was asked for and its files are not there: what a
-/// start with the settings `s` runs in its place, and how to put the files where
-/// [`fsr_dir`] looks (`home`: the folder of settings; the script's own default,
-/// `amd-sdk` beside itself, is not one of its places).
+/// start with the settings `s` runs in its place, and how to fetch them.
 fn no_fsr(s: &BTreeMap<String, String>, home: &Path) -> String {
     let instead = if s.get("VICTORY_DLSS").is_some_and(|v| v == "1") {
         "DLSS runs in FSR's place"
@@ -371,9 +383,8 @@ fn no_fsr(s: &BTreeMap<String, String>, home: &Path) -> String {
         "the title runs with its own upscaling and without frame generation"
     };
     format!(
-        "No AMD FSR files: {instead}. To fetch them (about 87 MB), in the repository's folder: \
-         .\\Get-AMD-FSR.cmd -To \"{}\" (VICTORY_FSR_DIR names another folder).",
-        home.join("amd-sdk").display()
+        "No AMD FSR files: {instead}. To fetch them (about 87 MB): {}. (VICTORY_FSR_DIR names another folder.)",
+        get_fsr(home)
     )
 }
 
