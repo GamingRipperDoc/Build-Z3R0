@@ -88,7 +88,7 @@ listed under [Credits](#credits). On top of them are our own changes:
 | Shaders prepared before the game starts | A start that is missing 100 or more of the pipelines you have drawn with makes them first, with progress; Esc skips. See [Filling the shader caches before you play](#filling-the-shader-caches-before-you-play) |
 | Display modes and more live lines in the F1 menu | Window, borderless or exclusive full screen, VSync, the frame rate cap and mouse capture change while you play; Alt+Enter switches between window and borderless. See [The F1 menu](#the-f1-menu) |
 | Save copied before each start | The newest 5 copies are kept; `scripts\restore-save.ps1` puts one back. See [Your save](#your-save) |
-| Recovery after a lost graphics card | A short report, and the game starts again; after a second loss with ray tracing, a start without it is offered. See [When the graphics card is lost](#when-the-graphics-card-is-lost) |
+| Recovery after a lost graphics card or a layer failure | A short report, and the game starts again; after a second loss with ray tracing, a start without it is offered. See [When the graphics card is lost or the layer fails](#when-the-graphics-card-is-lost-or-the-layer-fails) |
 | Textures on a full card (`VICTORY_HOLES_WHEN_FULL`) | While the card has no room for new textures, a texture a shader picks by index waited for room and drew black, or kept showing another texture (walls and signs in wrong colours), with free room inside the texture blocks already made. Now such a texture may take a free piece of an existing block (never a new block; 64 MiB kept free). On by default; `VICTORY_HOLES_WHEN_FULL=0` turns that placement off. Built, measured on a capped card (`VICTORY_VRAM_BUDGET_MB=11500`, hardware ray tracing): black or wrong-colour walls in both runs without it, none in four runs with it. Performance not cleared: at the normal budget no loss was found, but the lows, frames of 50 ms or more and memory were not shown to be the same. Six older faults it can now reach more often while the card is full stay open: a texture in an XOR layout is never uploaded; a list's upload is matched by texture and level, not by copy; a failed movie-plane upload is not asked again on the same list; a texture the host writes, placed at the same address at the same moment, can lose its copy back; a slot the title writes again between an upload and its showing can show the newer texture before that one's own upload (a frame or two of old texels); a copy list of the uploads ahead that fails is taken as run (seen in none of 766 logs) |
 | Auto settings (`victory optimize`, the **Auto settings** button on the launcher's Settings page) | Looks at the PC, names the few settings there is a reason for, and writes quality presets for the F1 menu. Runs only when asked. See [docs/optimize.md](docs/optimize.md) |
 
@@ -407,20 +407,24 @@ to restore one. The save that was there is moved aside, not deleted, and the
 script prints how to undo the restore. The copies are on the same drive as the
 save, so they do not help if that drive fails.
 
-### When the graphics card is lost
+### When the graphics card is lost or the layer fails
 
 If the graphics card is lost during play (Windows' "device removed"), the game
 writes a short report and closes; the launcher then tells you and starts the
 game again in 30 seconds, unless you press Cancel. Pick your save as usual:
-what the title had not saved is gone.
+what the title had not saved is gone. Another failure the layer cannot recover
+from, such as Windows having no more memory to give the game, is handled the
+same way, and the box says what happened.
 
 - A second loss within 5 minutes is not followed by a restart.
 - A second loss with the same ray tracing (the title's own or hardware) within
   a few hours offers a start without ray tracing, that once. Nothing is
   switched without a Yes.
+- Card losses and other failures count together for both.
 - The reports stay on this PC, in `%LOCALAPPDATA%\victory\card-lost`. They
   hold the error, the time, the ray-tracing mode, the switches by name (values
-  only for plain ones) and the layer's last steps, with addresses and hashes
+  only for plain ones), the PC's and the card's memory use, and the layer's
+  own words for a failure and its last steps, with addresses and hashes
   masked; no game data and no folders.
 - It is the launcher's (`scripts\play-foxhound.ps1`), not `victory play`'s.
   `-More @{VICTORY_CARD_RECOVERY='0'}` turns it off; test runs with scripted

@@ -1,12 +1,14 @@
-//! The host device lost during play: a short report in the file `VICTORY_CARD_REPORT` names, which the launcher
-//! script finds after the run, tells the player about and starts the game again (`scripts/card-lost.ps1`).
-//! Without the switch nothing here does anything; while the device lives nothing here runs.
+//! The host device lost during play, or another host failure that ends the run (`fail`): a short report in the
+//! file `VICTORY_CARD_REPORT` names, which the launcher script finds after the run, tells the player about and
+//! starts the game again (`scripts/card-lost.ps1`). Without the switch nothing here does anything; while the
+//! layer runs well nothing here runs.
 //!
 //! The report holds no game data and no folders: values only for the switches named in [`SHOWN`], every other
-//! switch by name, and the trail with its addresses and hashes masked.
+//! switch by name, and the failure's text and the trail with their addresses and hashes masked.
 //!
-//! shortcut: a loss that reaches neither `fail` nor `log_removal_context` writes no report (each of the three
-//! real losses read came through `fail`).
+//! shortcut: a loss or failure that reaches neither `fail` nor `log_removal_context` writes no report (each of
+//! the three real losses read, and the failure of 2026-12-08, came through `fail`); a title crash or a panic
+//! that never reaches `fail` neither.
 
 use std::io::Write as _;
 use std::sync::Once;
@@ -39,21 +41,63 @@ const TRAIL_SHOWN: usize = 24;
 /// waits for it to end).
 const END_AFTER: Duration = Duration::from_secs(20);
 
+/// The longest `what=` line of a failure's report, in characters.
+const WHAT_SHOWN: usize = 300;
+
+/// What ended the run.
+enum Cause<'a> {
+    /// The host device is gone, for this reason.
+    Lost(&'a windows::core::Error),
+    /// Another host failure, in `fail`'s words, not rendered yet (an error's words may ask the COM error
+    /// provider: only once the deadline runs).
+    Failure(std::fmt::Arguments<'a>),
+}
+
 /// Writes the report, once, if the host device is gone. Called by whoever finds it gone, before anything that
 /// may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits for it.
 pub(super) fn report() {
-    let Some(path) = std::env::var_os("VICTORY_CARD_REPORT") else {
+    if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
         return;
-    };
+    }
     let Some(host) = super::host() else {
         return;
     };
     // SAFETY: a plain query.
-    let Err(removed) = (unsafe { host.device.GetDeviceRemovedReason() }) else {
+    if let Err(removed) = unsafe { host.device.GetDeviceRemovedReason() } {
+        write_once(Cause::Lost(&removed));
+    }
+}
+
+/// Writes the report, once, for a host failure that ends the run (`fail`, with its words): a card loss if the
+/// host device is gone (`what` is then never rendered), else a failure of its own. As [`report`]: no lock, and
+/// the others wait.
+pub(super) fn report_failure(what: std::fmt::Arguments) {
+    if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
+        return;
+    }
+    // (Never makes the host: a failure before it was made is no card loss.)
+    // SAFETY: a plain query.
+    match super::host_made().map(|host| unsafe { host.device.GetDeviceRemovedReason() }) {
+        Some(Err(removed)) => write_once(Cause::Lost(&removed)),
+        _ => write_once(Cause::Failure(what)),
+    }
+}
+
+/// The report, by whichever thread comes first; the others wait for it.
+fn write_once(cause: Cause) {
+    let Some(path) = std::env::var_os("VICTORY_CARD_REPORT") else {
         return;
     };
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // The deadline first, so that nothing waits here forever (a stalled disk). Without a thread to spare, as
+        // when the PC's memory ran out, the process ends as soon as the report is written, or not.
+        let deadline = std::thread::Builder::new()
+            .spawn(|| {
+                std::thread::sleep(END_AFTER);
+                end_process();
+            })
+            .is_ok();
         // SAFETY: a plain query that fills a SYSTEMTIME.
         let t = unsafe {
             let mut t = std::mem::zeroed();
@@ -61,6 +105,10 @@ pub(super) fn report() {
             t
         };
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let time = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
         let mode = if crate::hwrt::active() {
             "hw-rt"
         } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
@@ -69,28 +117,7 @@ pub(super) fn report() {
             "off"
         };
         let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-        let head = format!(
-            "Build Z3R0: the graphics card was lost\r\nat={at}\r\ntime={:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\
-             code=0x{:08X} {}\r\nmode={mode}\r\nswitches={}\r\nsubmitting={}\r\n",
-            t.wYear,
-            t.wMonth,
-            t.wDay,
-            t.wHour,
-            t.wMinute,
-            t.wSecond,
-            removed.code().0,
-            removed.message().trim(),
-            switches(vars),
-            super::submitting_phase(),
-        );
-        std::thread::spawn(|| {
-            std::thread::sleep(END_AFTER);
-            // SAFETY: ends our own process, its device already gone.
-            unsafe {
-                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                TerminateProcess(GetCurrentProcess(), 0x887A_0005);
-            }
-        });
+        let head = head(cause, deadline, at, &time, mode, &switches(vars), super::submitting_phase());
         // On disk before anything else is asked: the script needs no more than this. A new file only: nothing
         // already there is written over.
         let written = std::fs::OpenOptions::new()
@@ -98,6 +125,9 @@ pub(super) fn report() {
             .create_new(true)
             .open(&path)
             .and_then(|mut file| file.write_all(head.as_bytes()).map(|()| file));
+        if !deadline {
+            end_process();
+        }
         let mut file = match written {
             Ok(file) => file,
             Err(e) => {
@@ -105,7 +135,7 @@ pub(super) fn report() {
                 return;
             }
         };
-        if let Some([own, shared]) = host.video_memory_groups() {
+        if let Some([own, shared]) = super::host_made().and_then(|host| host.video_memory_groups()) {
             let _ = write!(
                 file,
                 "card memory: budget {} MB, in use {} MB; PC memory shared with the card: budget {} MB, in use {} MB\r\n",
@@ -114,6 +144,25 @@ pub(super) fn report() {
                 shared[0] >> 20,
                 shared[1] >> 20
             );
+        }
+        {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+            let mut info = PERFORMANCE_INFORMATION {
+                cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+            if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0 {
+                let mb = |pages: usize| (pages * info.PageSize) >> 20;
+                let _ = write!(
+                    file,
+                    "PC memory: commit {} MB of {} MB; RAM {} MB free of {} MB\r\n",
+                    mb(info.CommitTotal),
+                    mb(info.CommitLimit),
+                    mb(info.PhysicalAvailable),
+                    mb(info.PhysicalTotal)
+                );
+            }
         }
         if let Ok(trail) = super::TRAIL.try_lock() {
             let now = super::now_us();
@@ -124,6 +173,63 @@ pub(super) fn report() {
             }
         }
     });
+}
+
+/// The report's first lines, all the launcher reads: what ended the run, when (`at`: UTC seconds, `time`: local),
+/// the ray tracing it ran with, the switches and the submitting thread's phase. `words`: whether an error's
+/// words may be asked for (they may ask the COM error provider: only once the deadline runs); without them a
+/// card loss has its code alone, a failure no code and no words.
+fn head(cause: Cause, words: bool, at: u64, time: &str, mode: &str, switches: &str, submitting: &str) -> String {
+    match cause {
+        Cause::Lost(removed) => format!(
+            "Build Z3R0: the graphics card was lost\r\nat={at}\r\ntime={time}\r\nkind=lost\r\n\
+             code=0x{:08X}{}\r\nmode={mode}\r\nswitches={switches}\r\nsubmitting={submitting}\r\n",
+            removed.code().0,
+            if words { format!(" {}", removed.message().trim()) } else { String::new() },
+        ),
+        Cause::Failure(what) => {
+            let what = if words { what.to_string() } else { String::new() };
+            let code = failure_code(&what).map_or_else(|| "none".to_owned(), |c| format!("0x{c:08X}"));
+            let what: String = masked(own_words(&what)).chars().take(WHAT_SHOWN).collect();
+            format!(
+                "Build Z3R0: the game had to close on a host failure\r\nat={at}\r\ntime={time}\r\nkind=failure\r\n\
+                 code={code}\r\nmode={mode}\r\nswitches={switches}\r\nsubmitting={submitting}\r\nwhat={what}\r\n"
+            )
+        }
+    }
+}
+
+/// The layer's own words in `fail`'s text: those before the first `(` or `:`, after which it writes any error
+/// (whose description may be the thread's COM error's, not ours to keep).
+///
+/// shortcut: a `fail` text that wrote an error before any `(` or `:` would have it kept.
+fn own_words(what: &str) -> &str {
+    what.split(['(', ':']).next().unwrap_or_default().trim()
+}
+
+/// The failure's code in `fail`'s text: the last `(0x` and 8 upper-case hex digits with the top bit set, then
+/// `)` or `,`; none if there is no such. `)`: how an error ends when written (`windows::core::Error`: its
+/// description, then its code); `,`: an error without a description first in a site's own brackets
+/// (`({e}, VICTORY_RELAY=1)`).
+fn failure_code(what: &str) -> Option<u32> {
+    what.match_indices("(0x")
+        .filter_map(|(at, _)| {
+            let digits = what.get(at + 3..at + 11)?;
+            let upper = digits.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+            let code = u32::from_str_radix(digits, 16).ok()?;
+            let ends = what[at + 11..].starts_with([')', ',']);
+            (upper && ends && code & 0x8000_0000 != 0).then_some(code)
+        })
+        .last()
+}
+
+/// Ends this process at once, as the runtime ends it on a host failure.
+fn end_process() {
+    // SAFETY: ends our own process, which has failed.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0x887A_0005);
+    }
 }
 
 /// The `VICTORY_` switches of `vars` on one line: `NAME=value` for those in [`SHOWN`] whose value is a short
@@ -183,27 +289,41 @@ fn masked(text: &str) -> String {
     out
 }
 
-/// Test switch, never set in play: `VICTORY_TEST_CARD_LOSS=<seconds>` removes the host device that long after
-/// the title's device is made, as a real loss would take it.
+/// Test switches, never set in play: `VICTORY_TEST_CARD_LOSS=<seconds>` removes the host device that long after
+/// the title's device is made, as a real loss would take it; `VICTORY_TEST_HOST_FAILURE=<seconds>` ends the run
+/// that long after through `fail`, with the PC's memory said to have run out and the device kept, as on
+/// 2026-12-08.
 pub(super) fn test_loss() {
     static ONCE: Once = Once::new();
-    let Some(seconds) = std::env::var("VICTORY_TEST_CARD_LOSS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    else {
+    let seconds = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let loss = seconds("VICTORY_TEST_CARD_LOSS");
+    let failure = seconds("VICTORY_TEST_HOST_FAILURE");
+    if loss.is_none() && failure.is_none() {
         return;
-    };
+    }
     ONCE.call_once(|| {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(seconds));
-            if let Some(host) = super::host()
-                && let Ok(device) = host.device.cast::<ID3D12Device5>()
-            {
-                tracing::warn!("VICTORY_TEST_CARD_LOSS: removing the host device now");
-                // SAFETY: a call on our own device; everything after it fails as after a real loss.
-                unsafe { device.RemoveDevice() };
-            }
-        });
+        if let Some(seconds) = loss {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(seconds));
+                if let Some(host) = super::host()
+                    && let Ok(device) = host.device.cast::<ID3D12Device5>()
+                {
+                    tracing::warn!("VICTORY_TEST_CARD_LOSS: removing the host device now");
+                    // SAFETY: a call on our own device; everything after it fails as after a real loss.
+                    unsafe { device.RemoveDevice() };
+                }
+            });
+        }
+        if let Some(seconds) = failure {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(seconds));
+                tracing::warn!("VICTORY_TEST_HOST_FAILURE: failing now");
+                super::fail(format_args!(
+                    "a host command list did not close ({}): a test failure (VICTORY_TEST_HOST_FAILURE)",
+                    windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
+                ));
+            });
+        }
     });
 }
 
@@ -256,5 +376,101 @@ mod tests {
             masked("saved 1024 bytes,\nrenamed"),
             "saved 1024 bytes, renamed"
         );
+    }
+
+    /// The failure of 2026-12-08 09:02, as `fail` wrote it.
+    const SEEN: &str = "a host command list did not close (Not enough memory resources are available to complete this \
+                        operation. (0x8007000E)): a command recorded into it was invalid; a diagnostics build with \
+                        VICTORY_D3D12_DEBUG=1 names the command";
+
+    fn failure_head(what: std::fmt::Arguments) -> String {
+        head(
+            Cause::Failure(what),
+            true,
+            1796738569,
+            "2026-12-08 09:02:49",
+            "hw-rt",
+            "VICTORY_HW_RT=1 VICTORY_THIN=1",
+            "preparing a submission (nothing of ours was running on the card)",
+        )
+    }
+
+    #[test]
+    fn card_lost_failure_code_is_the_errors() {
+        assert_eq!(failure_code(SEEN), Some(0x8007_000E));
+        assert_eq!(failure_code("the thread that prepares and sends submissions panicked"), None);
+        assert_eq!(failure_code("a texture (0xdc2f9e100) and (0x8000f000) and (0x00000001)"), None);
+        assert_eq!(failure_code("a submission sent ahead could not be followed by a signal (0x887A0001)"), Some(0x887A_0001));
+        // An address in an error's description comes before its code.
+        assert_eq!(failure_code("did not close (at (0x8000F000) failed (0x887A0007))"), Some(0x887A_0007));
+        // host.rs's fetch after a relay, with an error that has no description.
+        let e = windows::core::Error::from(windows::core::HRESULT(0x8BAD_0001_u32 as i32));
+        let text = format!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)");
+        assert_eq!(text, "what shaders wrote to the card's memory could not be fetched (0x8BAD0001, VICTORY_RELAY=1)");
+        assert_eq!(failure_code(&text), Some(0x8BAD_0001));
+    }
+
+    #[test]
+    fn card_lost_failure_report_head() {
+        // The launcher's test (scripts/test-card-lost.ps1) reads this same text.
+        assert_eq!(
+            failure_head(format_args!("{SEEN}")),
+            "Build Z3R0: the game had to close on a host failure\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
+             kind=failure\r\ncode=0x8007000E\r\nmode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
+             submitting=preparing a submission (nothing of ours was running on the card)\r\n\
+             what=a host command list did not close\r\n"
+        );
+    }
+
+    #[test]
+    fn card_lost_report_head_both_forms() {
+        let removed = windows::core::Error::from(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
+        let start = "Build Z3R0: the graphics card was lost\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\nkind=lost\r\n";
+        let lost = head(Cause::Lost(&removed), true, 1796738569, "2026-12-08 09:02:49", "off", "", "");
+        assert!(lost.starts_with(&format!("{start}code=0x887A0005 {}\r\nmode=off\r\n", removed.message().trim())));
+        let lost = head(Cause::Lost(&removed), false, 1796738569, "2026-12-08 09:02:49", "off", "", "");
+        assert_eq!(lost, format!("{start}code=0x887A0005\r\nmode=off\r\nswitches=\r\nsubmitting=\r\n"));
+    }
+
+    #[test]
+    fn card_lost_failure_report_keeps_only_the_layers_words() {
+        let head = failure_head(format_args!(
+            "a host command list did not close (Access to C:\\Games\\Title\\data at 0x8000F000 failed (0x887A0007)): \
+             a command recorded into it was invalid"
+        ));
+        assert_eq!(
+            head,
+            "Build Z3R0: the game had to close on a host failure\r\nat=1796738569\r\ntime=2026-12-08 09:02:49\r\n\
+             kind=failure\r\ncode=0x887A0007\r\nmode=hw-rt\r\nswitches=VICTORY_HW_RT=1 VICTORY_THIN=1\r\n\
+             submitting=preparing a submission (nothing of ours was running on the card)\r\n\
+             what=a host command list did not close\r\n"
+        );
+        assert!(!head.contains('\\') && !head.contains("Games") && !head.contains("8000F000"));
+        // A long text without an error: cut on a character's boundary.
+        let long = format!("{}\u{e9}{}", "x".repeat(299), "y".repeat(700));
+        let head = failure_head(format_args!("{long}"));
+        let what = head.lines().find_map(|l| l.strip_prefix("what=")).unwrap();
+        assert_eq!(what.chars().count(), WHAT_SHOWN);
+        assert!(what.ends_with('\u{e9}'));
+    }
+
+    /// Says nothing: fails the test if asked to.
+    struct Boom;
+    impl std::fmt::Display for Boom {
+        fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {
+            panic!("rendered")
+        }
+    }
+
+    #[test]
+    fn card_lost_failure_without_a_deadline_is_not_rendered() {
+        let head = head(Cause::Failure(format_args!("{Boom}")), false, 1, "t", "off", "", "");
+        assert!(head.contains("\r\ncode=none\r\n") && head.ends_with("\r\nwhat=\r\n"));
+    }
+
+    #[test]
+    #[should_panic(expected = "rendered")]
+    fn card_lost_failure_with_a_deadline_is_rendered() {
+        head(Cause::Failure(format_args!("{Boom}")), true, 1, "t", "off", "", "");
     }
 }

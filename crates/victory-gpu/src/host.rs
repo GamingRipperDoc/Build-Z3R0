@@ -897,8 +897,11 @@ fn grew(seen: &std::sync::atomic::AtomicU64, now: u64) -> bool {
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
+///
+/// `what` gives the layer's own words first and any error after a `(` or a `:`: the card-loss report keeps only
+/// the words before them (an error's description may not be ours to keep).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    card_lost::report();
+    card_lost::report_failure(what);
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -7861,6 +7864,11 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                fail(format_args!(
+                    "a host command list did not close ({e}): the PC's memory ran out while it was recorded"
+                ));
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));

@@ -20,9 +20,10 @@
 # victory-settings.txt in the repository's folder and is applied here at every start, over the options above;
 # delete that file to go back to them.
 #
-# If the graphics card is lost while playing, a report goes to %LOCALAPPDATA%\victory\card-lost, a box says so and
-# the game is started again with the same switches (scripts\card-lost.ps1). Off with -More
-# @{VICTORY_CARD_RECOVERY='0'}, and in runs with scripted keys unless it is '1'.
+# If the graphics card is lost while playing, or the layer fails in another way it cannot recover from (Windows
+# out of memory, say), a report goes to %LOCALAPPDATA%\victory\card-lost, a box says so and the game is started
+# again with the same switches (scripts\card-lost.ps1). Off with -More @{VICTORY_CARD_RECOVERY='0'}, and in runs
+# with scripted keys unless it is '1'.
 #
 # Build first (README). Run from a normal window, not as administrator. Each run writes a log to
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
@@ -266,7 +267,8 @@ if ($Precache) {
 }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-# A lost graphics card is recovered (scripts\card-lost.ps1), except in unattended runs.
+# A lost graphics card, or another failure the layer cannot recover from, is recovered (scripts\card-lost.ps1),
+# except in unattended runs.
 . (Join-Path $PSScriptRoot 'card-lost.ps1')
 $cardDir = if ($settings.VICTORY_CARD_DIR) { $settings.VICTORY_CARD_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\card-lost' }
 # (An empty key schedule is still a scripted run.)
@@ -288,7 +290,7 @@ while ($true) {
             try {
                 Remove-Item -LiteralPath $noRt -ErrorAction Stop
                 Set-NoRayTracing $settings $rtOwned
-                Write-Host 'Ray tracing is off for this start, as you chose after the graphics card was lost. Your settings are unchanged.'
+                Write-Host 'Ray tracing is off for this start, as you chose after the game had to close. Your settings are unchanged.'
             } catch { Write-Host "Could not take ${noRt}: starting with your settings." }
         }
     }
@@ -317,20 +319,21 @@ while ($true) {
     finally { Pop-Location; $writer.Dispose(); Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue }
 
     if (-not ($report -and (Test-Path -LiteralPath $report))) { break }
-    Write-Host "The graphics card was lost. Report: $report"
+    $lost = Read-CardReport $report
+    Write-Host "$(Format-LossCause $lost) Report: $report"
     # A clean exit is the player's own (the window closed, or a restart from the F1 menu, which has started the game
     # already): told, but nothing to start.
     if ($LASTEXITCODE -eq 0) {
-        $null = Show-CardLossBox ("The graphics card was lost while the game was closing, so it is not started again by itself.`n`n" +
+        $null = Show-CardLossBox ("$(Format-LossCause $lost)`nIt happened while the game was closing, so it is not started again by itself.`n`n" +
             "A report is kept on this PC only:`n$report") 0 30
         break
     }
     $choice = Resolve-CardLoss $report
     if ($choice -eq 'stop') { break }
     if ($choice -eq 'restart-without-rt') { Set-NoRayTracing $settings $rtOwned }
-    Set-LiveFrameGen $settings (Read-CardReport $report).framegen
-    # The player picks their save: no scripted keys. And no second test loss.
-    foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_MENU_KEYS', 'VICTORY_TEST_CARD_LOSS') { $settings.Remove($k) }
+    Set-LiveFrameGen $settings $lost.framegen
+    # The player picks their save: no scripted keys. And no second test loss or failure.
+    foreach ($k in 'VICTORY_KEYS', 'VICTORY_KEYS_FILE', 'VICTORY_MENU_KEYS', 'VICTORY_TEST_CARD_LOSS', 'VICTORY_TEST_HOST_FAILURE') { $settings.Remove($k) }
     # The lost run's frame times and sound recording are not written over.
     if ($settings.VICTORY_FRAME_TIMES) { $settings.VICTORY_FRAME_TIMES += '.after-card-loss.csv' }
     if ($settings.VICTORY_AUDIO_CAPTURE) { $settings.VICTORY_AUDIO_CAPTURE += '.after-card-loss.wav' }

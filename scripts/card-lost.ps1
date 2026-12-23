@@ -1,4 +1,5 @@
-# What happens after a start in which the graphics card was lost. play-foxhound.ps1 dot-sources this file; the
+# What happens after a start in which the graphics card was lost, or the layer failed in another way it cannot
+# recover from (kind=failure in the report; both count alike below). play-foxhound.ps1 dot-sources this file; the
 # layer writes the report (crates\victory-gpu\src\host\card_lost.rs). Here the player is told and may stop the
 # restart, and after a second loss of one kind is offered a start without ray tracing. Nothing is switched
 # without a Yes, and no key is ever pressed for the player. Test: scripts\test-card-lost.ps1.
@@ -12,14 +13,28 @@ function Show-CardLossBox([string]$Text, [int]$Buttons, [int]$Seconds) {
     (New-Object -ComObject WScript.Shell).Popup($Text, $Seconds, 'Build Z3R0', $Buttons + $no + 48 + 262144)
 }
 
-# A report's time, mode, code and frame-generation choice; nothing for a file without a time.
+# A report's time, kind ('lost', also for a report from before kinds, or 'failure'), mode, code and
+# frame-generation choice; nothing for a file without a time.
 function Read-CardReport([string]$Path) {
-    $r = @{}
+    $r = @{ kind = 'lost' }
     foreach ($line in Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue) {
-        if ($line -match '^(at|mode|code)=(\S*)') { $r[$Matches[1]] = $Matches[2] }
+        if ($line -match '^(at|kind|mode|code)=(\S*)') { $r[$Matches[1]] = $Matches[2] }
         if ($line -match '^switches=(.* )?VICTORY_MENU_FRAMEGEN=([0-6])(?!\S)') { $r.framegen = $Matches[2] }
     }
     if ($r.at -match '^\d+$') { $r.at = [long]$r.at; $r }
+}
+
+# What ended the game, in a sentence or two for the player ($Lost from Read-CardReport; none: a lost card).
+function Format-LossCause($Lost) {
+    $code = if ($Lost.code -match '^0x[0-9A-Fa-f]{8}$') { $Lost.code }
+    if ($Lost.kind -ne 'failure') {
+        return "The graphics card was lost, so the game had to close$(if ($code) { " (error $code)" })."
+    }
+    # E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY, ERROR_COMMITMENT_LIMIT
+    if ($code -in '0x8007000E', '0x80070008', '0x800705AF') {
+        return "The game hit an error it cannot recover from, so it had to close: Windows had no more memory to give it (error $code). Closing other programs helps."
+    }
+    "The game hit an error it cannot recover from, so it had to close$(if ($code) { " (error $code)" })."
 }
 
 # After the loss $Report tells of: 'restart', 'restart-without-rt' or 'stop'.
@@ -36,8 +51,7 @@ function Resolve-CardLoss([string]$Report, [scriptblock]$Ask = ${function:Show-C
     $again = $now.mode -ne 'off' -and
         @($before | Where-Object { $_.mode -eq $now.mode -and $now.at - $_.at -lt 14400 }).Count -gt 0
     $with = switch ($now.mode) { 'hw-rt' { 'hardware ray tracing' } 'game-rt' { "the game's own ray tracing" } default { 'ray tracing off' } }
-    $head = "The graphics card was lost, so the game had to close (error $($now.code)).`n" +
-        "What the game had not saved is gone.`n`nA report is kept on this PC only:`n$Report`n`n"
+    $head = "$(Format-LossCause $now)`nWhat the game had not saved is gone.`n`nA report is kept on this PC only:`n$Report`n`n"
 
     if ($quick) {
         if (-not $again) {
@@ -47,7 +61,7 @@ function Resolve-CardLoss([string]$Report, [scriptblock]$Ask = ${function:Show-C
         $text = $head + "This is the second time within a few minutes, so the game is not started again by itself.`n`n" +
             "It ran with $with. Start WITHOUT ray tracing next time (that once)?`n`nYes: without ray tracing.  No: as before."
         if ((& $Ask $text 4 0) -eq 6) {
-            Set-Content -LiteralPath (Join-Path $folder 'next-start-without-rt.txt') -Value 'chosen after the card was lost'
+            Set-Content -LiteralPath (Join-Path $folder 'next-start-without-rt.txt') -Value 'chosen after the game had to close'
         }
         return 'stop'
     }
