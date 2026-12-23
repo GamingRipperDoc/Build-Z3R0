@@ -122,6 +122,9 @@ struct State {
     /// A context could not be made for this swap chain and this upscaler:
     /// not tried again for them.
     refused: Option<usize>,
+    /// Frame generation is in force on the swap chain: as the last configuration that took
+    /// left it (one that failed leaves what was), off when the swap chain goes.
+    applied: bool,
 }
 
 // SAFETY: handles of the library's, used by one caller at a time (the lock).
@@ -139,6 +142,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     frame: 0,
     old_prepare: false,
     refused: None,
+    applied: false,
 });
 
 fn state() -> MutexGuard<'static, State> {
@@ -310,7 +314,9 @@ fn retire(s: &mut State, why: &str) {
     let Some(lib) = LIB.get() else { return };
     // (The swap chain would ask this context for frames otherwise.)
     if !s.swap_chain.is_null() {
-        configure(lib, s, false, s.frame, abi::Resource::NONE);
+        let code = configure(lib, s, false, s.frame, abi::Resource::NONE);
+        // A disable that failed counts as on (VSync stays off) until a configuration takes.
+        s.applied = crate::display::applied(s.applied, false, code == abi::OK);
     }
     let context = std::mem::replace(&mut s.context, std::ptr::null_mut());
     let frame = s.frame;
@@ -561,8 +567,14 @@ fn configure(lib: &super::Lib, s: &mut State, on: bool, frame: u64, hudless: abi
 /// What [`present_begins`] began: the lock, held until [`present_ends`], and
 /// the count of generated frames before the present.
 pub(crate) struct Presenting {
-    _state: MutexGuard<'static, State>,
+    state: MutexGuard<'static, State>,
     generated: u64,
+}
+
+/// Whether frame generation is in force for the present `presenting` began (no guard: our swap
+/// chain is not the library's). Read under the lock the present holds.
+pub(crate) fn generates(presenting: &Option<Presenting>) -> bool {
+    presenting.as_ref().is_some_and(|p| p.state.applied)
 }
 
 /// Before our swap chain's Present: frame generation is on for it when a
@@ -598,6 +610,7 @@ pub(crate) fn present_begins(without_interface: Option<&ID3D12Resource>) -> Opti
         });
         let given = !hudless.resource.is_null();
         let code = configure(lib, &mut s, on, latest, hudless);
+        s.applied = crate::display::applied(s.applied, on, code == abi::OK);
         if code != abi::OK {
             once!(warn, code, result = abi::return_name(code), "FSR frame generation: a present was not configured (said once)");
         } else if on {
@@ -607,7 +620,7 @@ pub(crate) fn present_begins(without_interface: Option<&ID3D12Resource>) -> Opti
             }
         }
     }
-    Some(Presenting { _state: s, generated: GENERATED_ALL.load(Relaxed) })
+    Some(Presenting { state: s, generated: GENERATED_ALL.load(Relaxed) })
 }
 
 /// After our swap chain's Present: whether a frame was generated for it.
@@ -672,6 +685,7 @@ pub(crate) fn swap_chain_going() {
         s.swap = std::ptr::null_mut();
     }
     s.size = [0; 2];
+    s.applied = false;
 }
 
 /// The line about frame generation since the last one (with the frame

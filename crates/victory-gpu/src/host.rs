@@ -10977,15 +10977,9 @@ struct Presenter {
     panel: panel::Panel,
     /// The F1 settings menu.
     menu: menu::Menu,
-    /// What the swap chain is, and the display mode's state (`crate::display`):
-    /// the request last seen, DXGI's full screen as last seen, a resize owed.
-    chain: u8,
-    switching: Option<(bool, std::sync::mpsc::Receiver<windows::core::Result<()>>)>,
-    seen_pending: u32,
-    was_full: bool,
-    /// A leave DXGI refused: not tried again until something is asked anew.
-    leave_failed: bool,
-    resize_owed: bool,
+    /// What the swap chain is, and DXGI's full screen as this presenter last saw and asked it
+    /// (`crate::display`).
+    full_screen: crate::display::FullScreen,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11776,18 +11770,9 @@ impl Host {
         }
         // One load while nothing changed and it is not in exclusive full screen.
         // (The menu's keys wait the moment a switch takes.)
-        if Self::switching(p) {
+        let mut screen = Dxgi { swap_chain: &p.swap_chain, hwnd: p.hwnd, size: [p.width, p.height], format: p.format };
+        if !p.full_screen.ready(crate::display::shared(), &mut screen) {
             return None;
-        }
-        if crate::display::pending() != p.seen_pending || (p.was_full && !p.leave_failed) || p.resize_owed {
-            self.sync_fullscreen(p);
-            if p.switching.is_some() {
-                return None;
-            }
-            // Buffers owed after a mode change: nothing is shown until they are made.
-            if p.resize_owed {
-                return None;
-            }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
@@ -12037,17 +12022,18 @@ impl Host {
                 None
             };
             let generating = crate::fsr::framegen::present_begins(without_interface.as_ref());
-            // Not while frame generation shows frames of its own.
-            let interval = u32::from(crate::display::vsync().load(Ordering::Relaxed) && crate::streamline::shown_per_frame() == 1);
+            // Not while frame generation is in force, as each backend last set it (this present's:
+            // both have been told of it by now).
+            let generating_now = crate::streamline::generating() || crate::fsr::framegen::generates(&generating);
+            let interval = crate::display::interval(crate::display::vsync().load(Ordering::Relaxed), generating_now);
             let _ = p.swap_chain.Present(interval, DXGI_PRESENT(0));
             crate::fsr::framegen::present_ends(generating);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             // The menu first: a counter shown or hidden from F1 counts from this present.
-            if p.menu.frame() {
-                // (Ending the process gives the screen back: no mode was set.)
-                p.menu.restart();
+            if p.menu.frame(generating_now) && p.menu.restart() {
+                restart_now(p);
             }
             p.panel.frame();
             p.meter.frame(p.hwnd);
@@ -12071,149 +12057,16 @@ impl Host {
         *presenter = None;
     }
 
-    /// Takes the swap chain into or out of exclusive full screen
-    /// ([`crate::display::step`]). On the presenting thread, no back buffer held.
-    fn sync_fullscreen(&self, p: &mut Presenter) {
-        use crate::display::{self, Step};
-        let pending = display::pending();
-        let window = p.hwnd.0 as usize;
-        // SAFETY: our swap chain and window.
-        let (state, full, front) = unsafe {
-            let mut full = windows::core::BOOL(0);
-            let state = p.swap_chain.GetFullscreenState(Some(&mut full), None);
-            (state, full.as_bool(), GetForegroundWindow() == p.hwnd)
-        };
-        // Not known: looked at again at the next present.
-        if state.is_err() {
-            return;
-        }
-        let step = display::step(display::wanted(), p.chain, full, p.was_full, front, p.resize_owed);
-        // The window takes its borderless shape (and its place is kept) first.
-        if step == Step::Enter && !display::is_borderless(window) {
-            display::request(window);
-            return;
-        }
-        p.seen_pending = pending;
-        p.was_full = full;
-        display::FULL.store(full, Ordering::Relaxed);
-        match step {
-            Step::Nothing => {}
-            Step::Refuse => {
-                tracing::warn!(chain = p.chain, "exclusive full screen refused: not the plain swap chain");
-                display::refuse(p.chain + 1, window);
-            }
-            Step::Resize => {
-                self.release_buffers();
-                resize_for_mode(p);
-                // Dropped by DXGI with the focus already back: entered again.
-                p.seen_pending = 0;
-            }
-            Step::Enter | Step::Leave => {
-                self.release_buffers();
-                // Not on this thread: DXGI waits for the window's thread, which at times
-                // waits for this one (seen: the title froze and then ended itself).
-                let enter = step == Step::Enter;
-                let chain = SentChain(p.swap_chain.clone());
-                let (done, switched) = std::sync::mpsc::channel();
-                let made = std::thread::Builder::new().name("victory-fullscreen".into()).spawn(move || {
-                    let chain = chain;
-                    // SAFETY: our swap chain, which nothing presents to until this has answered.
-                    let _ = done.send(unsafe { chain.0.SetFullscreenState(enter, None) });
-                });
-                match made {
-                    Ok(_) => p.switching = Some((enter, switched)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "full screen not changed: no thread");
-                        crate::fsr::framegen::resized([p.width, p.height], p.format);
-                        p.leave_failed = !enter;
-                        if enter {
-                            display::refuse(display::DXGI_SAID_NO, window);
-                        } else {
-                            display::not_left();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Nothing sent ahead holds a back buffer after this.
-    fn release_buffers(&self) {
-        settle_now(WHY_SYNC);
-        crate::streamline::resizing();
-        crate::fsr::framegen::resizing();
-    }
-
-    /// Whether a full-screen switch is still under way (nothing is presented then);
-    /// when it has answered, the buffers are made again.
-    fn switching(p: &mut Presenter) -> bool {
-        let Some((enter, switched)) = &p.switching else { return false };
-        let enter = *enter;
-        let result = match switched.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(windows::core::Error::empty()),
-            Ok(result) => result,
-        };
-        p.switching = None;
-        let window = p.hwnd.0 as usize;
-        // Another choice may have been made meanwhile.
-        p.seen_pending = 0;
-        p.leave_failed = false;
-        match result {
-            Ok(()) => {
-                p.was_full = enter;
-                crate::display::FULL.store(enter, Ordering::Relaxed);
-                resize_for_mode(p);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, entering = enter, "full screen not changed");
-                if !enter {
-                    // Counted before the chain is asked: a focus change after the answer is then
-                    // still to be seen.
-                    let seen = crate::display::pending();
-                    let mut full = windows::core::BOOL(0);
-                    // SAFETY: our swap chain, which the switching thread is done with.
-                    let state = unsafe { p.swap_chain.GetFullscreenState(Some(&mut full), None) };
-                    if state.is_ok() && !full.as_bool() {
-                        // DXGI had left already (the focus went).
-                        p.was_full = false;
-                        crate::display::FULL.store(false, Ordering::Relaxed);
-                        resize_for_mode(p);
-                        return false;
-                    }
-                    crate::fsr::framegen::resized([p.width, p.height], p.format);
-                    // Presented as it is; the next mode asked for tries again.
-                    p.leave_failed = true;
-                    // Not read: nothing is said of it, and the next present looks again.
-                    if state.is_ok() {
-                        p.seen_pending = seen;
-                        crate::display::not_left();
-                    }
-                } else {
-                    crate::fsr::framegen::resized([p.width, p.height], p.format);
-                    // Counted before the focus is looked at: one coming back between
-                    // the two is then still to be seen.
-                    let seen = crate::display::pending();
-                    // SAFETY: a plain query.
-                    if unsafe { GetForegroundWindow() } == p.hwnd {
-                        crate::display::refuse(crate::display::DXGI_SAID_NO, window);
-                    } else {
-                        // Without the focus it is no refusal: the activation tries again.
-                        p.seen_pending = seen;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        // Made before the swap chain: nothing after a backend took the new chain can fail.
+        let copy = self.new_list()?;
+        copy.close();
+        let hwnd = match present_window() {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -12276,8 +12129,6 @@ impl Host {
             if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
                 let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             // A window of our own has no shape yet (the title's has: asked again, harmless).
@@ -12296,12 +12147,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(hwnd.0 as usize),
-                chain,
-                switching: None,
-                seen_pending: 0,
-                was_full: false,
-                leave_failed: false,
-                resize_owed: false,
+                full_screen: crate::display::FullScreen::new(chain),
             })
         }
     }
@@ -12313,34 +12159,114 @@ struct SentChain(IDXGISwapChain3);
 // alone until the thread has answered.
 unsafe impl Send for SentChain {}
 
-/// Makes the buffers again, as the flip model wants after a full-screen change.
-/// No back buffer may be held.
-fn resize_for_mode(p: &mut Presenter) {
-    let window = p.hwnd.0 as usize;
-    // SAFETY: our swap chain; every submission was waited for.
-    let resized = unsafe { p.swap_chain.ResizeBuffers(BUFFERS, p.width, p.height, p.format, DXGI_SWAP_CHAIN_FLAG(0)) };
-    crate::fsr::framegen::resized([p.width, p.height], p.format);
-    p.resize_owed = resized.is_err();
-    if let Err(e) = resized {
-        tracing::warn!(error = %e, "swap chain not resized for the display mode");
-        if p.was_full {
-            // Back out: the next present leaves exclusive and resizes.
-            crate::display::refuse(crate::display::DXGI_SAID_NO, window);
-        }
-        return;
+/// [`crate::display::Screen`] over the presenter's swap chain and window.
+struct Dxgi<'a> {
+    swap_chain: &'a IDXGISwapChain3,
+    hwnd: HWND,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+}
+
+impl crate::display::Screen for Dxgi<'_> {
+    fn full(&mut self) -> Option<bool> {
+        let mut full = windows::core::BOOL(0);
+        // SAFETY: our swap chain.
+        unsafe { self.swap_chain.GetFullscreenState(Some(&mut full), None) }.ok().map(|()| full.as_bool())
     }
-    let mut seen = windows::core::BOOL(0);
-    // SAFETY: as above.
-    let _ = unsafe { p.swap_chain.GetFullscreenState(Some(&mut seen), None) };
-    tracing::info!(exclusive = seen.as_bool(), "the swap chain's buffers were made again for the display mode");
-    // Windowed again, however it came to be: the window takes the style wanted.
-    if !p.was_full {
-        crate::display::request(window);
+
+    fn foreground(&mut self) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    fn borderless(&mut self) -> bool {
+        crate::display::is_borderless(self.hwnd.0 as usize)
+    }
+
+    fn release(&mut self) {
+        settle_now(WHY_SYNC);
+        crate::streamline::resizing();
+        crate::fsr::framegen::resizing();
+    }
+
+    fn resize(&mut self) -> bool {
+        // SAFETY: our swap chain; every submission was waited for.
+        let resized = unsafe { self.swap_chain.ResizeBuffers(BUFFERS, self.size[0], self.size[1], self.format, DXGI_SWAP_CHAIN_FLAG(0)) };
+        crate::fsr::framegen::resized(self.size, self.format);
+        if let Err(e) = resized {
+            tracing::warn!(error = %e, "swap chain not resized for the display mode");
+            return false;
+        }
+        let exclusive = self.full().unwrap_or(false);
+        tracing::info!(exclusive, "the swap chain's buffers were made again for the display mode");
+        true
+    }
+
+    fn kept(&mut self) {
+        crate::fsr::framegen::resized(self.size, self.format);
+    }
+
+    fn switch(&mut self, enter: bool) -> Option<std::sync::mpsc::Receiver<bool>> {
+        let chain = SentChain(self.swap_chain.clone());
+        let (done, answer) = std::sync::mpsc::channel();
+        let made = std::thread::Builder::new().name("victory-fullscreen".into()).spawn(move || {
+            let chain = chain;
+            // SAFETY: our swap chain, which nothing presents to until this has answered.
+            let result = unsafe { chain.0.SetFullscreenState(enter, None) };
+            if let Err(e) = &result {
+                tracing::warn!(error = %e, entering = enter, "full screen not changed");
+            }
+            let _ = done.send(result.is_ok());
+        });
+        match made {
+            Ok(_) => Some(answer),
+            Err(e) => {
+                tracing::warn!(error = %e, "the full-screen thread was not made");
+                None
+            }
+        }
+    }
+
+    fn request(&mut self) {
+        crate::display::request(self.hwnd.0 as usize);
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// SAVE AND RESTART NOW, once the launcher started: exclusive full screen given back if it is
+/// held (waited for at most 1.5 s), then the process ends. A thread ends it 2 s on whatever the
+/// presenting thread is doing (the title's window thread may be waiting for this one).
+fn restart_now(p: &mut Presenter) -> ! {
+    let deadline = std::thread::Builder::new().name("victory-restart".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        menu::end_now();
+    });
+    if deadline.is_err() {
+        menu::end_now();
+    }
+    let mut screen = Dxgi { swap_chain: &p.swap_chain, hwnd: p.hwnd, size: [p.width, p.height], format: p.format };
+    if !p.full_screen.give_back(&mut screen, std::time::Duration::from_millis(1500)) {
+        tracing::warn!("restart: exclusive full screen not given back in time; ending the process gives it back");
+    }
+    menu::end_now();
+}
+
+/// Our own window, made when the title showed none ([`window`]): remembered from the moment it
+/// is made (on its thread, before its messages are read) until its WM_NCDESTROY. Made only by a
+/// presenter's construction, under the presenter lock: at most one at a time.
+static OURS: Mutex<Option<usize>> = Mutex::new(None);
+
+fn ours() -> Option<usize> {
+    *OURS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The window to present to: our own if there is one (every construction uses it while it
+/// lives), else the title's (one the HLE subclassed); `None`: a window of ours is to be made.
+fn present_window() -> Option<HWND> {
+    ours().map(|w| HWND(w as *mut _)).or_else(title_window)
+}
+
+/// A visible top-level window of this process that the HLE subclassed: the one the title made,
+/// if it made one. Others (a helper window, one not subclassed) cannot take the display mode.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -12350,8 +12276,11 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                if crate::display::is_hooked(hwnd.0 as usize) {
+                    *(found.0 as *mut Option<HWND>) = Some(hwnd);
+                    return false.into();
+                }
+                tracing::info!(window = hwnd.0 as usize, "a visible window passed over: not one the title's procedure was subclassed for");
             }
         }
         true.into()
@@ -12866,6 +12795,9 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .name("victory-window".into())
         .spawn(move || {
             let made = make_window(width, height);
+            if let Ok(hwnd) = &made {
+                *OURS.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as usize);
+            }
             let ok = made.is_ok();
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
@@ -12885,11 +12817,26 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if crate::display::handle_message(hwnd.0 as usize, message) {
+    let window = hwnd.0 as usize;
+    if crate::display::handle_message(window, message) {
+        return LRESULT(0);
+    }
+    // A user close of the window presented to, or about to be: never destroyed under the
+    // presenter. The title ends as for a close of its own window; with no title (`victory
+    // upscaler-check`) it is ignored until the check ends.
+    if crate::display::user_close(message, wparam.0) && ours() == Some(window) {
+        if !crate::display::closed() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("our window ignores a close: there is no title to end"));
+        }
         return LRESULT(0);
     }
     if message == WM_NCDESTROY {
-        crate::display::gone(hwnd.0 as usize);
+        crate::display::gone(window);
+        let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+        if *ours == Some(window) {
+            *ours = None;
+        }
     }
     if message == WM_ACTIVATE {
         crate::display::activation_changed();
@@ -12944,6 +12891,90 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod our_window {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    static ENDS: AtomicU32 = AtomicU32::new(0);
+
+    fn end() {
+        ENDS.fetch_add(1, SeqCst);
+    }
+
+    /// A hidden window of this thread whose procedure is our window's.
+    fn hidden() -> HWND {
+        // SAFETY: a window of this thread, its procedure replaced before any message is sent.
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("ours"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).expect("a window");
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize);
+            hwnd
+        }
+    }
+
+    fn send(hwnd: HWND, message: u32, wparam: usize) -> LRESULT {
+        // SAFETY: a window of this thread: handled before this returns.
+        unsafe { SendMessageW(hwnd, message, Some(WPARAM(wparam)), Some(LPARAM(0))) }
+    }
+
+    fn alive(hwnd: HWND) -> bool {
+        // SAFETY: a plain query.
+        unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    }
+
+    /// DISP-03 and DISP-05(a): our window is presented to before the title's, and a user close
+    /// of it ends the title (or, with no title, is ignored) but never destroys it, before any
+    /// presenter was made as after. The close hook, our window and the HLE's list are the
+    /// process's: every check of them is in this one test.
+    #[test]
+    fn our_window_comes_first_and_a_user_close_never_destroys_it() {
+        *OURS.lock().unwrap() = None;
+        // A visible window the HLE did not subclass is passed over; once subclassed, taken.
+        // (Off screen, never activated.)
+        // SAFETY: a window of this thread, destroyed below.
+        let shown = unsafe {
+            CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("shown"), WS_POPUP | WS_VISIBLE, -32000, -32000, 1, 1, None, None, None, None)
+        }
+        .expect("a window");
+        assert_eq!(present_window(), None);
+        crate::display::hooked(shown.0 as usize);
+        assert_eq!(present_window(), Some(shown));
+        // Ours first, as for a construction tried again after it was made.
+        let mine = hidden();
+        *OURS.lock().unwrap() = Some(mine.0 as usize);
+        assert_eq!(present_window(), Some(mine));
+        crate::display::gone(shown.0 as usize);
+        // SAFETY: a window of this thread.
+        unsafe { DestroyWindow(shown) }.expect("destroyed");
+        // No hook (no title): a user close is ignored; the window stays, and stays ours.
+        let closes = [(WM_CLOSE, 0), (WM_SYSCOMMAND, SC_CLOSE as usize | 2)];
+        for (message, wparam) in closes {
+            assert_eq!(send(mine, message, wparam), LRESULT(0));
+        }
+        assert!(alive(mine));
+        assert_eq!(ours(), Some(mine.0 as usize));
+        assert_eq!(ENDS.load(SeqCst), 0);
+        // With the hook: each ends the title, and the window stays.
+        crate::display::on_close(end);
+        for (message, wparam) in closes {
+            assert_eq!(send(mine, message, wparam), LRESULT(0));
+        }
+        assert_eq!(ENDS.load(SeqCst), 2);
+        assert!(alive(mine));
+        // A window of ours that is not the one remembered closes as any window: no hook, and its
+        // WM_NCDESTROY does not forget the one remembered.
+        let other = hidden();
+        send(other, WM_CLOSE, 0);
+        assert!(!alive(other));
+        assert_eq!(ENDS.load(SeqCst), 2);
+        assert_eq!(ours(), Some(mine.0 as usize));
+        // Its own WM_NCDESTROY forgets it.
+        // SAFETY: a window of this thread.
+        unsafe { DestroyWindow(mine) }.expect("destroyed");
+        assert_eq!(ours(), None);
     }
 }
 

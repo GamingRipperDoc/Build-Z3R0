@@ -272,6 +272,9 @@ struct Calls {
     /// the frame whose simulation began.
     framegen_on: bool,
     framegen_times: u32,
+    /// The last options call did not take: the options are sent at the next present even if
+    /// on and the multiple are unchanged (a resize since may have changed the sizes they name).
+    framegen_stale: bool,
     simulating: Option<u32>,
 }
 
@@ -280,11 +283,43 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
+    framegen_stale: false,
     simulating: None,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Calls {
+    /// `dlssg_set_options` asked frame generation `on`, `times` frames for each rendered one, and
+    /// answered `code`: what it asked is in force when it took (0, or 39 "out of VRAM", set all
+    /// the same), else what was before stays (and differs from the next ask, which sends it again).
+    fn framegen_set(&mut self, on: bool, times: u32, code: i32) -> bool {
+        let took = code == 0 || code == 39;
+        self.framegen_on = crate::display::applied(self.framegen_on, on, took);
+        if took {
+            // What was asked (the driver may give fewer): not set again until that changes.
+            self.framegen_times = times;
+        }
+        self.framegen_stale = !took;
+        took
+    }
+
+    /// The options are to be sent for frame generation `on` at `times`: they differ from those
+    /// in force, or the last call did not take.
+    fn framegen_differs(&self, on: bool, times: u32) -> bool {
+        on != self.framegen_on || times != self.framegen_times || self.framegen_stale
+    }
+}
+
+/// Frame generation is in force on our swap chain (Streamline's proxy): `Calls::framegen_on`,
+/// as it was after the last options call, for the Present's VSync on the presenting thread.
+static FG_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether DLSS Frame Generation is in force (as last set; a disable that failed counts as on).
+pub(crate) fn generating() -> bool {
+    FG_APPLIED.load(Relaxed)
 }
 
 // Counters since the last frame-rate line: upscalings done by DLSS, failed,
@@ -1538,7 +1573,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let wanted = framegen_wanted();
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    if calls.framegen_differs(on, times) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -1572,14 +1607,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         if code == 39 {
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if code == 0 || code == 39 {
-            calls.framegen_on = on;
-            // What was asked (the driver may give fewer): not set again until that changes.
-            calls.framegen_times = times;
-            if !on {
-                FG_PER.store(1, Relaxed);
-            }
+        if calls.framegen_set(on, times, code) && !on {
+            FG_PER.store(1, Relaxed);
         }
+        FG_APPLIED.store(calls.framegen_on, Relaxed);
     }
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
@@ -1745,10 +1776,14 @@ pub(crate) fn resizing() {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        calls.framegen_on = false;
-        calls.framegen_times = 0;
-        FG_PER.store(1, Relaxed);
+        let code = unsafe { set_options(&viewport, &options) };
+        // A disable that failed leaves it on: the next present that asks it off sends it again.
+        if calls.framegen_set(false, 0, code) {
+            FG_PER.store(1, Relaxed);
+        } else {
+            tracing::warn!(code, result = abi::result_name(code), "DLSS Frame Generation: not switched off for the resize");
+        }
+        FG_APPLIED.store(calls.framegen_on, Relaxed);
     }
 }
 
@@ -1785,7 +1820,7 @@ fn shut_down() -> Option<String> {
     let (sl, host) = (SL.get()?, crate::host::host()?);
     resizing();
     host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED, &FG_APPLIED] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
@@ -2048,5 +2083,44 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod framegen_cache {
+    use super::Calls;
+
+    /// What `dlssg_set_options` answered decides what is in force: a disable that failed keeps
+    /// generation on (VSync stays off) and the options are sent again whatever is asked next,
+    /// with the sizes of the moment.
+    #[test]
+    fn a_failed_call_keeps_what_was_in_force_and_is_sent_again() {
+        let mut calls = Calls::default();
+        assert!(calls.framegen_differs(true, 2));
+        assert!(calls.framegen_set(true, 2, 0));
+        assert!(!calls.framegen_differs(true, 2), "in force: nothing to send");
+        // The disable before a resize fails.
+        assert!(!calls.framegen_set(false, 0, -1));
+        assert!(calls.framegen_on);
+        assert_eq!(calls.framegen_times, 2);
+        assert!(calls.framegen_differs(false, 0), "off is asked again");
+        assert!(calls.framegen_differs(true, 2), "on at the same multiple is sent again (new sizes)");
+        // 39, out of VRAM, is set all the same.
+        assert!(calls.framegen_set(true, 2, 39));
+        assert!(!calls.framegen_differs(true, 2));
+        assert!(calls.framegen_differs(true, 3));
+        assert!(calls.framegen_set(false, 0, 0));
+        assert!(!calls.framegen_on);
+        assert_eq!(calls.framegen_times, 0);
+        assert!(!calls.framegen_differs(false, 0));
+        // So is a disable answered 39.
+        assert!(calls.framegen_set(true, 2, 0));
+        assert!(calls.framegen_set(false, 0, 39));
+        assert_eq!((calls.framegen_on, calls.framegen_times), (false, 0));
+        assert!(!calls.framegen_differs(false, 0));
+        // An enable that fails leaves it off.
+        assert!(!calls.framegen_set(true, 4, 5));
+        assert!(!calls.framegen_on);
+        assert!(calls.framegen_differs(true, 4));
     }
 }

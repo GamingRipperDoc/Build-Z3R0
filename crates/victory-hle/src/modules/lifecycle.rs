@@ -322,17 +322,29 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
+/// Puts our procedure in front of the title's. A window it could not be put in front of is left
+/// as the title made it: not full screen, no mouse capture, not one the display mode applies to.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // SAFETY: a window this thread just created; no message is dispatched between the calls, so
+    // ours never runs before the slot holds what it forwards to.
+    let installed = unsafe {
+        install(
+            |slot| wm::SetPropW(hwnd, TITLE_PROC, slot.cast()) != 0,
+            || wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize),
+            || {
+                wm::RemovePropW(hwnd, TITLE_PROC);
+            },
+        )
+    };
+    if !installed {
+        tracing::warn!(window = hwnd as usize, "the title's window was not subclassed: left as it was made");
+        return;
+    }
+    // SAFETY: a window of this thread.
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
             victory_gpu::display::hooked(hwnd as usize);
             fullscreen(hwnd);
@@ -340,6 +352,35 @@ fn hook(hwnd: HWND) {
             capture_mouse(hwnd, true);
         }
     }
+}
+
+/// Puts a procedure in front of a window's: `store` sets the window's property to a slot of ours
+/// (false: not set), `replace` installs the procedure and answers the one it replaced (0: not
+/// installed), `forget` takes the property away. The slot then holds what was replaced, whatever
+/// that is, and [`window_proc`] forwards to it. Whether the procedure was installed.
+fn install(store: impl FnOnce(*mut isize) -> bool, replace: impl FnOnce() -> isize, forget: impl FnOnce()) -> bool {
+    let slot = Box::into_raw(Box::new(0isize));
+    if !store(slot) {
+        // SAFETY: ours, stored nowhere.
+        drop(unsafe { Box::from_raw(slot) });
+        return false;
+    }
+    let before = replace();
+    if before == 0 {
+        forget();
+        // SAFETY: ours, no longer stored.
+        drop(unsafe { Box::from_raw(slot) });
+        return false;
+    }
+    // SAFETY: ours; freed at the window's WM_NCDESTROY.
+    unsafe { *slot = before };
+    true
+}
+
+/// A user close of the window the GPU layer made for the title (it showed none of its own): as
+/// for a close of the title's.
+fn close_window() {
+    end_title("window closed", Box::new(|| {}));
 }
 
 extern "system" fn window_proc(
@@ -383,13 +424,19 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
+    // SAFETY: the slot `hook` stored, holding the procedure ours replaced, called the way the
+    // system would; the slot is freed once, at the window's last message.
     unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
-        if message == wm::WM_NCDESTROY {
+        let slot = wm::GetPropW(hwnd, TITLE_PROC).cast::<isize>();
+        let title = if slot.is_null() { 0 } else { *slot };
+        if message == wm::WM_NCDESTROY && !slot.is_null() {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            drop(Box::from_raw(slot));
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        if title == 0 {
+            return wm::DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }
@@ -513,6 +560,8 @@ fn end(suspended: bool) {
 }
 
 pub(crate) fn module() -> HleModule {
+    // Built when the loader resolves the title's first import, before the title runs.
+    victory_gpu::display::on_close(close_window);
     HleModule {
         name: "lifecycle",
         dlls: &[
@@ -746,8 +795,9 @@ mod tests {
         // title's procedure and the original is put back before the window
         // is destroyed.
         unsafe {
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
-            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
+            let slot = wm::GetPropW(hwnd, TITLE_PROC).cast::<isize>();
+            let title = *slot;
+            *slot = recording as *const () as isize;
             let command = |c: u32, key: u8| {
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
             };
@@ -755,7 +805,50 @@ mod tests {
             command(wm::SC_KEYMENU, b' '); // Alt+Space
             command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
             command(wm::SC_MINIMIZE, 0);
-            wm::SetPropW(hwnd, TITLE_PROC, title);
+            *slot = title;
+            wm::DestroyWindow(hwnd);
+        }
+        let seen = COMMANDS.with(|c| c.borrow().clone());
+        assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// Ours is installed only in front of a slot already stored, and the slot is
+    /// freed whenever it is not.
+    #[test]
+    fn our_procedure_is_installed_only_in_front_of_its_slot() {
+        // The property is not set: nothing is installed.
+        let replaced = std::cell::Cell::new(false);
+        assert!(!install(|_| false, || { replaced.set(true); 1 }, || panic!("nothing to forget")));
+        assert!(!replaced.get());
+        // Not installed: the property is taken away.
+        let forgot = std::cell::Cell::new(false);
+        assert!(!install(|_| true, || 0, || forgot.set(true)));
+        assert!(forgot.get());
+        // Installed: the slot holds what it replaced, whatever that is.
+        let stored = std::cell::Cell::new(std::ptr::null_mut());
+        assert!(install(|slot| { stored.set(slot); true }, || 0x1234, || panic!("nothing to forget")));
+        // SAFETY: the slot `install` made and left with us.
+        unsafe {
+            assert_eq!(*stored.get(), 0x1234);
+            drop(Box::from_raw(stored.get()));
+        }
+    }
+
+    /// Put in front of a window whose procedure another subclass had replaced already,
+    /// ours forwards to that one.
+    #[test]
+    fn our_procedure_forwards_to_the_one_it_replaced() {
+        let null = std::ptr::null_mut();
+        // SAFETY: the system's own window creation (not the HLE's): a hidden window of this thread.
+        let hwnd = unsafe { wm::CreateWindowExW(0, w!("STATIC"), w!("other"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null()) };
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so each message is handled before
+        // SendMessageW returns.
+        unsafe {
+            wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, recording as *const () as isize);
+            hook(hwnd);
+            assert_eq!(*wm::GetPropW(hwnd, TITLE_PROC).cast::<isize>(), recording as *const () as isize);
+            wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, 0);
             wm::DestroyWindow(hwnd);
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());

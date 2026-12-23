@@ -414,6 +414,24 @@ impl Presets {
     }
 }
 
+/// Ends this run at once, after [`Menu::restart`] started the launcher.
+pub(super) fn end_now() -> ! {
+    // Ended at once: std::process::exit runs the DLLs' unloading, which with
+    // Streamline loaded did not come back (a windowless leftover process).
+    // SAFETY: this process, with nothing of its own left to save.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0);
+}
+
+/// A value the menu does not know, as the box draws it: upper case, and `?` (one cell, with a
+/// picture) for each character that is not printable ASCII, so a cell is a byte.
+fn printable(value: &str) -> String {
+    value.chars().map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_ascii_uppercase() } else { '?' }).collect()
+}
+
 /// The menu of a presenter.
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
@@ -429,6 +447,8 @@ pub(super) struct Menu {
     /// The presenting window.
     window: usize,
     presets: Presets,
+    /// Frame generation is in force on the swap chain, as the presenter last said ([`Self::frame`]).
+    generating: bool,
 }
 
 impl Menu {
@@ -440,7 +460,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, buffers: None, failed: false, window, presets: Presets::default() };
+        let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, buffers: None, failed: false, window, presets: Presets::default(), generating: false };
         menu.refresh();
         menu
     }
@@ -466,7 +486,7 @@ impl Menu {
         match item.var {
             FPS if !crate::frame::cap_live() => "FIXED",
             CAPTURE if !crate::display::is_hooked(self.window) => "N/A",
-            VSYNC if crate::streamline::shown_per_frame() > 1 => "N/A",
+            VSYNC if self.generating => "N/A",
             _ if live(item) => "LIVE",
             _ => "RST",
         }
@@ -530,7 +550,7 @@ impl Menu {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
-                let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
+                let shown = index_of(item, value).map_or_else(|| printable(value), |i| item.values[i].1.to_owned());
                 let star = if *value != self.started[row] { "*" } else { "" };
                 let shown: String = shown.chars().take(VALUE).collect();
                 format!("{cursor} {:<LABEL$} < {shown} > {}{star}", item.label, self.mark(item))
@@ -675,12 +695,13 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    pub(super) fn restart(&mut self) {
+    /// Starts the launcher again in a new console, a few seconds on. True: it started, and the
+    /// presenter ends this run ([`end_now`]) once it has given the screen back.
+    pub(super) fn restart(&mut self) -> bool {
         use std::os::windows::process::CommandExt;
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-            return;
+            return false;
         };
         let play = play.to_string_lossy().replace('\'', "''");
         let args = get("VICTORY_MENU_ARGS");
@@ -693,18 +714,12 @@ impl Menu {
         {
             Ok(_) => {
                 tracing::info!(command, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+                true
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                false
             }
         }
     }
@@ -742,9 +757,11 @@ impl Menu {
         self.note = note.to_owned();
     }
 
-    /// A frame was presented: the keys pressed since the last one. True: restart now
-    /// (the presenter then calls [`Self::restart`]; ending the process gives the screen back).
-    pub(super) fn frame(&mut self) -> bool {
+    /// A frame was presented, with frame generation in force or not (`generating`, as the
+    /// presenter read it for this present): the keys pressed since the last one. True: restart
+    /// now (the presenter then calls [`Self::restart`]).
+    pub(super) fn frame(&mut self, generating: bool) -> bool {
+        self.follow_generation(generating);
         if let Some(why) = crate::display::take_refusal() {
             if let Some(i) = ITEMS.iter().position(|x| x.var == DISPLAY) {
                 crate::display::value_of(crate::display::wanted()).clone_into(&mut self.values[i]);
@@ -813,6 +830,14 @@ impl Menu {
             self.changed = true;
         }
         restart
+    }
+
+    /// The VSYNC row's mark follows frame generation: redrawn when it changes.
+    fn follow_generation(&mut self, generating: bool) {
+        if generating != self.generating {
+            self.generating = generating;
+            self.changed = true;
+        }
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -886,7 +911,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -903,7 +928,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -918,7 +943,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, rt, x, s, dlss) = (at(CONSOLE), at("VICTORY_MENU_RT"), at(X_RES), at(S_RES), at(DLSS));
@@ -996,7 +1021,7 @@ mod tests {
 
     #[test]
     fn the_mark_is_never_cut_off() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         for (i, item) in ITEMS.iter().enumerate() {
             let long = "X".repeat(80);
@@ -1024,7 +1049,7 @@ mod tests {
 
     #[test]
     fn a_preset_fills_only_the_listed_rows_and_values() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         assert!(!menu.rows().contains(&at(PRESET)), "hidden without a file");
@@ -1041,7 +1066,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default() };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1070,5 +1095,43 @@ mod tests {
         let line = launcher.lines().find(|l| l.starts_with("$presetKeys = ")).expect("no $presetKeys line in scripts/launcher.ps1");
         let keys: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
         assert_eq!(keys, PRESET_KEYS);
+    }
+
+    /// DISP-04: the VSYNC row says N/A while frame generation is in force, as the presenter
+    /// says it for each present, and the box is drawn again when that changes.
+    #[test]
+    fn the_vsync_mark_follows_frame_generation() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
+        menu.started = menu.values.clone();
+        let vsync = ITEMS.iter().find(|i| i.var == VSYNC).expect("in the menu");
+        assert_ne!(menu.mark(vsync), "N/A");
+        assert!(!menu.frame(true));
+        assert!(menu.changed, "redrawn when generation starts");
+        assert_eq!(menu.mark(vsync), "N/A");
+        menu.changed = false;
+        assert!(!menu.frame(true));
+        assert!(!menu.changed, "not redrawn while nothing changes");
+        assert!(!menu.frame(false));
+        assert!(menu.changed, "redrawn when generation stops");
+        assert_ne!(menu.mark(vsync), "N/A");
+    }
+
+    /// DISP-07: a value the menu does not know, of characters wider than a byte, keeps the row
+    /// inside the box's cells with its mark, and draws `?` for each of them.
+    #[test]
+    fn a_multibyte_value_keeps_the_mark_in_the_box() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, buffers: None, failed: false, window: 0, presets: Presets::default(), generating: false };
+        menu.started = menu.values.clone();
+        let row = ITEMS.iter().position(|i| index_of(i, "\u{00e9}\u{4e2d}").is_none()).expect("a row without that value");
+        menu.values[row] = "\u{00e9}\u{4e2d}".repeat(20);
+        menu.at = row;
+        let line = menu.lines().into_iter().find(|l| l.contains(ITEMS[row].label)).expect("the row is shown");
+        assert!(line.is_ascii(), "{line}");
+        assert!(line.len() <= COLUMNS as usize, "{line}");
+        assert!(line.contains('?'), "{line}");
+        assert_ne!(glyph(b'?'), glyph(b'#'), "? has a picture");
+        let mark = menu.mark(&ITEMS[row]);
+        assert!(line.trim_end_matches('*').ends_with(mark), "{line}");
+        assert_eq!(printable("a\u{e9} b~"), "A? B~");
     }
 }
