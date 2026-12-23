@@ -38,7 +38,8 @@ pub struct Optimize {
 }
 
 pub fn run(o: &Optimize) -> Result<()> {
-    let plays = play::home()?.join(SETTINGS);
+    let home = play::home()?;
+    let plays = home.join(SETTINGS);
     let target = o.file.clone().unwrap_or_else(|| plays.clone());
     let running = probe::game_running();
     let _lock = if o.apply || o.undo {
@@ -65,7 +66,9 @@ pub fn run(o: &Optimize) -> Result<()> {
         look(&target, own, o.apply, |adapter| {
             let mut facts = probe::facts(adapter, running);
             let (dlss, fsr) = upscaler_files(&target, own);
-            (facts.dlss_files, facts.fsr_files, facts.play_file) = (Some(dlss), Some(fsr), own);
+            (facts.dlss_files, facts.fsr_files, facts.play_home) = (Some(dlss), Some(fsr), own.then(|| home.clone()));
+            // Asked again after the probe, the slow part: a game started meanwhile stops the writes.
+            facts.running_after_probe = probe::game_running();
             facts
         })?
     };
@@ -115,6 +118,11 @@ fn look(target: &Path, own: bool, apply: bool, facts: impl FnOnce(Option<&str>) 
         lines.push(format!("Nothing was written ({} is as it was). --apply writes.", target.display()));
         return Ok(lines);
     }
+    // shortcut: a game started between this answer and the writes (milliseconds) is not seen.
+    ensure!(
+        !facts.game_running && !facts.running_after_probe,
+        "the game is running, or Windows would not say; close it first. Nothing changed"
+    );
 
     let written: &[rules::Choice] = if own { &choices } else { &[] };
     let head = format!("{RECORD_HEAD}\r\n");
@@ -127,12 +135,9 @@ fn look(target: &Path, own: bool, apply: bool, facts: impl FnOnce(Option<&str>) 
         let mut both = owned.clone();
         both.extend(written.iter().map(|c| (c.key.to_owned(), c.value.to_owned())));
         let both: String = both.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
-        write(&record_file, &format!("{head}{both}"))?;
         let after = rules::with_choices(&kept, written);
         changed = after != before;
-        if changed {
-            replace(target, &before, &after)?;
-        }
+        claim_and_replace(target, &record_file, &record, &format!("{head}{both}"), &before, &after)?;
     }
     write(&presets_file, &presets)?;
     let comments: String = lines.iter().map(|l| format!("# {l}").trim_end().to_owned() + "\r\n").collect();
@@ -156,15 +161,13 @@ fn undo(target: &Path, own: bool) -> Result<Vec<String>> {
         let before = read(target)?;
         let after = rules::without_ours(&before, &rules::ours(&record));
         if after != before {
-            if after.is_empty() {
+            // (A byte-order mark left alone is an empty file.)
+            if after.trim_start_matches('\u{feff}').is_empty() {
                 remove(target, &before)?;
             } else {
                 replace(target, &before, &after)?;
             }
-        }
-        let taken = before.lines().count() - after.lines().count();
-        if taken > 0 {
-            said.push(format!("Took {taken} setting line(s) out of {}; lines you changed since stay.", target.display()));
+            said.push(format!("Took this tool's setting lines out of {}; lines you changed since stay.", target.display()));
         }
     }
     for (file, text) in [(record_file, record), (presets_file, presets)] {
@@ -226,6 +229,18 @@ fn unchanged(file: &Path, expected: &str) -> Result<()> {
 fn replace(file: &Path, expected: &str, text: &str) -> Result<()> {
     unchanged(file, expected)?;
     write(file, text)
+}
+
+/// Writes the record's `claim`, then `after` over `target` if it differs from `before`. A refused replace puts the
+/// record back as it was (`record`, or none): a claim on a line this run never wrote would let `--undo` take it.
+fn claim_and_replace(target: &Path, record_file: &Path, record: &str, claim: &str, before: &str, after: &str) -> Result<()> {
+    write(record_file, claim)?;
+    let Err(refused) = (if after == before { Ok(()) } else { replace(target, before, after) }) else { return Ok(()) };
+    let back = if record.is_empty() { std::fs::remove_file(record_file).map_err(anyhow::Error::from) } else { write(record_file, record) };
+    Err(match back {
+        Ok(()) => refused,
+        Err(e) => refused.context(format!("{} could not be put back ({e:#}): move it away before --undo", record_file.display())),
+    })
 }
 
 fn remove(file: &Path, expected: &str) -> Result<()> {
@@ -454,6 +469,53 @@ mod tests {
         assert!(applied.is_err());
         undo(&file, true).unwrap();
         assert_eq!(read(&file).unwrap(), "VICTORY_MENU_RT=off\r\n");
+    }
+
+    #[test]
+    fn a_save_before_the_replace_takes_the_claim_back() {
+        let folder = Folder::new("claim");
+        let file = folder.0.join(SETTINGS);
+        let record_file = folder.0.join(RECORD);
+        let claim = format!("{RECORD_HEAD}\r\nVICTORY_MENU_RT=off\r\n");
+        // An editor saved the line after the run read the file empty: once with no record before, once with one.
+        for earlier in [String::new(), format!("{RECORD_HEAD}\r\n# an earlier run\r\n")] {
+            std::fs::write(&file, "VICTORY_MENU_RT=off\r\n").unwrap();
+            if !earlier.is_empty() {
+                std::fs::write(&record_file, &earlier).unwrap();
+            }
+            assert!(claim_and_replace(&file, &record_file, &earlier, &claim, "", "VICTORY_MENU_RT=off\r\n").is_err());
+            assert_eq!(read(&record_file).unwrap(), earlier);
+            assert_eq!(record_file.exists(), !earlier.is_empty());
+            undo(&file, true).unwrap();
+            assert_eq!(read(&file).unwrap(), "VICTORY_MENU_RT=off\r\n");
+        }
+    }
+
+    #[test]
+    fn a_game_started_during_the_probe_stops_the_writes() {
+        let folder = Folder::new("started");
+        let file = folder.0.join(SETTINGS);
+        std::fs::write(&file, "VICTORY_MENU_FPS=60\r\n").unwrap();
+        let started = rules::Facts { running_after_probe: true, ..rules::Facts::default() };
+        assert!(look(&file, true, true, |_| started.clone()).is_err());
+        assert_eq!(read(&file).unwrap(), "VICTORY_MENU_FPS=60\r\n");
+        assert!(!folder.0.join(RECORD).exists() && !folder.0.join(PRESETS).exists());
+    }
+
+    #[test]
+    fn the_byte_order_mark_stays_with_the_players_lines() {
+        let folder = Folder::new("mark");
+        let file = folder.0.join(SETTINGS);
+        let record = format!("{RECORD_HEAD}\r\nVICTORY_MENU_RT=off\r\n");
+        std::fs::write(folder.0.join(RECORD), &record).unwrap();
+        std::fs::write(&file, "\u{feff}VICTORY_MENU_RT=off\r\nVICTORY_MENU_FPS=60\r\n").unwrap();
+        undo(&file, true).unwrap();
+        assert_eq!(read(&file).unwrap(), "\u{feff}VICTORY_MENU_FPS=60\r\n");
+        // Only ours behind the mark: the file goes, as an empty one does.
+        std::fs::write(folder.0.join(RECORD), &record).unwrap();
+        std::fs::write(&file, "\u{feff}VICTORY_MENU_RT=off\r\n").unwrap();
+        undo(&file, true).unwrap();
+        assert!(!file.exists());
     }
 
     #[test]

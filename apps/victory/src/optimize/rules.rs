@@ -2,6 +2,7 @@
 //! settings file. Rules and their evidence: docs/optimize.md.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::play;
 
@@ -39,9 +40,11 @@ pub struct Facts {
     /// Whether NVIDIA's and AMD's upscaler files are where a start looks; `None`: not looked.
     pub dlss_files: Option<bool>,
     pub fsr_files: Option<bool>,
-    /// The settings file is `victory play`'s own (what fetches the files differs).
-    pub play_file: bool,
+    /// `victory play`'s folder, when the settings file is its own (what fetches the files differs).
+    pub play_home: Option<PathBuf>,
+    /// Another `victory.exe` while the probe ran (the report goes by it), and when asked again after it.
     pub game_running: bool,
+    pub running_after_probe: bool,
 }
 
 #[derive(Clone, Default)]
@@ -182,15 +185,21 @@ pub fn warnings(f: &Facts) -> Vec<String> {
         );
     }
     let missing = match upscaler(f) {
-        Some(DLSS) if f.dlss_files == Some(false) => Some(if f.play_file {
-            "NVIDIA's DLSS files (`victory get-dlss`)"
+        Some(DLSS) if f.dlss_files == Some(false) => Some(if f.play_home.is_some() {
+            "NVIDIA's DLSS files (`victory get-dlss`)".to_owned()
         } else {
-            "NVIDIA's DLSS files (Get-NVIDIA-DLSS.cmd in the repository folder)"
+            "NVIDIA's DLSS files (Get-NVIDIA-DLSS.cmd in the repository folder)".to_owned()
         }),
-        Some(FSR) if f.fsr_files == Some(false) => Some(if f.play_file {
-            r"AMD's FSR files (`scripts\get-amd-fsr.ps1 -To %LOCALAPPDATA%\victory\amd-sdk`)"
-        } else {
-            "AMD's FSR files (Get-AMD-FSR.cmd in the repository folder)"
+        // The folder spelled out: Command Prompt and PowerShell each leave the other's variables as they are, and a
+        // `.cmd` named `.\` runs alike in both. A command only for a folder neither shell changes ($ ` % & ! do).
+        Some(FSR) if f.fsr_files == Some(false) => Some(match f.play_home.as_ref().map(|h| h.join("amd-sdk").display().to_string()) {
+            Some(to) if to.chars().all(|c| c.is_ascii_alphanumeric() || r" \:._-".contains(c)) => {
+                format!(r#"AMD's FSR files (`.\Get-AMD-FSR.cmd -To "{to}"` in the repository folder)"#)
+            }
+            Some(to) => {
+                format!("AMD's FSR files (Get-AMD-FSR.cmd in the repository folder, with -To and this folder, quoted for your shell: {to})")
+            }
+            None => "AMD's FSR files (Get-AMD-FSR.cmd in the repository folder)".to_owned(),
         }),
         _ => None,
     };
@@ -206,9 +215,10 @@ pub fn warnings(f: &Facts) -> Vec<String> {
     out
 }
 
-/// `NAME=value` of a line, as `victory play` reads it (a byte-order mark let through).
+/// `NAME=value` of a line after the file's byte-order mark, as `victory play` reads it: one that begins with a mark
+/// inside the file is none (`parse_menu` lets a mark through only at the file's start).
 fn key_value(line: &str) -> Option<(String, String)> {
-    play::parse_menu(line.trim_start_matches('\u{feff}')).pop()
+    if line.starts_with('\u{feff}') { None } else { play::parse_menu(line).pop() }
 }
 
 /// What the player's file holds, whatever the case of a key: `play-foxhound.ps1` reads them that way.
@@ -217,7 +227,8 @@ pub fn held(text: &str) -> BTreeMap<String, String> {
         Some((k, v)) => format!("{}={v}", k.to_ascii_uppercase()),
         None => String::new(),
     };
-    let mut out = pairs(&text.lines().map(|l| upper(l) + "\n").collect::<String>());
+    // (PowerShell also ends a line at a lone CR; more lines only hold more.)
+    let mut out = pairs(&text.split(['\r', '\n']).map(|l| upper(l) + "\n").collect::<String>());
     // A switch `victory play` reads as on counts as on, whatever a line in other letters says after it.
     out.extend(pairs(text).into_iter().filter(|(_, v)| v == "1"));
     out
@@ -228,23 +239,29 @@ pub fn ours(record: &str) -> BTreeMap<String, String> {
     pairs(record).into_iter().filter(|(k, v)| OURS.contains(&(k.as_str(), v.as_str()))).collect()
 }
 
-/// The settings of a file, the last line of a key winning.
+/// The settings of a file as a start reads them, the last line of a key winning.
 pub fn pairs(text: &str) -> BTreeMap<String, String> {
-    text.lines().filter_map(key_value).collect()
+    play::parse_menu(text).into_iter().collect()
 }
 
-/// `file` without the lines whose key and value the record says we wrote; every other byte as it was.
+/// `file` without the lines whose key and value the record says we wrote; every other byte as it was. The
+/// byte-order mark (all those at the start, as `parse_menu` takes them) is the file's, not its first line's: it stays.
 // shortcut: a player who sets by hand exactly the value we wrote cannot be told from us.
 pub fn without_ours(file: &str, record: &BTreeMap<String, String>) -> String {
-    file.split_inclusive('\n')
-        .filter(|line| !key_value(line).is_some_and(|(k, v)| record.get(&k) == Some(&v)))
-        .collect()
+    let lines = file.trim_start_matches('\u{feff}');
+    let mut kept: String =
+        lines.split_inclusive('\n').filter(|line| !key_value(line).is_some_and(|(k, v)| record.get(&k) == Some(&v))).collect();
+    // A line with a mark of its own that a removal brought to the front would be read: a line break keeps it unread.
+    if kept.starts_with('\u{feff}') {
+        kept.insert_str(0, "\r\n");
+    }
+    format!("{}{kept}", &file[..file.len() - lines.len()])
 }
 
 /// `kept` with the choices after it.
 pub fn with_choices(kept: &str, choices: &[Choice]) -> String {
     let mut out = kept.to_owned();
-    // (A line of ours on the byte-order mark's line would not be read by `victory play`.)
+    // (The byte-order mark keeps a line of its own, so an undo leaves it where it was.)
     if !choices.is_empty() && !out.is_empty() && !out.ends_with('\n') {
         out.push_str("\r\n");
     }
@@ -326,6 +343,8 @@ mod tests {
         }
         assert_eq!(written(&f, "VICTORY_NATIVE_1440P=\n").len(), 2);
         assert_eq!(written(&f, "VICTORY_NATIVE_1440P=1\nvictory_native_1440p=\n"), ["VICTORY_MENU_RT=off"]);
+        // A start reads no line that begins with a mark inside the file: the switch is still on.
+        assert_eq!(written(&f, "VICTORY_NATIVE_1440P=1\r\n\u{feff}VICTORY_NATIVE_1440P=0\r\n"), ["VICTORY_MENU_RT=off"]);
     }
 
     #[test]
@@ -367,9 +386,56 @@ mod tests {
 
     #[test]
     fn keys_are_read_as_victory_play_reads_them() {
-        assert_eq!(key_value("\u{feff} VICTORY_X = 1 \r\n"), Some(("VICTORY_X".to_owned(), "1".to_owned())));
+        // A mark at the file's start is the file's; a line that begins with one inside the file is no setting.
+        assert_eq!(pairs("\u{feff} VICTORY_X = 1 \r\n"), BTreeMap::from([("VICTORY_X".to_owned(), "1".to_owned())]));
+        assert!(!pairs("VICTORY_Y=1\r\n\u{feff}VICTORY_X=1\r\n").contains_key("VICTORY_X"));
+        assert_eq!(key_value("\u{feff}VICTORY_X=1"), None);
         assert_eq!(key_value("# VICTORY_X=1"), None);
         assert_eq!(key_value("victory_x=1"), None);
+    }
+
+    #[test]
+    fn the_byte_order_mark_is_the_files() {
+        let record = ours("VICTORY_MENU_RT=off\n");
+        // Kept with the player's lines when a line of ours before them goes.
+        let file = "\u{feff}VICTORY_MENU_RT=off\r\nVICTORY_MENU_FPS=60\r\n";
+        assert_eq!(without_ours(file, &record), "\u{feff}VICTORY_MENU_FPS=60\r\n");
+        // A line with a mark of its own inside the file is not read, so not ours either.
+        let inside = "VICTORY_MENU_FPS=60\r\n\u{feff}VICTORY_MENU_RT=off\r\n";
+        assert_eq!(without_ours(inside, &record), inside);
+        // Nor does taking a line out in front of one bring it to be read.
+        for mark in ["", "\u{feff}"] {
+            let kept = without_ours(&format!("{mark}VICTORY_MENU_RT=off\r\n\u{feff}VICTORY_NATIVE_1440P=1\r\n"), &record);
+            assert!(pairs(&kept).is_empty(), "{kept:?}");
+            assert!(held(&kept).is_empty(), "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn the_amd_hint_runs_in_either_shell() {
+        let mut f = pc("AMD Radeon RX 7600", 8, 32, 1440);
+        f.fsr_files = Some(false);
+        f.play_home = Some(PathBuf::from(r"D:\a b\victory"));
+        let hint = r#"`.\Get-AMD-FSR.cmd -To "D:\a b\victory\amd-sdk"` in the repository folder"#;
+        assert!(warnings(&f).iter().any(|w| w.contains(hint)), "{:?}", warnings(&f));
+        // (get-amd-fsr.ps1 -To X puts them in X\FidelityFX\signedbin, where `victory play` looks.)
+        assert_eq!(victory_hle::fsr::DEFAULT_DIR, r"amd-sdk\FidelityFX\signedbin");
+        // A folder a shell could change is named, not put in a command.
+        for odd in [r"D:\a$b\victory", r"D:\a&b\victory", r"D:\a!b c\victory"] {
+            f.play_home = Some(PathBuf::from(odd));
+            let named = format!(r"shell: {odd}\amd-sdk)");
+            assert!(warnings(&f).iter().any(|w| w.contains(&named) && !w.contains(r".\Get")), "{odd}");
+        }
+        f.play_home = None;
+        assert!(warnings(&f).iter().any(|w| w.contains("(Get-AMD-FSR.cmd in the repository folder)")));
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line_as_powershell_reads_it() {
+        let small = pc("x", 8, 32, 1080);
+        let file = "# saved\rVICTORY_NATIVE_1440P=1\r\n";
+        assert_eq!(written(&small, file), ["VICTORY_MENU_RT=off"]);
+        assert!(!presets(&small, &held(file)).contains("series-s"));
     }
 
     #[test]

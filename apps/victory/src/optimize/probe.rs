@@ -1,5 +1,7 @@
 //! What Windows says about this PC. Each question stands alone: one that fails leaves its fact unknown.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -7,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::core::{Interface, PCWSTR, w};
 
 use super::rules::{Card, Facts};
@@ -96,15 +98,20 @@ fn monitor() -> Option<(u32, u32, u32)> {
         .then_some((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
 }
 
-/// Windows' own `tasklist`, by its full path: a bare name is also looked for beside this program.
-fn tasklist() -> PathBuf {
-    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(windows).join("System32").join("tasklist.exe")
+/// Windows' own `tasklist`, in the folder Windows itself names: a bare name is also looked for beside this program,
+/// and `SystemRoot` is only what the surroundings say.
+fn tasklist() -> Option<PathBuf> {
+    let mut folder = [0u16; 260];
+    // SAFETY: a buffer, its length given with it.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut folder)) } as usize;
+    // (0: failed; the buffer's length or more: it did not fit.)
+    (n > 0 && n < folder.len()).then(|| PathBuf::from(OsString::from_wide(&folder[..n])).join("tasklist.exe"))
 }
 
 /// Another `victory.exe` than this one. Windows not saying counts as one: nothing is written then.
 pub fn game_running() -> bool {
-    let asked = std::process::Command::new(tasklist())
+    let Some(tasklist) = tasklist() else { return true };
+    let asked = std::process::Command::new(tasklist)
         .args(["/FI", "IMAGENAME eq victory.exe", "/NH", "/FI", &format!("PID ne {}", std::process::id())])
         .output();
     !asked.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).to_lowercase().contains("victory.exe"))
@@ -127,6 +134,6 @@ pub fn facts(adapter: Option<&str>, running: bool) -> Facts {
 mod tests {
     #[test]
     fn the_process_list_can_be_asked_for() {
-        assert!(super::tasklist().is_file());
+        assert!(super::tasklist().is_some_and(|t| t.is_file() && t.ends_with("tasklist.exe")));
     }
 }
