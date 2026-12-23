@@ -4,6 +4,7 @@
 //! `scripts\restore-save.ps1` does that, run by hand.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,8 @@ const MARKER: &str = "victory-auto-backup";
 const ROOTS: [&str; 2] = ["saves", "storage"];
 /// shortcut: the whole save is held in memory (it is about 1 MB); stream it if it grows past this.
 const CAP: u64 = 256 << 20;
+/// The highest copy number a name can hold (twelve digits, see `number`).
+const LAST: u64 = 999_999_999_999;
 
 /// Relative path to a file's bytes, or `None` for a folder.
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
@@ -32,7 +35,7 @@ pub(crate) fn at_start(data_dir: &Path, title: u32) {
     let started = std::time::Instant::now();
     let done = std::path::absolute(data_dir)
         .map_err(anyhow::Error::from)
-        .and_then(|data| backup(&data, &format!("{title:08X}"), keep, CAP).map(|o| (o, data)));
+        .and_then(|data| backup(&data, &format!("{title:08X}"), keep, CAP, now()).map(|o| (o, data)));
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     match done {
         Ok((Outcome::Nothing, _)) => {}
@@ -48,14 +51,21 @@ pub(crate) fn at_start(data_dir: &Path, title: u32) {
                 at.display()
             );
         }
-        Err(e) => {
-            // (`VICTORY_LOG` may have switched the log off; a failure is said all the same.)
-            if !tracing::enabled!(tracing::Level::ERROR) {
-                eprintln!("save backup FAILED, the save was NOT backed up: {e:#}");
-            }
-            tracing::error!("save backup FAILED, the save was NOT backed up: {e:#}");
-        }
+        Err(e) => loud(&format!("save backup FAILED, the save was NOT backed up: {e:#}")),
     }
+}
+
+/// A failure, said even when `VICTORY_LOG` has switched the log off.
+fn loud(message: &str) {
+    if !tracing::enabled!(tracing::Level::ERROR) {
+        eprintln!("{message}");
+    }
+    tracing::error!("{message}");
+}
+
+/// Seconds since 1970 (UTC), for a copy's name.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// `scripts\restore-save.ps1` of the checkout this program runs from.
@@ -82,6 +92,12 @@ fn not_a_link(path: &Path) -> Result<std::fs::Metadata> {
     Ok(meta)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: called for a file between its checks and its read, where it can grow unseen.
+    static BETWEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 fn read_into(base: &Path, rel: &Path, tree: &mut Tree, left: &mut u64) -> Result<()> {
     let path = base.join(rel);
     let meta = not_a_link(&path)?;
@@ -91,11 +107,29 @@ fn read_into(base: &Path, rel: &Path, tree: &mut Tree, left: &mut u64) -> Result
             read_into(base, &rel.join(entry?.file_name()), tree, left)?;
         }
     } else {
-        *left = left.checked_sub(meta.len()).context("the save is larger than the backup takes")?;
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        anyhow::ensure!(meta.len() <= *left, "the save is larger than the backup takes");
+        #[cfg(test)]
+        {
+            if let Some(grow) = BETWEEN.get() {
+                grow(&path);
+            }
+        }
+        // (Judged by what is read: the file may have grown since its size was looked at.)
+        let bytes = std::fs::File::open(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| read_capped(file, left))
+            .with_context(|| format!("reading {}", path.display()))?;
         tree.insert(rel.to_path_buf(), Some(bytes));
     }
     Ok(())
+}
+
+/// At most `left` bytes, charged to it; one more is read only to see that there is more.
+fn read_capped(reader: impl Read, left: &mut u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(left.saturating_add(1)).read_to_end(&mut bytes)?;
+    *left = left.checked_sub(bytes.len() as u64).context("the save is larger than the backup takes")?;
+    Ok(bytes)
 }
 
 fn read_tree(folder: &Path, cap: u64) -> Result<Tree> {
@@ -121,33 +155,34 @@ fn number(name: &str) -> Option<(u64, bool)> {
     Some((n.parse().ok()?, whole))
 }
 
-/// Our finished copies in `set`, oldest first, and the next free number.
+/// Our finished copies in `set`, oldest first, and the number after the newest of them.
 fn copies(set: &Path) -> Result<(Vec<PathBuf>, u64)> {
-    let (mut found, mut next) = (Vec::new(), 1);
+    let mut found = Vec::new();
     if !present(set)? {
-        return Ok((Vec::new(), next));
+        return Ok((Vec::new(), 1));
     }
     for entry in std::fs::read_dir(set).with_context(|| format!("listing {}", set.display()))? {
         let entry = entry.with_context(|| format!("listing {}", set.display()))?;
-        let Some((n, whole)) = number(&entry.file_name().to_string_lossy()) else { continue };
-        next = next.max(n.saturating_add(1));
+        let Some((n, true)) = number(&entry.file_name().to_string_lossy()) else { continue };
         let path = entry.path();
-        if whole && not_a_link(&path).is_ok_and(|m| m.is_dir()) && not_a_link(&path.join(MARKER)).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        if not_a_link(&path).is_ok_and(|m| m.is_dir()) && not_a_link(&path.join(MARKER)).is_ok_and(|m| m.is_file() && m.len() == 0) {
             found.push((n, path));
         }
     }
     found.sort();
+    // Only our copies count: no other entry, whatever its name, moves the number.
+    let next = found.last().map_or(1, |(n, _)| n + 1);
     Ok((found.into_iter().map(|(_, p)| p).collect(), next))
 }
 
 fn prune(set: &Path, keep: usize) {
     let found = match copies(set) {
         Ok((found, _)) => found,
-        Err(e) => return tracing::error!("save backup: old copies not removed: {e:#}"),
+        Err(e) => return loud(&format!("save backup: old copies not removed: {e:#}")),
     };
     for old in found.iter().rev().skip(keep) {
         if let Err(e) = std::fs::remove_dir_all(old) {
-            tracing::error!("save backup: could not remove the old copy {}: {e}", old.display());
+            loud(&format!("save backup: could not remove the old copy {}: {e}", old.display()));
         }
     }
 }
@@ -164,7 +199,7 @@ fn write(staging: &Path, tree: &Tree) -> Result<()> {
     std::fs::write(staging.join(MARKER), b"").context("writing the marker")
 }
 
-fn backup(data_dir: &Path, title: &str, keep: usize, cap: u64) -> Result<Outcome> {
+fn backup(data_dir: &Path, title: &str, keep: usize, cap: u64, now: u64) -> Result<Outcome> {
     let source = data_dir.join(title);
     if keep == 0 || !present(&source)? {
         return Ok(Outcome::Nothing);
@@ -185,19 +220,29 @@ fn backup(data_dir: &Path, title: &str, keep: usize, cap: u64) -> Result<Outcome
         }
     }
     let (found, next) = copies(&set)?;
-    if let Some(newest) = found.last()
-        && read_tree(newest, cap).is_ok_and(|old| old == tree)
-    {
-        prune(&set, keep);
-        return Ok(Outcome::Unchanged(newest.clone()));
+    if let Some(newest) = found.last() {
+        match read_tree(newest, cap) {
+            Ok(old) if old == tree => {
+                prune(&set, keep);
+                return Ok(Outcome::Unchanged(newest.clone()));
+            }
+            Ok(_) => {}
+            // A new copy holds the save all the same: nothing current is lost.
+            Err(e) => tracing::warn!("save backup: could not compare with {}, so a new copy is made: {e:#}", newest.display()),
+        }
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    anyhow::ensure!(next <= LAST, "no number is left for a new copy in {}", set.display());
     let copy = set.join(format!("auto-{next:06}-{}", crate::play::stamp(now)));
     let staging = copy.with_extension("partial");
     std::fs::create_dir_all(&set).with_context(|| format!("creating {}", set.display()))?;
     std::fs::create_dir(&staging).with_context(|| format!("creating {}", staging.display()))?;
-    let written = write(&staging, &tree)
-        .and_then(|()| std::fs::rename(&staging, &copy).with_context(|| format!("naming {}", copy.display())));
+    let written = write(&staging, &tree).and_then(|()| {
+        // shortcut: checked, then renamed; an entry made with this name in between is not seen (and
+        // `rename` may replace it if it is a file or an empty folder). A rename that never replaces
+        // (MoveFileExW without MOVEFILE_REPLACE_EXISTING) if that ever matters.
+        anyhow::ensure!(!present(&copy)?, "{} is already there", copy.display());
+        std::fs::rename(&staging, &copy).with_context(|| format!("naming {}", copy.display()))
+    });
     if let Err(e) = written {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
@@ -226,12 +271,116 @@ mod tests {
         }
     }
 
+    /// A fixed time, so a copy's whole name is known in advance.
+    const NOW: u64 = 1_765_000_000;
+
+    fn set_of(dir: &Path) -> PathBuf {
+        dir.join("save-backups").join("data").join(ID)
+    }
+
+    /// A finished copy as `backup` writes it, holding `saves/c/s`.
+    fn finished(set: &Path, name: &str, save: &[u8]) -> PathBuf {
+        let copy = set.join(name);
+        std::fs::create_dir_all(copy.join("saves").join("c")).unwrap();
+        std::fs::write(copy.join("saves").join("c").join("s"), save).unwrap();
+        std::fs::write(copy.join(MARKER), b"").unwrap();
+        copy
+    }
+
+    fn entries(set: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(set).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_unrelated_entry_does_not_pick_the_number() {
+        let dir = scratch("unrelated");
+        let data = dir.join("data");
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"1").unwrap();
+        std::fs::create_dir_all(set_of(&dir).join("auto-999999999999-20200101-000000")).unwrap();
+        let first = copied(backup(&data, ID, 5, CAP, NOW).unwrap());
+        assert!(first.file_name().unwrap().to_string_lossy().starts_with("auto-000001-"), "{}", first.display());
+        assert_eq!(backup(&data, ID, 5, CAP, NOW).unwrap(), Outcome::Unchanged(first));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_number_left_fails_and_prunes_nothing() {
+        let dir = scratch("last");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        let save = data.join(ID).join("saves").join("c").join("s");
+        std::fs::write(&save, b"live").unwrap();
+        finished(&set, "auto-000001-20200101-000000", b"older");
+        let last = finished(&set, "auto-999999999999-20200101-000001", b"last");
+        let before = entries(&set);
+        assert!(backup(&data, ID, 1, CAP, NOW).is_err());
+        assert_eq!(entries(&set), before);
+        // an unchanged save needs no new number: unchanged, and pruned as always
+        std::fs::write(&save, b"last").unwrap();
+        assert_eq!(backup(&data, ID, 1, CAP, NOW).unwrap(), Outcome::Unchanged(last));
+        assert_eq!(entries(&set), ["auto-999999999999-20200101-000001"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_taken_name_fails_and_is_left_alone() {
+        let dir = scratch("taken");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"1").unwrap();
+        std::fs::create_dir_all(&set).unwrap();
+        // a file, the kind of entry a rename could replace
+        let theirs = set.join(format!("auto-000001-{}", crate::play::stamp(NOW)));
+        std::fs::write(&theirs, b"x").unwrap();
+        assert!(backup(&data, ID, 5, CAP, NOW).is_err());
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"x");
+        assert_eq!(entries(&set).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_grows_while_read_is_held_to_the_cap() {
+        let dir = scratch("grow");
+        let data = dir.join("data");
+        let save = data.join(ID).join("saves").join("c").join("s");
+        std::fs::write(&save, b"1234").unwrap();
+        BETWEEN.set(Some(|path: &Path| {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"5678").unwrap();
+        }));
+        let read = read_tree(&data.join(ID), 4);
+        // grown once already: back to four bytes, so the backup too sees it grow while read
+        std::fs::write(&save, b"1234").unwrap();
+        let backed = backup(&data, ID, 5, 4, NOW);
+        BETWEEN.set(None);
+        assert!(read.is_err(), "{read:?}");
+        assert!(backed.is_err(), "{backed:?}");
+        assert!(!set_of(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_newest_copy_counts_as_changed() {
+        let dir = scratch("unreadable");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"1").unwrap();
+        let old = finished(&set, "auto-000001-20200101-000000", b"1");
+        let link = old.join("saves").join("j");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&dir).output().unwrap();
+        assert!(made.status.success());
+        let new = copied(backup(&data, ID, 5, CAP, NOW).unwrap());
+        assert_eq!(std::fs::read(new.join("saves").join("c").join("s")).unwrap(), b"1");
+        assert!(old.exists());
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn copies_on_change_and_prunes_only_its_own() {
         let dir = scratch("copy");
         let data = dir.join("data");
         let save = data.join(ID).join("saves").join("c").join("s");
-        let run = |keep| backup(&data, ID, keep, CAP).unwrap();
+        let run = |keep| backup(&data, ID, keep, CAP, NOW).unwrap();
         // folders without a file are not a save
         assert_eq!(run(5), Outcome::Nothing);
         std::fs::write(&save, b"1").unwrap();
@@ -267,19 +416,38 @@ mod tests {
         let dir = scratch("link");
         let data = dir.join("data");
         std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"12345").unwrap();
-        assert!(backup(&data, ID, 5, 4).is_err());
+        assert!(backup(&data, ID, 5, 4, NOW).is_err());
         // a root that is a file is not a save
         std::fs::write(data.join(ID).join("storage"), b"x").unwrap();
-        assert!(backup(&data, ID, 5, CAP).is_err());
+        assert!(backup(&data, ID, 5, CAP, NOW).is_err());
         std::fs::remove_file(data.join(ID).join("storage")).unwrap();
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let link = data.join(ID).join("storage");
         let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&elsewhere).output().unwrap();
         assert!(made.status.success());
-        assert!(backup(&data, ID, 5, CAP).is_err());
+        assert!(backup(&data, ID, 5, CAP, NOW).is_err());
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_bounded_read_consumes_at_most_one_byte_past_the_budget() {
+        struct Counted<'a>(&'a [u8], usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let long = vec![7u8; 1 << 20];
+        let mut reader = Counted(&long, 0);
+        let mut left = 4;
+        assert!(read_capped(&mut reader, &mut left).is_err());
+        assert!(reader.1 <= 5, "{} bytes read", reader.1);
+        assert_eq!(read_capped(&b"1234"[..], &mut left).unwrap(), b"1234");
+        assert_eq!(left, 0);
     }
 
     /// `VICTORY_BACKUP_TIMING=<a COPY of a data directory>`: the start's cost on a real save.
@@ -296,7 +464,7 @@ mod tests {
             for entry in std::fs::read_dir(&data).unwrap().flatten() {
                 let title = entry.file_name().to_string_lossy().into_owned();
                 let t = std::time::Instant::now();
-                let o = backup(&data, &title, 5, CAP).unwrap();
+                let o = backup(&data, &title, 5, CAP, now()).unwrap();
                 println!("{pass}: {:.1} ms {o:?}", t.elapsed().as_secs_f64() * 1000.0);
             }
         }
