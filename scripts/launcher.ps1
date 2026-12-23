@@ -307,15 +307,24 @@ function Get-Needs([string]$gameDir, $system, $card) {
     $fsrThere = [IO.File]::Exists([IO.Path]::Combine($fsr, 'amd_fidelityfx_loader_dx12.dll')) -and [IO.File]::Exists([IO.Path]::Combine($fsr, 'amd_fidelityfx_upscaler_dx12.dll'))
     $fsrGen = [IO.File]::Exists([IO.Path]::Combine($fsr, 'amd_fidelityfx_framegeneration_dx12.dll'))
     $needs.fsr = if ($fsrThere -and $fsrGen) { @{ state = 'ok'; text = 'Found: FSR upscaling and frame generation.' } }
-    elseif ($fsrThere) { @{ state = 'optional'; text = 'Found without the frame generation file.'; button = 'Download'; work = 'fsr' } }
-    else { @{ state = 'optional'; text = "Not there. About 87 MB from AMD's GitHub."; button = 'Download'; work = 'fsr' } }
+    elseif ($fsrThere) { @{ state = 'optional'; text = 'Found without the frame generation file.' } }
+    else { @{ state = 'optional'; text = "Not there. About 87 MB from AMD's GitHub." } }
+    # (Download fetches into this folder's own place, which a switch that names another leaves unread.)
+    if ($needs.fsr.state -ne 'ok') {
+        if ($env:VICTORY_FSR_DIR) { $needs.fsr.text = 'Not all in the folder VICTORY_FSR_DIR names.' } else { $needs.fsr.button = 'Download'; $needs.fsr.work = 'fsr' }
+    }
     $needs.fsr.there = $fsrThere; $needs.fsr.frames = $fsrGen
 
-    $dlssThere = [IO.File]::Exists([IO.Path]::Combine((Get-DlssDir), 'sl.interposer.dll'))
-    $needs.dlss = if ($dlssThere) { @{ state = 'ok'; text = 'Found: DLSS and frame generation.' } }
-    elseif ($card -and $card.Maker -eq 'NVIDIA') { @{ state = 'optional'; text = "Not there. About 70 MB from NVIDIA's GitHub."; button = 'Download'; work = 'dlss' } }
-    else { @{ state = 'optional'; text = 'Not there. Only for NVIDIA cards.' } }
-    $needs.dlss.there = $dlssThere
+    # (The files scripts\get-nvidia-sdks.ps1 fetches one by one: a download that stopped leaves some of them.)
+    $dlss = Get-DlssDir
+    $lacks = { param([string[]]$names) @($names | Where-Object { -not [IO.File]::Exists([IO.Path]::Combine($dlss, "$_.dll")) }).Count -gt 0 }
+    $dlssThere = -not (& $lacks 'sl.interposer', 'sl.common', 'sl.dlss', 'nvngx_dlss')
+    $dlssGen = -not (& $lacks 'sl.dlss_g', 'sl.reflex', 'sl.pcl', 'nvngx_dlssg')
+    $needs.dlss = if ($dlssThere -and $dlssGen) { @{ state = 'ok'; text = 'Found: DLSS and frame generation.' } }
+    elseif (-not $card -or $card.Maker -ne 'NVIDIA') { @{ state = 'optional'; text = 'Not there. Only for NVIDIA cards.' } }
+    elseif ($env:VICTORY_STREAMLINE_DIR) { @{ state = 'optional'; text = 'Not all in the folder VICTORY_STREAMLINE_DIR names.' } }
+    else { @{ state = 'optional'; text = $(if ($dlssThere) { 'Found without the frame generation files.' } else { "Not all there. About 70 MB from NVIDIA's GitHub." }); button = 'Download'; work = 'dlss' } }
+    $needs.dlss.there = $dlssThere; $needs.dlss.frames = $dlssGen
 
     $cache = Get-CacheDir
     $shaders = [IO.Path]::Combine($cache, 'shaders')
@@ -343,9 +352,12 @@ function Get-Advice($system, $card) {
     $lines
 }
 
+# Bytes in GB, rounded down to a tenth: what is just under Get-MemoryNote's line stays under it.
+function Get-Tenths([double]$bytes) { [math]::Floor($bytes / 1GB * 10) / 10 }
+
 # The memory programs can still take, in GB; $null when Windows does not say.
 function Get-FreeMemory {
-    try { Add-Type -AssemblyName Microsoft.VisualBasic; [math]::Round((New-Object Microsoft.VisualBasic.Devices.ComputerInfo).AvailablePhysicalMemory / 1GB, 1) } catch { $null }
+    try { Add-Type -AssemblyName Microsoft.VisualBasic; Get-Tenths (New-Object Microsoft.VisualBasic.Devices.ComputerInfo).AvailablePhysicalMemory } catch { $null }
 }
 
 # The names of the (at most three) programs with a window that take the most private memory, all their processes
@@ -376,9 +388,10 @@ function Get-Effect($c, $needs, $card) {
     $maker = if ($kind -eq 'fsr') { 'AMD' } else { 'NVIDIA' }
     $without = "the game will use its own upscaling$(if ($wanted) { ', and frame generation will be off' })."
     if ($kind -eq 'dlss' -and $card -and $card.Maker -ne 'NVIDIA') { return @{ off = 'Off: needs an RTX card'; say = "DLSS needs an NVIDIA RTX card: $without"; fetch = '' } }
-    if (-not $needs[$kind].there) { return @{ off = "Off: $maker's files are missing"; say = "$maker's files are missing: $without Download gets them."; fetch = $kind } }
-    if ($kind -eq 'fsr' -and -not $needs.fsr.frames) {
-        return @{ off = "Off: AMD's file is missing"; say = $(if ($wanted) { "AMD's frame generation file is missing: FSR will run without frame generation. Download gets it." }); fetch = $(if ($wanted) { 'fsr' }) }
+    $how = if ($needs[$kind].button) { ' Download gets what is missing.' } else { " VICTORY_$(if ($kind -eq 'fsr') { 'FSR' } else { 'STREAMLINE' })_DIR names the folder they are looked for in." }
+    if (-not $needs[$kind].there) { return @{ off = "Off: $maker's files are missing"; say = "$maker's files are missing: $without$how"; fetch = $kind } }
+    if (-not $needs[$kind].frames) {
+        return @{ off = "Off: $maker's files are missing"; say = $(if ($wanted) { "$maker's files for frame generation are missing: $($kind.ToUpper()) will run without frame generation.$how" }); fetch = $(if ($wanted) { $kind }) }
     }
     @{ off = ''; say = $(if ($kind -eq 'fsr' -and [int]$c.frameGen -gt 2) { "AMD's frame generation shows 2 frames for 1, not $($c.frameGen)." }); fetch = '' }
 }
