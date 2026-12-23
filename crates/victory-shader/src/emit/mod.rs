@@ -2457,14 +2457,16 @@ mod tests {
         };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
         // SAFETY: the query writes the structure of the given size.
-        let queried = unsafe {
+        unsafe {
             host.device.CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS7,
                 (&raw mut options).cast(),
                 size_of_val(&options) as u32,
             )
-        };
-        let there = queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        }
+        // (A runtime with shader model 6.6, which the host has asked for, knows this query.)
+        .unwrap_or_else(|e| panic!("{label}: asking for mesh shaders failed: {e}"));
+        let there = options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
         if !there {
             eprintln!("no mesh shaders on the {label} device; skipped");
         }
