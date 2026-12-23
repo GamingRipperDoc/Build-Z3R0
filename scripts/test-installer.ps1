@@ -2,7 +2,8 @@
 # made by make-release.ps1 from a small stand-in for victory.exe and stand-in runtime files are installed, updated and
 # uninstalled in a temporary folder, the shortcuts in temporary folders, the Apps and features entry under a test key
 # of HKCU:\Software, LOCALAPPDATA pointed into the temporary folder for every program started. Also
-# scripts\settings-file.ps1, and the launcher's start-up over a saved row (an installed launcher.ps1 -Check). Its one
+# scripts\settings-file.ps1, the launcher's start-up over a saved row (an installed launcher.ps1 -Check), and what it
+# says before a start (AMD's files missing, little memory free). Its one
 # use of the network: a bare `check`, which reads GitHub's answer (or says there was none). Takes some minutes (two
 # cases wait the installer's 15 s for a program to close). Prints each failed check and exits 1, or "ok".
 #   .\scripts\test-installer.ps1
@@ -329,9 +330,10 @@ class StandIn {
 
     # The launcher's start-up over a row the Settings page saved (as Save writes it).
     . (Join-Path $PSScriptRoot 'settings-file.ps1')
-    Write-SettingsFile "$inst\victory-settings.txt" ([ordered]@{ VICTORY_MENU_FPS = '60' })
+    Write-SettingsFile "$inst\victory-settings.txt" ([ordered]@{ VICTORY_MENU_FPS = '60'; VICTORY_MENU_FSR = 'quality'; VICTORY_MENU_FRAMEGEN = '2' })
     $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
     Check 'the launcher after a saved row' "$($r.Out -match 'Choices\s+: series-s\|.*\|v=1\.2\.0, frame rate 60') $($r.Out -match 'Install\s+: version 1\.2\.0')" 'True True'
+    Check "the launcher with AMD's files missing" ($r.Out -match "Note\s+: AMD's files are missing: .* own upscaling, and frame generation will be off\.") $true
     # An install whose version.txt is not there (a first install cut short): not whole, nothing to start.
     Move-Item -LiteralPath "$inst\version.txt" "$root\version.txt.away"
     $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
@@ -339,11 +341,13 @@ class StandIn {
     Check 'the launcher without version.txt' "$($r.Out -match 'Install\s+: not whole') $($r.Out -match 'Program\s+: missing')" 'True True'
     # The installed launcher's window, its Settings page and the release notes, drawn into pictures (as a start
     # builds them; -Check stops before).
+    $stateBefore = Get-Mark "$local\victory\launcher.json"
     foreach ($page in 'main', 'settings', 'notes') {
         $png = Join-Path $root "$page.png"
         $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Picture "{1}" -Page {2} -Offer "{{\"version\":\"9.9.9\",\"notes\":\"x\"}}"' -f "$inst\scripts\launcher.ps1", $png, $page) $inst
         Check "the launcher: a picture of $page" "$($r.Code) $([IO.File]::Exists($png))" "0 True$(if ($r.Code -ne 0) { " $($r.All)" })"
     }
+    Check 'the launcher: a picture saves no choices' (Get-Mark "$local\victory\launcher.json") $stateBefore
 
     # A launcher window open (a Windows PowerShell running the install's launcher.ps1): no uninstall.
     $started.Add((Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-Command', ('Start-Sleep 120 # -File "{0}\scripts\launcher.ps1"' -f $inst) -WindowStyle Hidden -PassThru))
@@ -477,6 +481,23 @@ class StandIn {
     Write-SettingsFile $f ([ordered]@{ VICTORY_A = $null; VICTORY_C = ''; VICTORY_D = 'x' })
     Check 'settings file: written' ([IO.File]::ReadAllText($f)) "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).`r`nVICTORY_B=2`r`nVICTORY_C=`r`nVICTORY_D=x`r`n"
     Check 'settings file: no partial file left' @(Get-ChildItem -LiteralPath $sf -Filter '*.partial').Count 0
+
+    # --- What the launcher says before a start -------------------------------------------------------------------
+    # (Its functions alone, taken out of the script: nothing of this PC is looked at.)
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'launcher.ps1'), [ref]$null, [ref]$null)
+    foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Get-Effect', 'Get-MemoryNote' }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
+    function Get-Said([string]$upscaling, [int]$frames, [bool]$fsr, [bool]$fsrFrames, [bool]$dlss, [string]$maker) {
+        $e = Get-Effect @{ upscaling = $upscaling; frameGen = $frames } @{ fsr = @{ there = $fsr; frames = $fsrFrames }; dlss = @{ there = $dlss } } ([pscustomobject]@{ Maker = $maker })
+        "$($e.off)|$("$($e.say)" -match 'own upscaling')|$("$($e.say)" -match 'frame generation will be off|without frame generation')|$($e.fetch)"
+    }
+    Check 'FSR and frames, all there' (Get-Said 'fsr-quality' 2 $true $true $false 'AMD') '|False|False|'
+    Check "FSR and frames, AMD's files missing" (Get-Said 'fsr-quality' 2 $false $false $false 'AMD') "Off: AMD's files are missing|True|True|fsr"
+    Check "FSR alone, AMD's files missing" (Get-Said 'fsr-quality' 0 $false $false $false 'AMD') "Off: AMD's files are missing|True|False|fsr"
+    Check 'FSR and frames, the third file missing' (Get-Said 'fsr-quality' 2 $true $false $false 'AMD') "Off: AMD's file is missing|False|True|fsr"
+    Check "DLSS and frames, NVIDIA's files missing" (Get-Said 'dlss-quality' 2 $true $true $false 'NVIDIA') "Off: NVIDIA's files are missing|True|True|dlss"
+    Check 'DLSS on another card' (Get-Said 'dlss-quality' 2 $true $true $true 'AMD') 'Off: needs an RTX card|True|True|'
+    Check "the title's own upscaling" (Get-Said 'own' 2 $true $true $true 'AMD') 'Off: needs FSR or DLSS|False|False|'
+    Check 'memory: the start that failed, the one that worked, not known' "$((Get-MemoryNote 4 @('one', 'two')) -match 'Only 4 GB .*: one, two\.$')|$(Get-MemoryNote 13.7 @('one'))|$(Get-MemoryNote $null)" 'True||'
 
     Check 'the real entry and launcher state untouched' "$(Test-Path -LiteralPath $realKey) $(Get-Mark $realState)" $realBefore
 } finally {

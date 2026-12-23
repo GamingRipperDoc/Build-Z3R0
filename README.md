@@ -190,28 +190,42 @@ double-click it.
 
 Double-click `VIctory-Launcher.cmd` in the repository's folder. A window
 opens that looks at your PC, finds what a start needs, and has a button for
-each thing that is missing.
+each thing that is missing. The bottom line says whether you can play, or what
+comes first; the button to press next is the one in colour. **What a start
+needs** and **This PC** show:
 
 | Line | What it shows | Its button |
 |---|---|---|
-| This PC | Windows, processor, memory and graphics card, with a note when something does not fit (under 32 GB, started as administrator, a PC other than the one tested) | none |
+| This PC | Windows, processor, memory (and how much of it is free now) and graphics card, with a note when something does not fit (under 32 GB, started as administrator, a PC other than the one tested) | none |
 | Your copy of the title | The folder, found by itself beside the repository, from `victory.toml` or from last time | **Browse** picks the folder; **Search** looks through your disks, four folders deep |
 | The program | Whether it is built, and when; in an install, its version | **Build**; without Rust or the C++ build tools, the button opens the page to get them; none in an install |
 | Direct3D runtime | Whether Microsoft's runtime is beside the program (Windows 10 needs it; an install always has it) | **Get it** fetches it and builds again; none in an install, where a missing file means running the installer again |
 | AMD FSR files, NVIDIA DLSS files | Whether they are there | **Download** fetches them from AMD or NVIDIA, as `Get-AMD-FSR.cmd` and `Get-NVIDIA-DLSS.cmd` do |
-| Shader cache | Empty, partly filled by playing, or preloaded and when | the large button below |
+| Shader cache | Empty, partly filled by playing, or preloaded and when | **PRELOAD SHADERS**, at the bottom |
 
-Under those are the choices (console, picture size, upscaling, frame
-generation, frame rate, ray tracing, unified memory) and two large buttons:
+**How to play** holds the choices: what it looks like (console, picture size,
+ray tracing) and how smoothly it runs (upscaling, frame generation, frame
+rate, unified memory). At the bottom are two large buttons:
 
 - **PRELOAD SHADERS** fills the shader caches for the choices made, without
   starting the game. It is `-Precache`, described in the next section.
 - **PLAY** starts the game with them.
 
-**Settings**, beside Look again, opens the Settings page: the F1 menu's own
+Beside them the window says what to know before a start. It never keeps you
+from playing:
+
+- **Little memory free** (under 13 GB): the game may freeze while it loads or
+  shut itself down. The window names the open programs that take the most, for
+  you to close; it closes nothing. A start with 4 GB free failed that way here
+  and one with 13.7 GB free worked; nothing between was tried.
+- **AMD's or NVIDIA's files missing** for the upscaling you picked: the game
+  then uses its own upscaling, without frame generation. The frame generation
+  line says so too, and your choice comes back when the files are there.
+
+**Settings**, at the top, opens the Settings page: the F1 menu's own
 settings, as the program lists them (display mode, VSync, frame rate cap, mouse
-capture, ray tracing, quality preset and the rest), saved to
-`victory-settings.txt` as the menu saves them.
+capture, ray tracing, quality preset and the rest), grouped by what they
+decide and saved to `victory-settings.txt` as the menu saves them.
 
 - The lines the window also has (console, picture, upscaling, frame
   generation, frame rate, unified memory) open with the window's choices, and
@@ -442,7 +456,7 @@ which is what cards without FSR 4 would get (not tested here).
 scripts\play-foxhound.ps1 -Exe '<your dump>\game_scarlett_master.exe' -Fsr quality
 ```
 
-- `Get-AMD-FSR.cmd` is needed once. It downloads AMD's three files (85 MB,
+- `Get-AMD-FSR.cmd` is needed once. It downloads AMD's three files (87 MB,
   FSR SDK v2.4.0; the third is for frame generation) from AMD's GitHub into `amd-sdk\`, with AMD's licence beside
   them. They are AMD's and are not part of this repository. The layer loads
   them only if they carry AMD's signature.

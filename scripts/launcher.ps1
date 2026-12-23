@@ -308,12 +308,12 @@ function Get-Needs([string]$gameDir, $system, $card) {
     $fsrGen = [IO.File]::Exists([IO.Path]::Combine($fsr, 'amd_fidelityfx_framegeneration_dx12.dll'))
     $needs.fsr = if ($fsrThere -and $fsrGen) { @{ state = 'ok'; text = 'Found: FSR upscaling and frame generation.' } }
     elseif ($fsrThere) { @{ state = 'optional'; text = 'Found without the frame generation file.'; button = 'Download'; work = 'fsr' } }
-    else { @{ state = 'optional'; text = "Not there. Optional: about 85 MB from AMD's GitHub."; button = 'Download'; work = 'fsr' } }
-    $needs.fsr.there = $fsrThere
+    else { @{ state = 'optional'; text = "Not there. About 87 MB from AMD's GitHub."; button = 'Download'; work = 'fsr' } }
+    $needs.fsr.there = $fsrThere; $needs.fsr.frames = $fsrGen
 
     $dlssThere = [IO.File]::Exists([IO.Path]::Combine((Get-DlssDir), 'sl.interposer.dll'))
     $needs.dlss = if ($dlssThere) { @{ state = 'ok'; text = 'Found: DLSS and frame generation.' } }
-    elseif ($card -and $card.Maker -eq 'NVIDIA') { @{ state = 'optional'; text = "Not there. Optional: about 70 MB from NVIDIA's GitHub."; button = 'Download'; work = 'dlss' } }
+    elseif ($card -and $card.Maker -eq 'NVIDIA') { @{ state = 'optional'; text = "Not there. About 70 MB from NVIDIA's GitHub."; button = 'Download'; work = 'dlss' } }
     else { @{ state = 'optional'; text = 'Not there. Only for NVIDIA cards.' } }
     $needs.dlss.there = $dlssThere
 
@@ -341,6 +341,46 @@ function Get-Advice($system, $card) {
     $tested = $card -and $card.Name -match 'RX 9070 XT' -and $system.Windows -eq 'Windows 10'
     if (-not $tested) { $lines += 'Tested on one PC only (Radeon RX 9070 XT, Windows 10). Yours is another: please report how it goes.' }
     $lines
+}
+
+# The memory programs can still take, in GB; $null when Windows does not say.
+function Get-FreeMemory {
+    try { Add-Type -AssemblyName Microsoft.VisualBasic; [math]::Round((New-Object Microsoft.VisualBasic.Devices.ComputerInfo).AvailablePhysicalMemory / 1GB, 1) } catch { $null }
+}
+
+# The names of the (at most three) programs with a window that take the most private memory, all their processes
+# together; under 300 MB closing one would not help.
+function Get-BigPrograms {
+    $big = @(Get-Process | Where-Object { $_.Id -ne $PID -and $_.ProcessName -ne 'explorer' } | Group-Object ProcessName |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; Bytes = ($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum; All = $_.Group } } |
+        Where-Object { $_.Bytes -ge 300MB } | Sort-Object Bytes -Descending)
+    $big | Where-Object { @($_.All | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }).Count } | Select-Object -First 3 | ForEach-Object { $_.Name }
+}
+
+# What to say when memory is short ($free GB there, $big the names to close); nothing when it is not.
+function Get-MemoryNote($free, [string[]]$big) {
+    # Two starts are known (2026-12-22): with 4 GB free the game froze for 30 s while loading and shut itself down,
+    # with 13.7 GB free it worked. Nothing between was tried, so the line is just under the one that worked.
+    if ($null -eq $free -or $free -ge 13) { return }
+    "Only $free GB of memory is free: the game may freeze while loading or shut itself down. " +
+        "Close programs you do not need first$(if ($big) { "; the biggest now: $($big -join ', ')" })."
+}
+
+# What scripts\play-foxhound.ps1 will make of the upscaling and the frame generation picked: `off`, why there will be
+# no generated frames ('' when there can be); `say`, what the person should know before a start; `fetch`, whose
+# files ('fsr', 'dlss') would change that.
+function Get-Effect($c, $needs, $card) {
+    if ($c.upscaling -eq 'own') { return @{ off = 'Off: needs FSR or DLSS'; say = ''; fetch = '' } }
+    $wanted = [int]$c.frameGen -ge 2
+    $kind = $c.upscaling -replace '-.*$'
+    $maker = if ($kind -eq 'fsr') { 'AMD' } else { 'NVIDIA' }
+    $without = "the game will use its own upscaling$(if ($wanted) { ', and frame generation will be off' })."
+    if ($kind -eq 'dlss' -and $card -and $card.Maker -ne 'NVIDIA') { return @{ off = 'Off: needs an RTX card'; say = "DLSS needs an NVIDIA RTX card: $without"; fetch = '' } }
+    if (-not $needs[$kind].there) { return @{ off = "Off: $maker's files are missing"; say = "$maker's files are missing: $without Download gets them."; fetch = $kind } }
+    if ($kind -eq 'fsr' -and -not $needs.fsr.frames) {
+        return @{ off = "Off: AMD's file is missing"; say = $(if ($wanted) { "AMD's frame generation file is missing: FSR will run without frame generation. Download gets it." }); fetch = $(if ($wanted) { 'fsr' }) }
+    }
+    @{ off = ''; say = $(if ($kind -eq 'fsr' -and [int]$c.frameGen -gt 2) { "AMD's frame generation shows 2 frames for 1, not $($c.frameGen)." }); fetch = '' }
 }
 
 # The choices as one word, to tell whether the caches were preloaded for them.
@@ -406,6 +446,9 @@ function Add-MenuChoices($c, $m) {
     if ($m.Contains('VICTORY_PORT_CONSTANTS')) { $c.unifiedMemory = $m['VICTORY_PORT_CONSTANTS'] -eq '1' }
 }
 
+# When the menu's file was last written (0: there is none).
+function Get-MenuTime { if ([IO.File]::Exists($menuFile)) { [IO.File]::GetLastWriteTimeUtc($menuFile).Ticks } else { 0 } }
+
 # Before a start: the file without the lines for what this window chooses (the file goes when nothing else is in it).
 function Clear-MenuChoices {
     if (-not (Test-Path -LiteralPath $menuFile)) { return }
@@ -433,7 +476,8 @@ if ($state) {
     foreach ($k in @($choice.Keys)) { if ($null -ne $state.$k) { $choice[$k] = $state.$k } }
     $gameDir = "$($state.gameDir)"
 }
-$gameDir = Find-GameNear $gameDir
+$lastDir = $gameDir   # (kept when it is not there now: its disk may be back next time)
+$gameDir = Find-GameNear $lastDir
 $needs = Get-Needs $gameDir $system $card
 # An upscaler whose files are not there is not the first choice.
 if (-not $state) {
@@ -441,13 +485,15 @@ if (-not $state) {
     if ($choice.upscaling -like 'dlss-*' -and -not $needs.dlss.there) { $choice.upscaling = 'own' }
 }
 $choice.frameGen = if ($choice.frameGen -is [bool]) { if ($choice.frameGen) { 2 } else { 0 } } else { [int]$choice.frameGen }
+$menuRead = Get-MenuTime
 Add-MenuChoices $choice
 
 if ($Check) {
+    $free = Get-FreeMemory
     "Install        : $(if ($installVersion) { "version $installVersion" } elseif ($isInstall) { 'not whole (no version.txt that reads)' } else { 'none (a git checkout)' })"
     "Windows        : $($system.Windows) $($system.Detail)"
     "Processor      : $($system.Processor) ($($system.Threads) threads)"
-    "Memory         : $($system.MemoryGB) GB"
+    "Memory         : $($system.MemoryGB) GB$(if ($null -ne $free) { ", $free GB free now" })"
     foreach ($c in $cards) { "Graphics card  : $($c.Name), $($c.MemoryGB) GB, $($c.Maker), driver $($c.Driver)" }
     if (-not $cards.Count) { 'Graphics card  : none found' }
     "Your copy      : $(if ($needs.game.state -eq 'ok') { 'found' } else { 'not found' })"
@@ -460,56 +506,205 @@ if ($Check) {
     $saved = Get-MenuSaved
     # (Names only: a switch's value can be a path.)
     "F1 menu saved  : $(if ($saved.Count) { @($saved.Keys) -join ', ' } else { 'nothing' })"
-    foreach ($a in @(Get-Advice $system $card)) { "Note           : $a" }
+    # (Without the names of the programs that take the memory.)
+    foreach ($a in @(Get-Advice $system $card) + (Get-MemoryNote $free) + (Get-Effect $choice $needs $card).say) { if ($a) { "Note           : $a" } }
     return
 }
 
 # --- The window -------------------------------------------------------------------------------------------------
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -Namespace VictoryLauncher -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
-[void][VictoryLauncher.Dpi]::SetProcessDPIAware()
+# The window's own buttons, drop-downs and ticks: the ones Windows draws stay light on a dark window, and grey out
+# in a colour no program can set. They are the usual controls with another OnPaint, so the keyboard and screen
+# readers find what they know. (C# 5: what Windows PowerShell compiles.)
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System; using System.Drawing; using System.Drawing.Drawing2D; using System.Runtime.InteropServices; using System.Windows.Forms;
+namespace VictoryLauncher {
+    public static class Look {
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int what, ref int value, int size);
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string app, string ids);
+        public static Color Card, Field, Over, Line, Text, Off, Accent, AccentOver, OnAccent;
+        public static float Scale = 1;
+        public static bool Dark = true;
+        // A dark title bar and dark scroll bars where this Windows has them (10 since 1809); nothing elsewhere.
+        public static void DarkBar(Form f) {
+            f.HandleCreated += delegate { int on = 1; if (Dark && DwmSetWindowAttribute(f.Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(f.Handle, 19, ref on, 4); };
+        }
+        public static void DarkScroll(Control c) { c.HandleCreated += delegate { if (Dark) SetWindowTheme(c.Handle, "DarkMode_Explorer", null); }; }
+        public static void Pass(Control c, ref Message m) { if (c.Parent != null) SendMessage(c.Parent.Handle, m.Msg, m.WParam, m.LParam); }
+        public static void Box(Graphics g, Rectangle r, Color fill, Color line, float width) {
+            float half = width / 2, d = 8 * Scale;
+            RectangleF b = new RectangleF(r.X + half, r.Y + half, r.Width - width, r.Height - width);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = new GraphicsPath()) using (Brush f = new SolidBrush(fill)) using (Pen l = new Pen(line, width)) {
+                p.AddArc(b.X, b.Y, d, d, 180, 90); p.AddArc(b.Right - d, b.Y, d, d, 270, 90);
+                p.AddArc(b.Right - d, b.Bottom - d, d, d, 0, 90); p.AddArc(b.X, b.Bottom - d, d, d, 90, 90); p.CloseFigure();
+                g.FillPath(f, p); g.DrawPath(l, p);
+            }
+        }
+        // The edge of a control: bright and twice as wide on the one the keyboard is on.
+        public static void Frame(Graphics g, Control c, Rectangle r, Color fill, Color line) {
+            g.Clear(c.Parent == null ? Card : c.Parent.BackColor);
+            Box(g, r, fill, c.Focused ? Text : line, (c.Focused ? 2 : 1) * Scale);
+        }
+        public static void Strokes(Graphics g, Color ink, float width, params PointF[] points) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen p = new Pen(ink, width)) { p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round; g.DrawLines(p, points); }
+        }
+    }
+    public class DarkButton : Button {
+        const ControlStyles Own = ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw;
+        bool over, main;
+        public DarkButton() { SetStyle(Own, true); }
+        // The one button to press next.
+        public bool Main { get { return main; } set { if (main != value) { main = value; Invalidate(); } } }
+        protected override void OnMouseEnter(EventArgs e) { over = true; base.OnMouseEnter(e); Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { over = false; base.OnMouseLeave(e); Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e) {
+            bool on = Enabled && main;
+            Color fill = !Enabled ? Look.Card : on ? (over ? Look.AccentOver : Look.Accent) : over ? Look.Over : Look.Field;
+            Look.Frame(e.Graphics, this, ClientRectangle, fill, on ? fill : Look.Line);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, !Enabled ? Look.Off : on ? Look.OnAccent : Look.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+    public class DarkTick : CheckBox {
+        public DarkTick() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+        protected override void OnPaint(PaintEventArgs e) {
+            float s = Look.Scale; int side = (int)Math.Round(18 * s), top = (Height - side) / 2;
+            Look.Frame(e.Graphics, this, new Rectangle(0, top, side, side), Checked ? Look.Accent : Look.Field, Checked ? Look.Accent : Look.Line);
+            if (Checked) Look.Strokes(e.Graphics, Look.OnAccent, 2 * s, new PointF(4.5f * s, top + 9 * s), new PointF(8 * s, top + 12.5f * s), new PointF(13.5f * s, top + 5.5f * s));
+            int left = side + (int)Math.Round(8 * s);
+            TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(left, 0, Width - left, Height), Enabled ? Look.Text : Look.Off,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        }
+    }
+    public class DarkCombo : ComboBox {
+        bool over;
+        public DarkCombo() {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            DropDownStyle = ComboBoxStyle.DropDownList; DrawMode = DrawMode.OwnerDrawFixed; MaxDropDownItems = 12;
+        }
+        const TextFormatFlags Line = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+        protected override void OnMouseEnter(EventArgs e) { over = true; base.OnMouseEnter(e); Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { over = false; base.OnMouseLeave(e); Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+        // The wheel scrolls the page; it changes the choice only while the list is open.
+        protected override void WndProc(ref Message m) { if (m.Msg == 0x20A && !DroppedDown) Look.Pass(this, ref m); else base.WndProc(ref m); }
+        protected override void OnPaint(PaintEventArgs e) {
+            float s = Look.Scale; Color ink = Enabled ? Look.Text : Look.Off;
+            Look.Frame(e.Graphics, this, ClientRectangle, !Enabled ? Look.Card : over ? Look.Over : Look.Field, Look.Line);
+            int arrow = (int)Math.Round(26 * s), pad = (int)Math.Round(6 * s);
+            if (SelectedIndex >= 0) TextRenderer.DrawText(e.Graphics, GetItemText(SelectedItem), Font, new Rectangle(pad, 0, Width - pad - arrow, Height), ink, Line);
+            float x = Width - 15 * s, y = Height / 2f - 2 * s;
+            Look.Strokes(e.Graphics, ink, 1.6f * s, new PointF(x - 4 * s, y), new PointF(x, y + 4 * s), new PointF(x + 4 * s, y));
+        }
+        protected override void OnDrawItem(DrawItemEventArgs e) {
+            if (e.Index < 0) return;
+            bool at = (e.State & DrawItemState.Selected) != 0;
+            using (Brush b = new SolidBrush(at ? Look.Accent : Look.Field)) e.Graphics.FillRectangle(b, e.Bounds);
+            Rectangle r = e.Bounds; r.Offset((int)Math.Round(4 * Look.Scale), 0);
+            TextRenderer.DrawText(e.Graphics, GetItemText(Items[e.Index]), Font, r, at ? Look.OnAccent : Look.Text, Line);
+        }
+    }
+    // A folder: what does not fit is left out of its middle, so that its end shows.
+    public class PathLabel : Label {
+        public bool IsPath;
+        protected override void OnPaint(PaintEventArgs e) {
+            if (!IsPath) { base.OnPaint(e); return; }
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.PathEllipsis | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+    // The round mark before a line: a tick, an exclamation mark or a dash, so that it does not take the colour to tell.
+    public class Mark : Control {
+        string kind = "";
+        public Mark() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); TabStop = false; }
+        public string Kind { get { return kind; } set { if (kind != value) { kind = value; Invalidate(); } } }
+        protected override void OnPaint(PaintEventArgs e) {
+            float w = Math.Min(Width, Height) - 1; Graphics g = e.Graphics;
+            g.Clear(Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (kind == "off") { using (Pen p = new Pen(ForeColor, w / 12)) g.DrawEllipse(p, w / 12, w / 12, w * 5 / 6, w * 5 / 6); }
+            else using (Brush b = new SolidBrush(ForeColor)) g.FillEllipse(b, 0, 0, w, w);
+            if (kind == "ok") Look.Strokes(g, Parent.BackColor, w / 8, new PointF(w * .28f, w * .52f), new PointF(w * .44f, w * .68f), new PointF(w * .73f, w * .34f));
+            else if (kind == "off") Look.Strokes(g, ForeColor, w / 10, new PointF(w * .33f, w * .5f), new PointF(w * .67f, w * .5f));
+            else { Look.Strokes(g, Parent.BackColor, w / 8, new PointF(w * .5f, w * .25f), new PointF(w * .5f, w * .54f)); Look.Strokes(g, Parent.BackColor, w / 8, new PointF(w * .5f, w * .74f), new PointF(w * .5f, w * .75f)); }
+        }
+    }
+}
+'@
+[void][VictoryLauncher.Look]::SetProcessDPIAware()
 [Windows.Forms.Application]::EnableVisualStyles()
+try { [Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch { }   # (too late when a window was made before)
+
+# Every place and size below is in pixels of a 100 % screen; Set-At and New-Font put them on this one.
+$scale = & { $g = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); try { $g.DpiX / 96 } finally { $g.Dispose() } }
+function S([double]$n) { [int][math]::Round($n * $scale) }
+function Set-At($control, [double]$x, [double]$y, [double]$w, [double]$h) { $control.SetBounds((S $x), (S $y), (S $w), (S $h)) }
+function New-Font([double]$size, [string]$style = 'Regular') { New-Object Drawing.Font('Segoe UI', [single]($size * $scale), [Drawing.FontStyle]$style, [Drawing.GraphicsUnit]::Pixel) }
 
 $caption = 'Build Z3R0 launcher'
-$font = New-Object Drawing.Font('Segoe UI', 9)
-$bold = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
-$green = [Drawing.Color]::FromArgb(0, 120, 40)
-$red = [Drawing.Color]::FromArgb(190, 30, 30)
-$amber = [Drawing.Color]::FromArgb(150, 95, 0)
-$grey = [Drawing.Color]::FromArgb(95, 95, 95)
+$font = New-Font 13
+$small = New-Font 12
+$bold = New-Font 13 'Bold'
+$titleFont = New-Font 15 'Bold'
+$look = [VictoryLauncher.Look]
+$look::Scale = $scale
+if ([Windows.Forms.SystemInformation]::HighContrast) {
+    # The person's own colours, all of them.
+    $c = [Drawing.SystemColors]
+    $look::Dark = $false
+    $back = $c::Window; $look::Card = $c::Window; $look::Field = $c::Window; $look::Over = $c::Window; $look::Line = $c::WindowText
+    $look::Text = $c::WindowText; $look::Off = $c::GrayText; $look::Accent = $c::Highlight; $look::AccentOver = $c::Highlight; $look::OnAccent = $c::HighlightText
+    $quiet = $green = $red = $amber = $c::WindowText
+} else {
+    # Text on a card has 4.5:1 or more, greyed text too.
+    $rgb = { param([int]$n) [Drawing.Color]::FromArgb(255, $n -shr 16, ($n -shr 8) -band 255, $n -band 255) }
+    $back = & $rgb 0x14171C; $look::Card = & $rgb 0x1E222A; $look::Field = & $rgb 0x2A303A; $look::Over = & $rgb 0x353D4A; $look::Line = & $rgb 0x69758A
+    $look::Text = & $rgb 0xECEFF4; $look::Off = & $rgb 0x939CAA; $look::Accent = & $rgb 0x6CB2F7; $look::AccentOver = & $rgb 0x92C7FA; $look::OnAccent = & $rgb 0x0B1420
+    $quiet = & $rgb 0xA9B2C0; $green = & $rgb 0x74D195; $red = & $rgb 0xFF8A80; $amber = & $rgb 0xF4BE5E
+}
+$ink = $look::Text
 
-$form = New-Object Windows.Forms.Form
-$form.Text = if ($isInstall) { "$caption $installVersion" } else { $caption }
-$form.Font = $font
-$form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
-$form.AutoScaleMode = 'Dpi'
-$form.ClientSize = New-Object Drawing.Size(800, 716)
-$form.FormBorderStyle = 'FixedSingle'
-$form.MaximizeBox = $false
-$form.StartPosition = 'CenterScreen'
-$tips = New-Object Windows.Forms.ToolTip
-$tips.AutoPopDelay = 20000
-
-function Add-Label($parent, [string]$text, [int]$x, [int]$y, [int]$w, [int]$h = 20) {
-    $l = New-Object Windows.Forms.Label
-    $l.Text = $text; $l.Location = New-Object Drawing.Point($x, $y); $l.Size = New-Object Drawing.Size($w, $h)
-    $l.AutoEllipsis = $true
+# The part of the screen a window can have: of the screen the window is on, or will open on (the pointer's).
+function Get-Area { if ($form.Visible) { [Windows.Forms.Screen]::FromControl($form).WorkingArea } else { [Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea } }
+function New-Window([string]$title) {
+    $f = New-Object Windows.Forms.Form
+    $f.Text = $title; $f.Font = $font; $f.BackColor = $back; $f.ForeColor = $ink
+    $f.AutoScaleMode = 'None'   # (Set-At scales)
+    $look::DarkBar($f)
+    $f
+}
+function New-Dialog([string]$title) {
+    $f = New-Window $title
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.MaximizeBox = $false; $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
+    $f.StartPosition = 'CenterParent'
+    $f
+}
+function Add-Panel($parent, $colour) {
+    $p = New-Object Windows.Forms.Panel
+    $p.BackColor = $colour
+    $parent.Controls.Add($p); $p
+}
+function Add-Label($parent, [string]$text, $face = $font, $colour = $ink) {
+    $l = New-Object VictoryLauncher.PathLabel
+    $l.UseMnemonic = $false   # (a & in a folder's name is a &)
+    $l.Text = $text; $l.Font = $face; $l.ForeColor = $colour
     $parent.Controls.Add($l); $l
 }
-function Add-Button($parent, [string]$text, [int]$x, [int]$y, [int]$w, [int]$h = 24) {
-    $b = New-Object Windows.Forms.Button
-    $b.Text = $text; $b.Location = New-Object Drawing.Point($x, $y); $b.Size = New-Object Drawing.Size($w, $h)
+function Add-Button($parent, [string]$text, [string]$spoken) {
+    $b = New-Object VictoryLauncher.DarkButton
+    $b.Text = $text; $b.AccessibleName = if ($spoken) { $spoken } else { $text }
     $parent.Controls.Add($b); $b
 }
-function Add-Group([string]$text, [int]$y, [int]$h) {
-    $g = New-Object Windows.Forms.GroupBox
-    $g.Text = $text; $g.Location = New-Object Drawing.Point(12, $y); $g.Size = New-Object Drawing.Size(776, $h)
-    $form.Controls.Add($g); $g
-}
 # A drop-down whose entries are (word, text) pairs; .Tag holds the words in order.
-function Add-Choice($parent, [int]$x, [int]$y, [int]$w, [object[]]$pairs, [string]$picked) {
-    $c = New-Object Windows.Forms.ComboBox
-    $c.DropDownStyle = 'DropDownList'; $c.Location = New-Object Drawing.Point($x, $y); $c.Size = New-Object Drawing.Size($w, 24)
+function Add-Choice($parent, [string]$spoken, [object[]]$pairs, [string]$picked) {
+    $c = New-Object VictoryLauncher.DarkCombo
+    $c.ItemHeight = (S 28) - 6   # (Windows adds the 6; the height follows from it)
+    $c.BackColor = $look::Field; $c.AccessibleName = $spoken
     $words = @()
     foreach ($p in $pairs) { $words += $p[0]; [void]$c.Items.Add($p[1]) }
     $c.Tag = $words
@@ -517,95 +712,97 @@ function Add-Choice($parent, [int]$x, [int]$y, [int]$w, [object[]]$pairs, [strin
     $c.SelectedIndex = if ($at -ge 0) { $at } else { 0 }
     $parent.Controls.Add($c); $c
 }
+# (Visible reads as false until the window shows, so what was asked is kept in Tag for Set-Cards.)
+function Show-If($control, [bool]$on) { $control.Visible = $on; $control.Tag = $on }
 function Get-Picked($combo) { $combo.Tag[$combo.SelectedIndex] }
-function Add-Tick($parent, [string]$text, [int]$x, [int]$y, [int]$w, [bool]$on) {
-    $t = New-Object Windows.Forms.CheckBox
-    $t.Text = $text; $t.Location = New-Object Drawing.Point($x, $y); $t.Size = New-Object Drawing.Size($w, 22); $t.Checked = $on
+function Add-Tick($parent, [string]$text, [bool]$on) {
+    $t = New-Object VictoryLauncher.DarkTick
+    $t.Text = $text; $t.Checked = $on
     $parent.Controls.Add($t); $t
 }
+# How high a label is when its text has $w to wrap in, and how wide it is on one line.
+function Get-High($label, [double]$w) { if ($label.Text) { [math]::Ceiling($label.GetPreferredSize((New-Object Drawing.Size((S $w), 0))).Height / $scale) } else { 0 } }
+function Get-Wide($label) { [math]::Ceiling($label.GetPreferredSize([Drawing.Size]::Empty).Width / $scale) }
 
-$head = Add-Label $form 'Build Z3R0' 14 10 400 30
-$head.Font = New-Object Drawing.Font('Segoe UI', 15, [Drawing.FontStyle]::Bold)
-$sub = Add-Label $form 'Runs your own copy of the title. This holds no game files.' 16 40 600
-$sub.ForeColor = $grey
-# A newer release (an install only, top right): what the update check found.
+$form = New-Window $(if ($isInstall) { "$caption $installVersion" } else { $caption })
+$form.MaximizeBox = $false
+$form.StartPosition = 'CenterScreen'
+$tips = New-Object Windows.Forms.ToolTip
+$tips.AutoPopDelay = 20000
+
+# Three parts: the name and the small buttons on top, the cards, which scroll when there is no room for them, and
+# at the bottom, always in sight, what stands in the way and the two large buttons.
+$body = Add-Panel $form $back
+$body.AutoScroll = $true
+$look::DarkScroll($body)
+$foot = Add-Panel $form $look::Card
+$head = Add-Panel $form $back
+$body.TabIndex = 0; $foot.TabIndex = 1; $head.TabIndex = 2
+$sheet = Add-Panel $body $back   # (what the cards are on: it moves as the body scrolls)
+
+$name = Add-Label $head 'Build Z3R0' (New-Font 22 'Bold')
+$sub = Add-Label $head 'Runs your own copy of the title. This holds no game files.' $small $quiet
+$settingsButton = Add-Button $head 'Settings'
+$again = Add-Button $head 'Look again'
+$logs = Add-Button $head 'Logs'
+$help = Add-Button $head 'Help'
+# A newer release (an install only, under those): what the update check found.
 $update = New-Object Windows.Forms.LinkLabel
-$update.Location = New-Object Drawing.Point(488, 14); $update.Size = New-Object Drawing.Size(300, 20)
 $update.TextAlign = 'MiddleRight'; $update.Visible = $false
-$form.Controls.Add($update)
-$checkNote = Add-Label $form '' 488 14 300
-$checkNote.TextAlign = 'MiddleRight'; $checkNote.ForeColor = $grey; $checkNote.Visible = $false
-
-# This PC (as tall as its notes need; what is under it follows, by $top)
-$pc = Add-Group 'This PC' 66 150
-$rows = @(
-    @('Windows', "$($system.Windows) $($system.Detail)"),
-    @('Processor', "$($system.Processor) ($($system.Threads) threads)"),
-    @('Memory', "$($system.MemoryGB) GB"),
-    @('Graphics card', $(if ($card) { "$($card.Name), $($card.MemoryGB) GB (driver $($card.Driver))" } else { 'none found' }))
-)
-$y = 22
-foreach ($r in $rows) {
-    $n = Add-Label $pc $r[0] 12 $y 120; $n.ForeColor = $grey
-    [void](Add-Label $pc $r[1] 136 $y 628)
-    $y += 20
-}
-$advice = @(Get-Advice $system $card)
-$note = Add-Label $pc ($advice -join "`r`n") 12 ($y + 4) 752 (18 * $advice.Count)
-$note.ForeColor = $amber
-$note.AutoEllipsis = $false
-if ($advice.Count) { $tips.SetToolTip($note, ($advice -join "`r`n")); $y += 4 + 18 * $advice.Count }
-$pc.Height = $y + 10
-$top = $pc.Bottom + 8
+$update.LinkColor = $look::Accent; $update.ActiveLinkColor = $look::AccentOver
+$head.Controls.Add($update)
+$checkNote = Add-Label $head '' $small $quiet
+$checkNote.TextAlign = 'MiddleRight'; $checkNote.Visible = $false
 
 # What a start needs
-$box = Add-Group 'What a start needs' $top 190
-$top = $box.Bottom + 8
+$needsCard = Add-Panel $sheet $look::Card
+$needsTitle = Add-Label $needsCard 'What a start needs' $titleFont
 $names = [ordered]@{
     game = 'Your copy of the title'; program = 'The program'; runtime = 'Direct3D runtime'
     fsr = 'AMD FSR files'; dlss = 'NVIDIA DLSS files'; cache = 'Shader cache'
 }
 $line = @{}
-$y = 24
 foreach ($k in $names.Keys) {
-    $mark = Add-Label $box '' 12 ($y + 3) 62; $mark.Font = $bold
-    [void](Add-Label $box $names[$k] 76 ($y + 3) 150)
-    $wide = if ($k -eq 'game') { 340 } else { 440 }
-    $text = Add-Label $box '' 230 ($y + 3) $wide
-    $button = Add-Button $box '' 676 $y 88
-    $button.Visible = $false
-    $line[$k] = @{ mark = $mark; text = $text; button = $button }
-    $y += 26
+    $mark = New-Object VictoryLauncher.Mark
+    $needsCard.Controls.Add($mark)
+    $line[$k] = @{ mark = $mark; name = (Add-Label $needsCard $names[$k] $bold); word = (Add-Label $needsCard '' $small); text = (Add-Label $needsCard '' $small $quiet) }
+    if ($k -eq 'game') { $browse = Add-Button $needsCard 'Browse...' 'Browse for your copy of the title' }
+    $line[$k].button = Add-Button $needsCard ''
+    Show-If $line[$k].button ($k -eq 'game')
 }
-$browse = Add-Button $box 'Browse...' 580 24 88
+$line.game.text.IsPath = $true
 $line.game.button.Text = 'Search'
-$line.game.button.Visible = $true
+$line.game.button.AccessibleName = 'Search the disks for your copy of the title'
 $tips.SetToolTip($browse, "Pick the folder that holds $exeName.")
 $tips.SetToolTip($line.game.button, 'Looks through your disks for it (up to half a minute).')
 
-# How to play
-$how = Add-Group 'How to play' $top 158
-$top = $how.Bottom + 14
-[void](Add-Label $how 'Console' 12 29 90)
-$console = Add-Choice $how 106 25 250 @(@('series-x', 'Series X (sharper)'), @('series-s', 'Series S (faster, softer)')) $choice.console
-[void](Add-Label $how 'Picture size' 392 29 90)
-$res = Add-Choice $how 486 25 276 @(@('1440', '2560x1440'), @('1080to1440', '1920x1080 scene, shown at 1440'), @('4k', '3840x2160')) $choice.res
-[void](Add-Label $how 'Upscaling' 12 61 90)
+# How to play, by what the player decides
+$howCard = Add-Panel $sheet $look::Card
+$howTitle = Add-Label $howCard 'How to play' $titleFont
+$looksPart = Add-Label $howCard 'What it looks like' $small $quiet
+$consoleLabel = Add-Label $howCard 'Console'
+$console = Add-Choice $howCard 'Console' @(@('series-x', 'Series X (sharper)'), @('series-s', 'Series S (faster, softer)')) $choice.console
+$resLabel = Add-Label $howCard 'Picture size'
+$res = Add-Choice $howCard 'Picture size' @(@('1440', '2560x1440'), @('1080to1440', '1920x1080 scene, shown at 1440'), @('4k', '3840x2160')) $choice.res
+$rayTracing = Add-Tick $howCard 'Ray tracing (slower outdoors)' ([bool]$choice.rayTracing)
+$speedPart = Add-Label $howCard 'How smoothly it runs' $small $quiet
+$upLabel = Add-Label $howCard 'Upscaling'
 $upPairs = @(, @('own', "The title's own"))
 foreach ($m in 'native', 'quality', 'balanced', 'performance') { $upPairs += , @("fsr-$m", "AMD FSR: $m") }
 foreach ($m in 'dlaa', 'quality', 'balanced', 'performance') { $upPairs += , @("dlss-$m", "NVIDIA DLSS: $m") }
-$up = Add-Choice $how 106 57 250 $upPairs $choice.upscaling
-[void](Add-Label $how 'Frame generation' 392 61 110)
-$frameGen = Add-Choice $how 506 57 256 @(@('0', 'Off'), @('2', 'On: 2 frames shown for 1'), @('3', '3 for 1 (DLSS, RTX 50)'), @('4', '4 for 1 (DLSS, RTX 50)'), @('5', '5 for 1 (DLSS, RTX 50)'), @('6', '6 for 1 (DLSS, RTX 50)')) "$($choice.frameGen)"
-[void](Add-Label $how 'Frame rate' 12 93 90)
+$up = Add-Choice $howCard 'Upscaling' $upPairs $choice.upscaling
+$frameGenLabel = Add-Label $howCard 'Frame generation'
+$frameGen = Add-Choice $howCard 'Frame generation' @(@('0', 'Off'), @('2', 'On: 2 frames shown for 1'), @('3', '3 for 1 (DLSS, RTX 50)'), @('4', '4 for 1 (DLSS, RTX 50)'), @('5', '5 for 1 (DLSS, RTX 50)'), @('6', '6 for 1 (DLSS, RTX 50)')) "$($choice.frameGen)"
+$fpsLabel = Add-Label $howCard 'Frame rate'
 $fpsPairs = @(@('1000', 'No limit'), @('30', '30 (the title''s own)'), @('60', '60'), @('120', '120'))
 if ("$($choice.fps)" -notin '1000', '30', '60', '120') { $fpsPairs += , @("$($choice.fps)", "$($choice.fps)") }
-$fps = Add-Choice $how 106 89 250 $fpsPairs "$($choice.fps)"
-$rayTracing = Add-Tick $how 'Ray tracing (slower outdoors)' 392 90 200 ([bool]$choice.rayTracing)
-$unified = Add-Tick $how 'Unified memory (new)' 600 90 164 ([bool]$choice.unifiedMemory)
-$menuNote = Add-Label $how '' 12 126 656
-$menuNote.ForeColor = $grey
-$forget = Add-Button $how 'Forget them' 676 122 88
+$fps = Add-Choice $howCard 'Frame rate' $fpsPairs "$($choice.fps)"
+$unified = Add-Tick $howCard 'Unified memory (new)' ([bool]$choice.unifiedMemory)
+# (In the place of a drop-down that decides nothing now: what will happen, and why. The choice in it is kept.)
+$resOff = Add-Label $howCard 'Only for Series X' $font $quiet
+$frameGenOff = Add-Label $howCard '' $font $quiet
+$menuNote = Add-Label $howCard '' $small $quiet
+$forget = Add-Button $howCard 'Forget them' 'Forget what the F1 menu saved'
 $tips.SetToolTip($console, 'Which console the title is shown. Series X draws 2560x1440; Series S draws 1280x720 inside and is faster.')
 $tips.SetToolTip($res, 'Series X only.')
 $tips.SetToolTip($up, "AMD FSR runs on any card (FSR 4 on a Radeon RX 9000, 7000 or 6000) and needs AMD's files.`r`nNVIDIA DLSS needs an RTX card and NVIDIA's files.")
@@ -614,31 +811,144 @@ $tips.SetToolTip($rayTracing, "The title's own ray tracing: light indoors as it 
 $tips.SetToolTip($unified, "The title's graphics heap is read by the card in place, not copied.`r`nFaster on the PC this was tested on (32 ms a frame for 39); tested for minutes, not hours.")
 $tips.SetToolTip($forget, 'Deletes victory-settings.txt, where the F1 menu saved them.')
 
-$preload = Add-Button $form 'PRELOAD SHADERS' 12 $top 250 52
-$play = Add-Button $form 'PLAY' 274 $top 250 52
-$preload.Font = New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)
-$play.Font = $preload.Font
-$logs = Add-Button $form 'Logs' 596 $top 92 24
-$help = Add-Button $form 'Help' 696 $top 92 24
-$again = Add-Button $form 'Look again' 596 ($top + 28) 92 24
-$settingsButton = Add-Button $form 'Settings' 696 ($top + 28) 92 24
-$status = Add-Label $form '' 14 ($top + 62) 772 52
-$status.AutoEllipsis = $false
-$form.ClientSize = New-Object Drawing.Size(800, ($top + 122))
-# On a screen it does not fit (a small laptop, a large text size), it is as tall as the screen and scrolls.
-$form.Add_Load({
-    $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
-    if ($form.Height -gt $area.Height -or $form.Width -gt $area.Width) {
-        $form.AutoScroll = $true
-        $form.Size = New-Object Drawing.Size([math]::Min($form.Width + [Windows.Forms.SystemInformation]::VerticalScrollBarWidth, $area.Width), [math]::Min($form.Height, $area.Height))
-        $form.Location = New-Object Drawing.Point(($area.Left + [math]::Max(0, [int](($area.Width - $form.Width) / 2))), $area.Top)
-    }
-})
+# This PC
+$pcCard = Add-Panel $sheet $look::Card
+$pcTitle = Add-Label $pcCard 'This PC' $titleFont
+$pcRows = foreach ($r in @(
+    @('Windows', "$($system.Windows) $($system.Detail)"),
+    @('Processor', "$($system.Processor) ($($system.Threads) threads)"),
+    @('Memory', "$($system.MemoryGB) GB"),
+    @('Graphics card', $(if ($card) { "$($card.Name), $($card.MemoryGB) GB (driver $($card.Driver))" } else { 'none found' }))
+)) { , @((Add-Label $pcCard $r[0] $small $quiet), (Add-Label $pcCard $r[1] $small)) }
+foreach ($r in $pcRows) { $r[1].AutoEllipsis = $true }
+$memory = $pcRows[2][1]
+$advice = Add-Label $pcCard (@(Get-Advice $system $card) -join "`r`n") $small $amber
+
+# The bottom
+$statusMark = New-Object VictoryLauncher.Mark
+$foot.Controls.Add($statusMark)
+$status = Add-Label $foot '' $titleFont
+$details = Add-Label $foot '' $small
+$preload = Add-Button $foot 'PRELOAD SHADERS'
+$play = Add-Button $foot 'PLAY'
+$preload.Font = $bold
+$play.Font = $titleFont
 $tips.SetToolTip($preload, "Translates every shader of your copy and makes the pipelines earlier sessions wrote down,`r`nso that the game does not do it while you play. The game is not started.")
 $tips.SetToolTip($logs, 'Opens the folder with the log of every start.')
 $tips.SetToolTip($help, 'Opens the README on GitHub.')
 $tips.SetToolTip($again, 'Checks the files again.')
 $tips.SetToolTip($settingsButton, "The in-game F1 menu's settings, and Auto settings (the program has to be there).")
+
+# The three cards, $w wide in all; says how high they came out.
+function Set-Cards([double]$w) {
+    $wide = $w -ge 880   # two columns
+    $right = if ($wide) { 370 } else { $w - 40 }
+    $left = if ($wide) { $w - 56 - $right } else { $w - 40 }
+
+    Set-At $needsTitle 16 12 ($left - 32) 22
+    $y = 44
+    foreach ($k in $names.Keys) {
+        $l = $line[$k]
+        $room = $left - 60 - $(if ($k -eq 'game') { 200 } elseif ($l.button.Tag) { 104 } else { 0 })
+        Set-At $l.mark 16 ($y + 1) 18 18
+        $n = Get-Wide $l.name
+        Set-At $l.name 44 $y $n 19
+        Set-At $l.word (44 + $n + 4) ($y + 1) 90 17
+        $h = if ($l.text.IsPath) { 17 } else { Get-High $l.text $room }
+        Set-At $l.text 44 ($y + 19) $room $h
+        Set-At $l.button ($left - 104) ($y + 3) 88 28
+        if ($k -eq 'game') { Set-At $browse ($left - 200) ($y + 3) 88 28 }
+        $y += 19 + $h + 11
+    }
+    $needsHigh = $y + 5
+    Set-At $needsCard 20 0 $left $needsHigh
+
+    $field = $right - 156
+    Set-At $howTitle 16 12 ($right - 32) 22
+    $y = 42
+    Set-At $looksPart 16 $y ($right - 32) 17; $y += 22
+    foreach ($r in @($consoleLabel, $console, $null), @($resLabel, $res, $resOff)) { Set-Row $r $y $field; $y += 34 }
+    Set-At $rayTracing 140 $y $field 24; $y += 34
+    Set-At $speedPart 16 $y ($right - 32) 17; $y += 22
+    foreach ($r in @($upLabel, $up, $null), @($frameGenLabel, $frameGen, $frameGenOff), @($fpsLabel, $fps, $null)) { Set-Row $r $y $field; $y += 34 }
+    Set-At $unified 140 $y $field 24; $y += 34
+    $room = $right - 32 - $(if ($forget.Tag) { 104 } else { 0 })
+    $h = [math]::Min((Get-High $menuNote $room), 50)
+    Set-At $menuNote 16 $y $room $h
+    Set-At $forget ($right - 104) $y 88 28
+    $howHigh = $y + [math]::Max($h, $(if ($forget.Tag) { 28 } else { 0 })) + 14
+
+    Set-At $pcTitle 16 12 ($left - 32) 22
+    $y = 40
+    foreach ($r in $pcRows) { Set-At $r[0] 16 $y 100 18; Set-At $r[1] 120 $y ($left - 136) 18; $y += 20 }
+    $h = Get-High $advice ($left - 32)
+    Set-At $advice 16 ($y + 4) ($left - 32) $h
+    if ($h) { $y += $h + 4 }
+    $pcHigh = $y + 12
+
+    if ($wide) {
+        Set-At $howCard (36 + $left) 0 $right ([math]::Max($howHigh, $needsHigh + 16 + $pcHigh))
+        Set-At $pcCard 20 ($needsHigh + 16) $left ([math]::Max($pcHigh, $howHigh - $needsHigh - 16))
+        $high = [math]::Max($howHigh, $needsHigh + 16 + $pcHigh)
+    } else {
+        Set-At $howCard 20 ($needsHigh + 16) $right $howHigh
+        Set-At $pcCard 20 ($needsHigh + $howHigh + 32) $left $pcHigh
+        $high = $needsHigh + $howHigh + $pcHigh + 32
+    }
+    $sheet.Size = New-Object Drawing.Size((S $w), (S ($high + 16)))   # (its place is the scroll bar's)
+    $high + 16
+}
+# A line of the choices: its name, its drop-down and what stands there when that decides nothing.
+function Set-Row($row, [double]$y, [double]$field) {
+    Set-At $row[0] 16 ($y + 5) 122 19
+    Set-At $row[1] 140 $y $field 28
+    if ($row[2]) { Set-At $row[2] 140 ($y + 5) $field 19 }
+}
+# The bottom, $w wide: the buttons beside the text, or under it in a narrow window. Says how high.
+function Set-Foot([double]$w) {
+    $wide = $w -ge 760
+    $room = $w - 70 - $(if ($wide) { 368 } else { 0 })
+    Set-At $statusMark 20 16 22 22
+    Set-At $status 50 16 $room 22
+    $h = Get-High $details $room
+    Set-At $details 50 40 $room $h
+    $high = if ($wide) { [math]::Max(80, 40 + $h + 14) } else { 40 + $h + 12 + 48 + 16 }
+    $y = if ($wide) { ($high - 48) / 2 } else { $high - 64 }
+    Set-At $play ($w - 190) $y 170 48
+    Set-At $preload ($w - 372) $y 170 48
+    $high
+}
+# Lays the window out, first made high enough for everything unless its size was changed by hand; never higher
+# than the screen (the cards scroll then), and never lower than it was, so that a note that goes does not move it.
+function Set-Size {
+    $need = (S (Set-Layout)) + $edge
+    if ($form.Size -ne $script:fit -or $need -le $form.Height) { return }
+    $area = Get-Area
+    $form.Height = [math]::Min($need, $area.Height)
+    if ($form.Visible -and $form.Bottom -gt $area.Bottom) { $form.Top = [math]::Max($area.Top, $area.Bottom - $form.Height) }
+    $script:fit = $form.Size
+    [void](Set-Layout)
+}
+# Puts everything where it goes in the window as it is now; says how high the window would have to be for all of it.
+function Set-Layout {
+    $w = $form.ClientSize.Width / $scale; $h = $form.ClientSize.Height / $scale
+    foreach ($p in $form, $sheet, $needsCard, $howCard, $pcCard, $head, $foot) { $p.SuspendLayout() }
+    Set-At $head 0 0 $w 72
+    Set-At $name 18 8 180 32
+    Set-At $sub 20 42 350 18
+    $x = $w - 20
+    foreach ($b in $help, $logs, $again, $settingsButton) { $x -= 84; Set-At $b $x 12 84 28; $x -= 8 }
+    Set-At $update ($w - 220) 44 200 20
+    Set-At $checkNote ($w - 220) 44 200 20
+    $f = Set-Foot $w
+    Set-At $foot 0 ($h - $f) $w $f
+    $room = [math]::Max(0, $h - 72 - $f)
+    Set-At $body 0 72 $w $room
+    $cards = Set-Cards $w
+    if ($cards -gt $room) { [void](Set-Cards ($w - [math]::Ceiling([Windows.Forms.SystemInformation]::VerticalScrollBarWidth / $scale))) }
+    foreach ($p in $foot, $head, $pcCard, $howCard, $needsCard, $sheet, $form) { $p.ResumeLayout() }
+    72 + $cards + $f
+}
 
 $work = $null       # the console window of the button pressed last, while it runs
 $workName = ''
@@ -657,8 +967,12 @@ function Set-Picked($combo, [string]$word) {
 }
 # What the F1 menu saved since the window opened (a game was played from it) is what the window shows from
 # then on: otherwise the next start would go with the window's older choices and take the menu's away.
-# (With a map, only its lines: the rows the Settings page saved.)
+# (With a map, only its lines: the rows the Settings page saved. Without one, only a file written since it was last
+# read: an older one would undo what was picked here since.)
 function Read-Menu($map) {
+    $time = Get-MenuTime
+    if (-not $map -and $time -eq $script:menuRead) { return }
+    $script:menuRead = $time
     $c = Get-Choices
     Add-MenuChoices $c $map
     Set-Picked $console $c.console; Set-Picked $res $c.res; Set-Picked $up $c.upscaling
@@ -670,61 +984,90 @@ function Save-State {
     try {
         New-Item -ItemType Directory -Force $stateDir | Out-Null
         $s = Get-Choices
-        $s.gameDir = "$script:gameDir"
+        $s.gameDir = if ($script:gameDir) { "$script:gameDir" } else { "$lastDir" }
         $s | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
     } catch { }
+}
+
+# The free memory, and the programs that take the most of it when it is short.
+function Read-Memory {
+    $script:free = Get-FreeMemory
+    $script:memoryNote = Get-MemoryNote $script:free
+    if ($script:memoryNote) { $script:memoryNote = Get-MemoryNote $script:free @(Get-BigPrograms) }
+    $memory.Text = "$($system.MemoryGB) GB$(if ($null -ne $script:free) { ", $($script:free) GB free now" })"
+    $memory.ForeColor = if ($script:memoryNote) { $amber } else { $ink }
 }
 
 # Every line of the window from what is there now.
 function Update-Window {
     $script:needs = Get-Needs $script:gameDir $system $card
     $busy = $null -ne $script:work
+    $c = Get-Choices
+    $effect = Get-Effect $c $script:needs $card
     foreach ($k in $names.Keys) {
         $n = $script:needs[$k]; $l = $line[$k]
-        $l.mark.Text = switch ($n.state) { 'ok' { 'OK' } 'missing' { 'MISSING' } 'todo' { 'NOT YET' } default { 'optional' } }
-        $l.mark.ForeColor = switch ($n.state) { 'ok' { $green } 'missing' { $red } 'todo' { $amber } default { $grey } }
+        # (Files the upscaling picked cannot do without are not optional.)
+        $state = if ($effect.fetch -eq $k) { 'todo' } else { $n.state }
+        $l.mark.Kind = switch ($state) { 'ok' { 'ok' } 'optional' { 'off' } default { 'warn' } }
+        $l.word.Text = switch ($state) { 'ok' { 'Ready' } 'optional' { 'Optional' } 'todo' { if ($k -eq 'cache') { 'Not yet' } else { 'Missing' } } default { 'Missing' } }
+        $l.mark.ForeColor = $l.word.ForeColor = switch ($state) { 'ok' { $green } 'missing' { $red } 'todo' { $amber } default { $quiet } }
         $l.text.Text = $n.text
+        $l.name.AccessibleName = "$($names[$k]): $($l.word.Text). $($n.text)"
         $tips.SetToolTip($l.text, $n.text)
         if ($k -ne 'game') {
-            $l.button.Visible = [bool]$n.button
-            if ($n.button) { $l.button.Text = $n.button }
+            Show-If $l.button ([bool]$n.button)
+            if ($n.button) { $l.button.Text = $n.button; $l.button.AccessibleName = "$($n.button): $($names[$k])" }
         }
         $l.button.Enabled = -not $busy
     }
+    $line.game.text.IsPath = [bool]$script:gameDir
     $browse.Enabled = -not $busy
-    $c = Get-Choices
-    $res.Enabled = $c.console -eq 'series-x'
-    $frameGen.Enabled = $c.upscaling -ne 'own'
+    $res.Visible = $c.console -eq 'series-x'; $resOff.Visible = $c.console -ne 'series-x'
+    $frameGen.Visible = -not $effect.off; $frameGenOff.Visible = [bool]$effect.off
+    $frameGenOff.Text = $effect.off
     # The menu's switches this window has no control for stay in its file and are named here.
     $saved = Get-MenuSaved
     $others = @($saved.Keys | Where-Object { $menuOurs -notcontains $_ } | ForEach-Object { "$($_ -replace '^VICTORY_', '')=$($saved[$_])" })
     $menuNote.Text = if ($others.Count) { "Also saved by the in-game F1 menu: $($others -join ', ')" } else { 'The in-game F1 menu (F1 while playing) changes these too; this window opens with what it saved.' }
     $tips.SetToolTip($menuNote, $menuNote.Text)
-    $forget.Visible = [bool]$others.Count
+    Show-If $forget ([bool]$others.Count)
 
-    # What stands in the way of a start, and what to say at the bottom.
-    $built = $script:needs.program.state -eq 'ok'
-    $ready =$script:needs.game.state -eq 'ok' -and $built -and $script:needs.runtime.state -eq 'ok'
+    $ready = $script:needs.game.state -eq 'ok' -and $script:needs.program.state -eq 'ok' -and $script:needs.runtime.state -eq 'ok'
     $preload.Enabled = $ready -and -not $busy
     $play.Enabled = $ready -and -not $busy
-    $settingsButton.Enabled = $built -and -not $busy
-    $say = @()
-    if ($busy) { $say += "$($script:workName): running in its own window. This window waits for it." }
-    elseif ($script:needs.game.state -ne 'ok') { $say += 'First: show where your copy of the title is (Browse or Search).' }
-    elseif ($isInstall -and -not ($built -and $script:needs.runtime.state -eq 'ok')) { $say += 'The install is not whole: run Install-BuildZ3R0.cmd again to repair it (your settings stay).' }
-    elseif (-not $built) { $say += "Next: the program has to be built ($($script:needs.program.button))." }
-    elseif ($script:needs.runtime.state -ne 'ok') { $say += "Next: Microsoft's Direct3D runtime ($($script:needs.runtime.button))." }
-    else {
-        if ($c.upscaling -like 'fsr-*' -and -not $script:needs.fsr.there) { $say += "AMD's files are not there: the game will start with the title's own upscaling. Download them above." }
-        if ($c.upscaling -like 'dlss-*' -and -not $script:needs.dlss.there) { $say += "NVIDIA's files are not there: the game will start with the title's own upscaling." }
-        if ($c.upscaling -like 'dlss-*' -and $card -and $card.Maker -ne 'NVIDIA') { $say += 'DLSS needs an NVIDIA RTX card.' }
-        $word = Get-ChoiceWord $c
-        if ($script:needs.cache.state -ne 'ok') { $say += 'Ready. Preload the shaders first for a start without the worst stutter (some minutes).' }
-        elseif ($script:needs.cache.choices -ne $word) { $say += 'Ready. The caches were preloaded for other choices: preload again for these.' }
-        elseif (-not $script:needs.cache.book) { $say += 'Ready. After your first session, preload once more: the pipelines a session writes down are made then.' }
-        else { $say += 'Ready.' }
+    $settingsButton.Enabled = $script:needs.program.state -eq 'ok' -and -not $busy
+    # The one button in colour: PLAY, or what has to be done before it can be pressed.
+    $next = if ($ready) { $play } elseif ($script:needs.game.state -ne 'ok') { $browse } elseif ($script:needs.program.state -ne 'ok') { $line.program.button } else { $line.runtime.button }
+    foreach ($b in $play, $browse, $line.program.button, $line.runtime.button) { $b.Main = $b -eq $next }
+    Show-Status
+}
+
+# The bottom line: what stands in the way of a start, or what to know before one.
+function Show-Status {
+    $n = $script:needs
+    $say = @(); $kind = 'warn'; $colour = $red
+    $title = 'Not ready yet'
+    if ($script:work) {
+        $kind = 'off'; $colour = $quiet; $title = "$($script:workName): running in its own window"
+        $say += 'This window waits until that one is closed.'
     }
-    $status.Text = $say -join "`r`n"
+    elseif ($n.game.state -ne 'ok') { $say += 'First, show where your copy of the title is: Browse, or Search to look for it.' }
+    elseif ($isInstall -and -not ($n.program.state -eq 'ok' -and $n.runtime.state -eq 'ok')) { $say += 'The install is not whole: run Install-BuildZ3R0.cmd again to repair it (your settings stay).' }
+    elseif ($n.program.state -ne 'ok') { $say += "Next, the program has to be built: $($n.program.button)." }
+    elseif ($n.runtime.state -ne 'ok') { $say += "Next, Microsoft's Direct3D runtime: $($n.runtime.button)." }
+    else {
+        $c = Get-Choices
+        $say = @($script:memoryNote, (Get-Effect $c $n $card).say | Where-Object { $_ })
+        if ($say.Count) { $colour = $amber; $title = 'Ready, but read this first' } else { $kind = 'ok'; $colour = $green; $title = 'Ready to play' }
+        if ($n.cache.state -ne 'ok') { $say += 'Preload the shaders first for a start without the worst stutter (some minutes).' }
+        elseif ($n.cache.choices -ne (Get-ChoiceWord $c)) { $say += 'The shaders were preloaded for other choices: preload again for these.' }
+        elseif (-not $n.cache.book) { $say += 'After your first session, preload once more: the pipelines a session writes down are made then.' }
+        else { $say += 'The shaders are preloaded for these choices.' }
+    }
+    $statusMark.Kind = $kind; $statusMark.ForeColor = $status.ForeColor = $colour
+    $status.Text = $title
+    $details.Text = $say -join "`r`n"
+    Set-Size
 }
 
 function Start-Work([string]$kind, [string]$title, $options) {
@@ -837,7 +1180,7 @@ function Save-Page {
         foreach ($k in $pair) { if ($p.rows.Contains($k) -and -not $changed.Contains($k)) { $changed[$k] = Get-Picked $p.rows[$k] } }
     }
     if (-not $changed.Count) { return $true }
-    try { Write-SettingsFile $menuFile $changed }
+    try { Write-SettingsFile $menuFile $changed; $script:menuRead = Get-MenuTime }
     catch { [void][Windows.Forms.MessageBox]::Show("The settings were not saved: $($_.Exception.Message)", $caption); return $false }
     $mine = [ordered]@{}
     foreach ($k in $changed.Keys) { if ($p.owned.ContainsKey($k)) { $mine[$k] = $changed[$k] } }
@@ -865,22 +1208,25 @@ function Show-Settings([string]$picture) {
         VICTORY_PORT_CONSTANTS = $(if ($c.unifiedMemory) { '1' } else { '' })
     }
     $presets = Read-Presets $items
-    $f = New-Object Windows.Forms.Form
-    $f.Text = "$caption`: settings"
-    $f.Font = $font
-    $f.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
-    $f.AutoScaleMode = 'Dpi'
-    $f.FormBorderStyle = 'FixedDialog'
-    $f.MaximizeBox = $false; $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
-    $f.StartPosition = 'CenterParent'
-    $panel = New-Object Windows.Forms.Panel
+    $f = New-Dialog "$caption`: settings"
+    $panel = Add-Panel $f $back
     $panel.AutoScroll = $true
-    $f.Controls.Add($panel)
+    $look::DarkScroll($panel)
     $script:settingsPage = @{ form = $f; rows = [ordered]@{}; start = @{}; owned = $owned; presets = $presets; quiet = $true }
-    $intro = Add-Label $panel "What the in-game F1 menu sets, saved to victory-settings.txt and used at every start. $playDefault`: the start's own value." 12 8 580 34
-    $intro.AutoEllipsis = $false
-    $y = 46
-    foreach ($it in $items) {
+    $intro = Add-Label $panel "What the in-game F1 menu sets, under the menu's own names, saved to victory-settings.txt and used at every start. $playDefault`: the start's own value." $small $quiet
+    Set-At $intro 20 14 580 (Get-High $intro 580)
+    $y = 56
+    # The menu's lines by what they decide; one this list does not know goes with the last.
+    $parts = [ordered]@{
+        'Console and picture' = 'VICTORY_MENU_PRESET', 'VICTORY_MENU_CONSOLE', 'VICTORY_MENU_RT', 'VICTORY_MENU_RES', 'VICTORY_MENU_S_RES'
+        'Upscaling and frame rate' = 'VICTORY_MENU_FSR', 'VICTORY_MENU_DLSS', 'VICTORY_DLSS_PRESET', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_MENU_FPS'
+        'Window and controls' = 'VICTORY_FULLSCREEN', 'VICTORY_VSYNC', 'VICTORY_PANEL', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_IME_ENGLISH'
+    }
+    $known = @($parts.Values | ForEach-Object { $_ })
+    $parts['For testing (leave these alone otherwise)'] = @($items | Where-Object { $known -cnotcontains $_.Var } | ForEach-Object { $_.Var })
+    $inOrder = foreach ($part in $parts.Keys) { foreach ($var in $parts[$part]) { $items | Where-Object { $_.Var -ceq $var } | Select-Object *, @{ n = 'Part'; e = { $part } } } }
+    $under = ''
+    foreach ($it in $inOrder) {
         $pairs = @($it.Pairs)
         if ($it.Var -eq 'VICTORY_MENU_PRESET') {
             # Only the presets the file has, the suggested one marked; not saved itself (it fills its rows).
@@ -893,8 +1239,15 @@ function Show-Settings([string]$picture) {
             $pairs = @(, @($playDefault, $playDefault)) + $pairs
             $word = if ($fileValue.ContainsKey($it.Var)) { $fileValue[$it.Var] } else { $playDefault }
         }
-        $label = Add-Label $panel $it.Label 12 ($y + 4) 268
-        $combo = Add-Choice $panel 286 $y 300 $pairs $word
+        if ($it.Part -ne $under) {
+            $under = $it.Part
+            Set-At (Add-Label $panel $under $titleFont) 20 ($y + 4) 580 22
+            $y += 34
+        }
+        $label = Add-Label $panel $it.Label
+        Set-At $label 20 ($y + 5) 268 19
+        $combo = Add-Choice $panel $it.Label $pairs $word
+        Set-At $combo 292 $y 308 28
         $combo.Name = $it.Var
         Set-Picked $combo $word   # (a value the list does not have is shown as itself, as the menu does)
         if ($it.Var -eq 'VICTORY_MENU_S_RES') {
@@ -904,17 +1257,21 @@ function Show-Settings([string]$picture) {
         $combo.Add_SelectedIndexChanged({ Update-Page $this })
         $script:settingsPage.rows[$it.Var] = $combo
         $script:settingsPage.start[$it.Var] = Get-Picked $combo
-        $y += 30
+        $y += 34
     }
     $script:settingsPage.quiet = $false
     Update-Page $null
-    $high = [math]::Min($y + 8, 560)
-    $panel.Location = New-Object Drawing.Point(0, 0)
-    $panel.Size = New-Object Drawing.Size(620, $high)
-    $f.ClientSize = New-Object Drawing.Size(620, ($high + 52))
-    $autoButton = Add-Button $f 'Auto settings' 12 ($high + 12) 120 28
-    $save = Add-Button $f 'Save' 412 ($high + 12) 92 28
-    $cancel = Add-Button $f 'Cancel' 512 ($high + 12) 92 28
+    # (Not higher than the screen: Save is under the rows.)
+    $high = [math]::Min($y + 8, [math]::Min(600, [math]::Floor((Get-Area).Height / $scale) - 110))
+    Set-At $panel 0 0 640 $high
+    $bottom = Add-Panel $f $look::Card
+    Set-At $bottom 0 $high 640 60
+    $f.ClientSize = $bottom.Size + (New-Object Drawing.Size(0, $bottom.Top))
+    $autoButton = Add-Button $bottom 'Auto settings'
+    $save = Add-Button $bottom 'Save'
+    $cancel = Add-Button $bottom 'Cancel'
+    Set-At $autoButton 20 14 130 32; Set-At $save 416 14 98 32; Set-At $cancel 522 14 98 32
+    $save.Main = $true
     $cancel.DialogResult = 'Cancel'
     $f.CancelButton = $cancel
     $tips.SetToolTip($autoButton, "Picks the F1 menu's quality presets for this PC (victory optimize) and saves them;`r`nthe changes made here are saved first.")
@@ -965,26 +1322,22 @@ function Show-Offer($a) {
 function Show-Notes([string]$picture) {
     $a = $script:newer
     if (-not $a) { throw 'No newer release to show (-Offer).' }
-    $d = New-Object Windows.Forms.Form
-    $d.Text = "$caption`: version $($a.version)"
-    $d.Font = $font
-    $d.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
-    $d.AutoScaleMode = 'Dpi'
-    $d.FormBorderStyle = 'FixedDialog'
-    $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
-    $d.StartPosition = 'CenterParent'
-    $d.ClientSize = New-Object Drawing.Size(560, 366)
+    $d = New-Dialog "$caption`: version $($a.version)"
+    $d.ClientSize = New-Object Drawing.Size((S 580), (S 380))
     $say = "Build Z3R0 $($a.version) is out; this is $installVersion. The update keeps your settings, saves and shader caches; this window closes and opens again when it is done."
     if ($script:work) { $say += " First let $($script:workName) end." }
-    $l = Add-Label $d $say 12 12 536 40
-    $l.AutoEllipsis = $false
+    Set-At (Add-Label $d $say) 20 14 540 56
     $t = New-Object Windows.Forms.TextBox
-    $t.Multiline = $true; $t.ReadOnly = $true; $t.ScrollBars = 'Vertical'
-    $t.Location = New-Object Drawing.Point(12, 58); $t.Size = New-Object Drawing.Size(536, 252)
+    $t.Multiline = $true; $t.ReadOnly = $true; $t.ScrollBars = 'Vertical'; $t.BorderStyle = 'FixedSingle'
+    $t.BackColor = $look::Card; $t.ForeColor = $ink; $t.AccessibleName = 'Release notes'
+    $look::DarkScroll($t)
     $t.Text = if ("$($a.notes)".Trim()) { "$($a.notes)" -replace "`r?`n", "`r`n" } else { '(This release has no notes.)' }
     $d.Controls.Add($t)
-    $now = Add-Button $d 'Update now' 352 322 96 30
-    $not = Add-Button $d 'Not now' 456 322 92 30
+    Set-At $t 20 78 540 236
+    $now = Add-Button $d 'Update now'
+    $not = Add-Button $d 'Not now'
+    Set-At $now 342 332 110 32; Set-At $not 460 332 100 32
+    $now.Main = $true
     $now.DialogResult = 'Yes'; $not.DialogResult = 'No'
     $d.CancelButton = $not
     $d.ActiveControl = $not   # (not the notes, which would open all selected)
@@ -1012,7 +1365,7 @@ $browse.Add_Click({
 $line.game.button.Add_Click({
     # (The window answers Windows while it looks, and takes no clicks.)
     $form.UseWaitCursor = $true
-    $status.Text = 'Looking through your disks ...'; $form.Refresh()
+    $status.Text = 'Looking through your disks ...'; $details.Text = 'Half a minute at most.'; $form.Refresh()
     $form.Enabled = $false
     $found = $null
     try { $found = Find-GameOnDisks } finally { $form.Enabled = $true; $form.UseWaitCursor = $false }
@@ -1021,9 +1374,9 @@ $line.game.button.Add_Click({
     if (-not $found) { [void][Windows.Forms.MessageBox]::Show("No $exeName was found four folders deep on your disks. Use Browse to show where it is.", $caption) }
 })
 foreach ($k in 'program', 'runtime', 'fsr', 'dlss') {
-    $line[$k].button.Tag = $k
+    $line[$k].button.Name = $k
     $line[$k].button.Add_Click({
-        $n = $script:needs[$this.Tag]
+        $n = $script:needs[$this.Name]
         if ($n.link) { Start-Process $n.link; return }
         $titles = @{ build = 'Building the program'; fsr = "Downloading AMD's files"; dlss = "Downloading NVIDIA's files" }
         if ($n.work) { Start-Work $n.work $titles[$n.work] $null }
@@ -1037,7 +1390,10 @@ $logs.Add_Click({
     Start-Process explorer.exe -ArgumentList ('"{0}"' -f $dir)
 })
 $help.Add_Click({ Start-Process 'https://github.com/GamingRipperDoc/Build-Z3R0#readme' })
-$again.Add_Click({ Read-Menu; Update-Window })
+$again.Add_Click({
+    if (-not $script:gameDir) { $script:gameDir = Find-GameNear $lastDir }
+    Read-Memory; Read-Menu; Update-Window
+})
 $settingsButton.Add_Click({ Show-Settings })
 $update.Add_LinkClicked({ Show-Notes })
 $forget.Add_Click({
@@ -1055,7 +1411,13 @@ $timer.Add_Tick({
     if ($script:work -and $script:work.HasExited) {
         $script:work = $null
         if (-not $script:keepChoices) { Read-Menu }
-        Update-Window
+        Read-Memory; Update-Window
+    }
+    # The free memory, every five seconds; not beside a game or a build, nor for a window nobody sees.
+    if (-not $script:work -and (++$script:ticks % 5) -eq 0 -and $form.WindowState -ne 'Minimized') {
+        $before = $script:memoryNote
+        Read-Memory
+        if ($script:memoryNote -ne $before) { Show-Status }
     }
     if ($script:checking) {
         $answer = $null
@@ -1068,9 +1430,18 @@ $timer.Add_Tick({
     }
 })
 $timer.Start()
-$form.Add_FormClosing({ Save-State })
+$ticks = 0
+$form.Add_FormClosing({ if (-not $Picture) { Save-State } })
 
-Update-Window
+$area = Get-Area
+$form.MinimumSize = New-Object Drawing.Size([math]::Min((S 620), $area.Width), [math]::Min((S 420), $area.Height))
+$form.Size = New-Object Drawing.Size([math]::Min((S 936), $area.Width), $form.MinimumSize.Height)
+$edge = $form.Height - $form.ClientSize.Height
+$fit = $form.Size   # (as it was made last: Set-Size)
+Read-Memory
+Update-Window   # (makes it as high as it has to be)
+$form.Add_Resize({ if ($form.WindowState -ne 'Minimized') { [void](Set-Layout) } })
+$form.ActiveControl = @($play, $browse, $line.program.button, $line.runtime.button | Where-Object { $_.Main })[0]
 if ($Picture) {
     if ($Offer) { Show-Offer ($Offer | ConvertFrom-Json) }
     switch ($Page) {
