@@ -801,7 +801,7 @@ unit tests; none of it has been run with the title yet.**
 | Preload: only pipelines the compiler crashed or hung on are left out for good, not every one a worker failed at (a full disk did that) | | On |
 | Loader: relocation targets past the image are skipped, not wrapped around | | On |
 | BC7 textures: their dictionary read 32 indices an entry | `VICTORY_BC7_DICTIONARY=1` (`0`: as that tree read it before) | Off: read as this tree always has. The three readings differ, and it takes real textures to tell which is right |
-| `cargo xtask switches`: the switches the documents name that no source reads | | A report. It names 11 of 211, not yet looked at |
+| `cargo xtask switches`: the switches the documents name that no source reads | | A report. The names it gives were looked at on 2026-12-22: switches the scripts read, switches the documents say are not in this repository, and test data |
 | A way to build and run under Linux | [linux/](linux/README.md) | Not run by us |
 
 - **Most of the memory-stack series was here already.** Its slot eviction,

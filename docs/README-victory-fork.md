@@ -212,7 +212,7 @@ tuned for **NVIDIA RTX** cards.
 > **This repository contains no game files, code or assets.** You need your
 > own legally obtained copy of the title. It is not affiliated with or endorsed
 > by the title's developer or publisher, nor by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
+> [docs/asset-policy.md](asset-policy.md).
 
 ## Built from many projects, and from running every one of them
 
@@ -330,8 +330,8 @@ On 2026-11-26 this fork moved onto
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
 are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
-[docs/findings.md](docs/findings.md).
+[docs/README-foxhound.md](README-foxhound.md); its measurements are in
+[docs/findings.md](findings.md).
 
 What foxhound brings:
 
@@ -429,14 +429,14 @@ delete that file to go back to them. Full screen: start the game, then run
 
 ## How it works, and the findings
 
-- [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
+- [docs/README-foxhound.md](README-foxhound.md): foxhound's own README
   (set-up by hand, warming up, its switches).
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
+- [docs/architecture.md](architecture.md): the layer's parts.
+- [docs/findings.md](findings.md): measurements behind the choices.
+- [docs/dlss.md](dlss.md): DLSS and Frame Generation.
+- [docs/fork-ray-tracing.md](fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
+- [docs/asset-policy.md](asset-policy.md): what may and may not be in this
   repository.
 
 ## Credits
@@ -463,5 +463,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](../LICENSE); the one file
+that is not covered is named in [docs/asset-policy.md](asset-policy.md).
