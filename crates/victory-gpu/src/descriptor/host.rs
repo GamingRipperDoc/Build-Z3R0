@@ -5737,10 +5737,17 @@ fn make_twinned(
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
-                );
+                // (Programs that pick this slot read zeros. How many there are tells whether it matters.)
+                static LEFT_NULL: AtomicU64 = AtomicU64::new(0);
+                let slots = LEFT_NULL.fetch_add(1, Ordering::Relaxed) + 1;
+                if slots.is_power_of_two() {
+                    tracing::warn!(
+                        slots,
+                        address = format_args!("{address:#x}"),
+                        size,
+                        "constant buffer not 256-byte aligned on the host: its slot is left null"
+                    );
+                }
                 return None;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {

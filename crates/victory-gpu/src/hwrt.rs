@@ -1053,14 +1053,16 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us, 14: bytes let go with evictions,
 // 15: title buffer releases that held something of ours, 16: BLAS let go for
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
-// instances naming a structure we did not have, 20: BLAS let go for the budget
+// instances naming a structure we did not have, 20: BLAS let go for the budget,
+// 21: meshes left out of a structure (not decoded, of a kind we cannot build, or
+// with an index past their vertices)
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -2307,6 +2309,7 @@ impl HwRtManager {
                                         &mut stage,
                                     )
                                 else {
+                                    STATS[21].fetch_add(1, Ordering::Relaxed);
                                     static BAD_Q24: AtomicU64 = AtomicU64::new(0);
                                     if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
                                         tracing::warn!(
@@ -2338,6 +2341,7 @@ impl HwRtManager {
                             } else {
                                 let vfmt = pc_vertex_format(vertex_format);
                                 let Some(valign) = dxr_vertex_align(vfmt) else {
+                                    STATS[21].fetch_add(1, Ordering::Relaxed);
                                     static BAD_FMT: AtomicU64 = AtomicU64::new(0);
                                     if BAD_FMT.fetch_add(1, Ordering::Relaxed) < 16 {
                                         tracing::warn!(
@@ -2389,6 +2393,7 @@ impl HwRtManager {
                                         vertex_count,
                                         flip_winding,
                                     ) else {
+                                        STATS[21].fetch_add(1, Ordering::Relaxed);
                                         static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                                         if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
@@ -2413,6 +2418,7 @@ impl HwRtManager {
                                         flip_winding,
                                         &mut stage,
                                     ) else {
+                                        STATS[21].fetch_add(1, Ordering::Relaxed);
                                         static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                                         if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
@@ -2546,6 +2552,7 @@ impl HwRtManager {
                                             list.keep(&sh_exp.buffer);
                                             eff_vc = exp_vc;
                                         } else {
+                                            STATS[21].fetch_add(1, Ordering::Relaxed);
                                             static OOB_IB: AtomicU64 = AtomicU64::new(0);
                                             if OOB_IB.fetch_add(1, Ordering::Relaxed) < 16 {
                                                 tracing::warn!(
@@ -3046,6 +3053,7 @@ impl HwRtManager {
                     tlas_misses = STATS[7].load(Ordering::Relaxed),
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
+                    left_out = STATS[21].load(Ordering::Relaxed),
                     remap_matched,
                     remap_missed,
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
