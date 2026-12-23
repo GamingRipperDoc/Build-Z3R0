@@ -2,7 +2,7 @@
 //! is set to a copy of its table ([`Shim`]) with some entries changed. Other
 //! objects of the class keep theirs, so what is not asked for is untouched.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,10 @@ const TO_ORIG: usize = std::mem::offset_of!(Shim, table) - std::mem::offset_of!(
 
 /// The shims made, by the address objects point at.
 static MADE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// The shim made last for a state and an object's own table: where an object
+/// that goes back to a table it had finds its shim again.
+static LAST: Mutex<BTreeMap<(usize, usize), usize>> = Mutex::new(BTreeMap::new());
 
 unsafe fn shim(this: *mut c_void) -> *const Shim {
     // SAFETY: the caller's object points into a shim.
@@ -126,6 +130,9 @@ pub(super) unsafe fn install(
     patch(&mut new.table);
     let new: &'static Shim = Box::leak(new);
     made.insert(new.table.as_ptr() as usize);
+    LAST.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((state as usize, at), new.table.as_ptr() as usize);
     // SAFETY: the object's first word, its table's address.
     unsafe { this.cast::<*const usize>().write(new.table.as_ptr()) };
     true
@@ -151,11 +158,12 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
 }
 
 /// After a method that may have set the object's table pointer anew: it
-/// points at its shim (`before`, where it pointed) again. A table it did
+/// points at a shim again, the one it had for that table. A table it did
 /// not have before gets a shim of its own.
 ///
 /// # Safety
-/// As [`install`]; `before` is a shim's table.
+/// As [`install`]; `before` is the shim's table it pointed at, and the
+/// shim's state is this object's alone.
 pub(super) unsafe fn again(
     this: *mut c_void,
     before: usize,
@@ -170,10 +178,16 @@ pub(super) unsafe fn again(
         let shim = (before as *const u8)
             .sub(std::mem::offset_of!(Shim, table))
             .cast::<Shim>();
-        if (*shim).orig as usize == now {
-            this.cast::<usize>().write(before);
+        let state = (*shim).state;
+        let had = LAST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(state as usize, now))
+            .copied();
+        if let Some(had) = had {
+            this.cast::<usize>().write(had);
         } else {
-            install(this, (*shim).state, patch);
+            install(this, state, patch);
         }
     }
 }
@@ -339,7 +353,15 @@ mod tests {
             };
             a.vtbl = &other;
             again(this, shim, patch);
-            assert!(ours(this) && table(this) != shim);
+            let second = table(this);
+            assert!(ours(this) && second != shim);
+            // Back and forth between the two: no more shims.
+            for (own, its) in [(&vtbl, shim), (&other, second)] {
+                let before = table(this);
+                a.vtbl = own;
+                again(this, before, patch);
+                assert_eq!(table(this), its);
+            }
             assert_eq!(call(&mut a, 0), 230 + 1000);
             remove(this);
             assert!(std::ptr::eq(a.vtbl, &other));

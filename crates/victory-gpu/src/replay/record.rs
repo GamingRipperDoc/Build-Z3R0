@@ -1950,7 +1950,10 @@ unsafe fn note(this: Ptr, cmd: impl FnOnce(&Recorder) -> Cmd) {
 unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
     // SAFETY: as above.
     unsafe {
+        let table = hook::table(this);
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Close)(this);
+        // A close sets the list's table pointer anew (D3D12 runtimes that come with the program), as a reset does.
+        hook::again(this, table, list_table);
         if let Some((_, state)) = of(this) {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
@@ -1966,7 +1969,6 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
     unsafe {
         let table = hook::table(this);
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Reset)(this, allocator, pso);
-        // A reset sets the list's table pointer anew.
         hook::again(this, table, list_table);
         if let Some((r, state)) = of(this)
             && hr.is_ok()
