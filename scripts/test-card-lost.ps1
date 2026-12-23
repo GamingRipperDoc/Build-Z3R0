@@ -162,6 +162,8 @@ $title = Join-Path $tree 'title.exe'; '' | Set-Content -LiteralPath $title
 $ffx = Join-Path $tree 'ffx'; New-Item -ItemType Directory $ffx | Out-Null
 foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content -LiteralPath (Join-Path $ffx "amd_fidelityfx_${f}_dx12.dll") }
 $keep = $env:LOCALAPPDATA
+# (UTF-8, as the stand-in writes it: Windows PowerShell would read it as ANSI.)
+function Read-Record([string]$file) { Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction SilentlyContinue }
 function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [switch]$Failure, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt', [string]$exe = $title) {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
@@ -175,7 +177,7 @@ function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
     $saved | Set-Content -LiteralPath (Join-Path $tree 'victory-settings.txt')
     $out = & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $exe -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *>&1 | Out-String
-    @{ starts = @(Get-Content $env:STANDIN_RECORD); warms = @(Get-Content "$env:STANDIN_RECORD.warm" -ErrorAction SilentlyContinue); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
+    @{ starts = @(Read-Record $env:STANDIN_RECORD); warms = @(Read-Record "$env:STANDIN_RECORD.warm"); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt'); out = $out
        markerText = Get-Content -LiteralPath (Join-Path $cards 'next-start-without-rt.txt') -ErrorAction SilentlyContinue
        texts = @(Get-Content $env:STANDIN_TEXTS -ErrorAction SilentlyContinue) -join "`n" }
@@ -238,20 +240,21 @@ try {
     Check 'next time: choice used up' $r.marker $false
     Check 'next time: said why, not naming the card' ($r.out -like '*as you chose after the game had to close*') $true
 
-    # Paths as the caller's folder has them: the report folder and the title, whose name has brackets too.
-    $there = Join-Path $root 'title [2].exe'; '' | Set-Content -LiteralPath $there
+    # Paths as the caller's folder has them: the report folder and the title, whose name has brackets too, an apostrophe
+    # and an e with an accent.
+    $name = "title's [2] $([char]0xE9).exe"; $there = Join-Path $root $name; '' | Set-Content -LiteralPath $there
     Push-Location $root
     try {
-        $rel = $asked.Clone(); $rel.VICTORY_CARD_DIR = 'rel-cards'; $r = Start-Tree 'relative' $rel -Warm -exe '.\title [2].exe'
+        $rel = $asked.Clone(); $rel.VICTORY_CARD_DIR = 'rel-cards'; $r = Start-Tree 'relative' $rel -Warm -exe ".\$name"
         $env:STANDIN_RECORD = Join-Path $root 'play.record'; Remove-Item Env:VICTORY_CARD_REPORT -ErrorAction SilentlyContinue
-        & (Join-Path $tree 'scripts\play.ps1') -Build release -Exe '.\title [2].exe'
+        & (Join-Path $tree 'scripts\play.ps1') -Build release -Exe ".\$name"
     } finally { Pop-Location }
     Check 'relative report folder: recovered' $r.starts.Count 2
     $named = { param($lines) @($lines | Where-Object { "$_".Contains("|TITLE=$there|") }).Count }
     Check 'relative title: started, and again' (& $named $r.starts) 2
     Check 'relative title: the warm-up' @($r.warms | Where-Object { $_.Contains("|TITLE=$root|") }).Count 2
-    Check "relative title: the menu's restart" @($r.starts | Where-Object { $_.Contains("|VICTORY_MENU_ARGS=-Exe '$there' ") }).Count 2
-    Check 'relative title: play.ps1' (& $named (Get-Content (Join-Path $root 'play.record') -ErrorAction SilentlyContinue)) 1
+    Check "relative title: the menu's restart" @($r.starts | Where-Object { $_.Contains("|VICTORY_MENU_ARGS=-Exe '$($there -replace "'", "''")' ") }).Count 2
+    Check 'relative title: play.ps1' (& $named (Read-Record (Join-Path $root 'play.record'))) 1
 
     $r = Start-Tree 'empty' @{ VICTORY_KEYS = '' }
     Check 'empty key schedule: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false
