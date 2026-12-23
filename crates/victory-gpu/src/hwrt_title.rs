@@ -136,6 +136,10 @@ impl Tm {
 
     /// The title took the block `[at, at + size)`.
     pub(crate) fn block(&mut self, at: u64, size: u64) {
+        // (An empty one covers nothing: it must not take the place of a block that starts there.)
+        if size == 0 {
+            return;
+        }
         let end = at.saturating_add(size);
         // Its memory handed out again: whatever was there ended, inside a recorded block or not.
         let inside: Vec<u64> = self.held.range(at..end).chain(self.uncertain.range(at..end)).copied().collect();
@@ -302,6 +306,12 @@ pub(crate) fn lock() -> Option<MutexGuard<'static, Tm>> {
     armed().then(tm)
 }
 
+/// Whether a copy in this mode (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE`) leaves a structure at its
+/// destination: clone, compact and deserialize do; serialized bytes and a tool's decoding are plain data.
+pub(crate) fn copy_makes_a_structure(mode: u32) -> bool {
+    matches!(mode, 0 | 1 | 4)
+}
+
 /// The title recorded a structure at `dest`.
 pub(crate) fn claim(dest: u64, rehydrate: bool) {
     if dest != 0 && armed() {
@@ -369,6 +379,24 @@ mod tests {
         t.claim(0xA000, true);
         assert_eq!((t.class(0x1800), t.class(0x9000)), (Class::Held, Class::Other));
         assert_eq!((t.n.claims, t.n.outside, t.n.outside_rehydrate, t.n.blocks_made), (3, 1, 1, 1));
+    }
+
+    #[test]
+    fn an_empty_block_leaves_the_one_there_as_it_was() {
+        let mut t = tm();
+        t.block(0x1000, 0x3000);
+        t.claim(0x1800, false);
+        t.block(0x1000, 0);
+        t.block(0x1400, 0);
+        assert_eq!(t.blocks.get(&0x1000), Some(&(0x3000, false)));
+        t.claim(0x2000, false);
+        assert_eq!((t.class(0x1800), t.class(0x2000)), (Class::Held, Class::Held));
+        assert_eq!((t.n.blocks_made, t.n.stale, t.n.outside), (1, 0, 0));
+    }
+
+    #[test]
+    fn only_a_copy_that_leaves_a_structure_claims_its_place() {
+        assert_eq!([0, 1, 2, 3, 4].map(super::copy_makes_a_structure), [true, true, false, false, true]);
     }
 
     #[test]

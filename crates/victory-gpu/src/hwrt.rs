@@ -3458,7 +3458,9 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     if list.is_null() || dest_va == 0 || src_va == 0 {
         return;
     }
-    crate::hwrt_title::claim(dest_va, false);
+    if crate::hwrt_title::copy_makes_a_structure(mode) {
+        crate::hwrt_title::claim(dest_va, false);
+    }
     crate::list::record_hwrt(
         list,
         HwRtOp::Copy {
