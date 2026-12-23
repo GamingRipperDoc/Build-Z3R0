@@ -164,6 +164,14 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether the heap handles at an index a pixel shader's helper lanes have their own of are
+/// marked non-uniform (`bitcode/opt.rs` `mark_helper_handles`); on unless
+/// `VICTORY_HELPER_HANDLES=0`. Part of the translation: the shader cache keys on it.
+pub fn helper_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_HANDLES").is_none_or(|v| v != "0"))
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
@@ -2277,6 +2285,162 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// Each covered pixel of a triangle samples with the texture, or the
+    /// sampler, its row names (even rows the first, odd rows the second) in a
+    /// first-lane loop, beside helper lanes of the other row: an edge quad's
+    /// upper lanes come first in it. Needs `VICTORY_HELPER_HANDLES` on.
+    #[test]
+    #[cfg(windows)]
+    fn covered_pixels_sample_their_own_texture_beside_helper_lanes() {
+        if !super::helper_handles() {
+            eprintln!("VICTORY_HELPER_HANDLES=0; skipped");
+            return;
+        }
+        for by_sampler in [false, true] {
+            rows_sample_their_own(by_sampler);
+        }
+    }
+
+    #[cfg(windows)]
+    fn rows_sample_their_own(by_sampler: bool) {
+        use super::host::{Draw, Host, Root};
+        use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // v2, v3: position x, y; s0, s1: the tables of textures and samplers.
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E08_0F03, // v_cvt_u32_f32 v4, v3
+            0x3608_0881, // v_and_b32 v4, 1, v4
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0xBE95_037E, // s_mov_b32 s21, exec_lo
+            0x7E28_0504, // loop: v_readfirstlane_b32 s20, v4
+            0x7DA4_0814, // v_cmpx_eq_u32 exec_lo, s20, v4
+            0x8F16_8514, // s_lshl_b32 s22, s20, 5
+            0x8F18_8414, // s_lshl_b32 s24, s20, 4
+            0xF40C_0302,
+            if by_sampler { 0xFA00_0000 } else { 0x2C00_0000 }, // s_load_dwordx8 s[12:19], s[4:5], 0x0 or s22
+            0xF408_0203,
+            if by_sampler { 0x3000_0000 } else { 0xFA00_0000 }, // s_load_dwordx4 s[8:11], s[6:7], s24 or 0x0
+            0xF080_0F08,
+            0x0043_0C02, // image_sample v[12:15], v[2:3], s[12:19], s[8:11]
+            0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+            0xBF89_FFF4, // s_cbranch_execnz loop
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xF800_180F,
+            0x0F03_020C, // exp mrt0 v12, v2, v3, v15 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 16;
+        native.layout = [0, 1]
+            .map(|user_data| RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data,
+                slot: user_data,
+            })
+            .to_vec();
+        native.used = [(ResourceType::Srv, 8, 0), (ResourceType::Sampler, 4, 1)]
+            .map(|(kind, dwords, user_data)| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords,
+                user_data,
+                slot: user_data,
+            })
+            .to_vec();
+        let element = |name: &str, kind, interp, usage| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let isg1 = container::signature(&[element("SV_Position", 3, 4, 3)], true);
+        let osg1 = container::signature(&[element("SV_Target", 16, 0, 15)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        // The second sampler gives the second texture's red as its border:
+        // every odd row lies outside a texture of one texel.
+        let samplers = [D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_BORDER].map(|mode| {
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: mode,
+                AddressV: mode,
+                AddressW: mode,
+                MaxAnisotropy: 1,
+                MaxLOD: f32::MAX,
+                BorderColor: [2.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            }
+        });
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let (mut lit, mut bad) = (0, Vec::new());
+            // Many sizes: which lanes come first in a wave is the host's to choose.
+            for size in 1..24 {
+                let ms = triangle_mesh_to(TRIANGLE, 0.17 * size as f32).unwrap();
+                let Ok(root) = host.root_signature_for(&[
+                    (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                    (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                ]) else {
+                    break;
+                };
+                let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                    eprintln!("no mesh pipeline on {label}; skipped");
+                    break;
+                };
+                let draw = Draw {
+                    roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0; 2]))],
+                    textures: &[(1, 1, &[[1.0, 0.0, 0.0, 1.0]]), (1, 1, &[[2.0, 0.0, 0.0, 1.0]])],
+                    samplers: &samplers,
+                    vertices: &[],
+                    stride: 0,
+                    size: (32, 32),
+                    mesh_groups: 1,
+                };
+                let texels = host
+                    .draw(&root, &pso, &draw)
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                for (n, t) in texels.iter().enumerate().filter(|t| t.1[2] != 0.0) {
+                    lit += 1;
+                    if t[0] != [1.0, 2.0][n / 32 % 2] {
+                        bad.push((size, n % 32, n / 32, t[0]));
+                    }
+                }
+            }
+            let what = if by_sampler { "sampler" } else { "texture" };
+            assert!(bad.is_empty(), "{label}, {what}: {} of {lit} pixels: {:?}", bad.len(), bad[0]);
         }
     }
 

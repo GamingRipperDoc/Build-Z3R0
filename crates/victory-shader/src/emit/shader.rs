@@ -901,6 +901,9 @@ impl Shader {
                 }
             }
         }
+        if self.pixel && super::helper_handles() {
+            self.m.mark_helper_handles();
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).

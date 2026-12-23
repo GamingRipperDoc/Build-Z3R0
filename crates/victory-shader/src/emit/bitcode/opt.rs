@@ -256,6 +256,59 @@ impl Module {
         }
     }
 
+    /// Marks non-uniform the heap handles whose index comes from a value
+    /// helper lanes have their own of (`lower.rs`, `first_lane`). Unmarked, a
+    /// handle promises one index for every lane: where a helper stood first in
+    /// the wave, an RX 9070 XT sampled its texture for the covered pixels too.
+    ///
+    /// shortcut: followed through values, not through a branch helpers take
+    /// another way than the covered lanes.
+    pub(crate) fn mark_helper_handles(&mut self) {
+        let is = |f: u32, name: &str| self.funcs[f as usize].name.starts_with(name);
+        // (Not the instructions dropped: theirs may be numbers of functions that are gone.)
+        let live: Vec<usize> = (self.blocks.iter().zip(self.reached()).filter(|(_, r)| *r))
+            .flat_map(|(b, _)| b.phis.iter().chain(&b.body).map(|&i| i as usize))
+            .collect();
+        let mut own = vec![false; self.insts.len()];
+        loop {
+            let mut changed = false;
+            for &i in &live {
+                if own[i] {
+                    continue;
+                }
+                let theirs = |v: V| matches!(v, V::Inst(n) if own[n as usize]);
+                let hit = match &self.insts[i].op {
+                    Op::Call(f, _) if is(*f, "dx.op.isHelperLane") => true,
+                    // One value for the wave, whoever asks; of the lane named.
+                    Op::Call(f, args) if is(*f, "dx.op.wave") => is(*f, "dx.op.waveReadLaneAt") && theirs(args[2]),
+                    op => {
+                        let mut any = false;
+                        for_each_operand(op, |v| any |= theirs(v));
+                        any
+                    }
+                };
+                own[i] = hit;
+                changed |= hit;
+            }
+            if !changed {
+                break;
+            }
+        }
+        let handles: Vec<usize> = live
+            .into_iter()
+            .filter(|&i| {
+                matches!(&self.insts[i].op, Op::Call(f, args)
+                    if is(*f, "dx.op.createHandleFromHeap") && matches!(args[1], V::Inst(n) if own[n as usize]))
+            })
+            .collect();
+        for i in handles {
+            let yes = self.bool(true);
+            if let Op::Call(_, args) = &mut self.insts[i].op {
+                args[3] = yes;
+            }
+        }
+    }
+
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
@@ -1317,6 +1370,51 @@ mod tests {
         assert_eq!(m.blocks[head].phis.len(), 1, "the counter");
         assert_eq!(body(&m, head), 2, "the step and the test");
         assert_eq!(body(&m, exit), 1);
+        m.write();
+    }
+
+    /// A handle at an index helper lanes have their own of is marked
+    /// non-uniform, through a load and a join too; one at the wave's own
+    /// index is left as it was.
+    #[test]
+    fn handles_at_a_helper_lanes_own_index_are_marked() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let f = m.func_ty(i1t, vec![i32t]);
+        let helper = m.function("dx.op.isHelperLane.i1", f, Some(Attr::ReadOnly), false);
+        let f = m.func_ty(i32t, vec![i32t, i32t]);
+        let first = m.function("dx.op.waveReadLaneFirst.i32", f, Some(Attr::NoUnwind), false);
+        let f = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", f, Some(Attr::ReadNone), false);
+        let (op, no) = (m.i32(218), m.bool(false));
+        let x = m.call(b, reads, vec![op, op]);
+        let of_wave = m.call(b, first, vec![op, x]);
+        let is_helper = m.call(b, helper, vec![op]);
+        let own = m.select(b, is_helper, x, of_wave);
+        let loaded = m.call(b, reads, vec![op, own]);
+        let next = m.new_block();
+        m.terminate(b, Term::Br(next));
+        let joined = m.phi(next, i32t);
+        m.set_phi(joined, vec![(loaded, b)]);
+        let again = m.call(next, first, vec![op, joined]);
+        let handles = [of_wave, own, loaded, joined, again].map(|index| {
+            let h = m.call(next, heap, vec![op, index, no, no]);
+            m.call(next, writes, vec![op, h]);
+            h
+        });
+        // Dropped with its function, whose number is past the last then.
+        let f = m.func_ty(i32t, vec![i32t, i32t]);
+        let unread = m.function("dx.op.unary.i32", f, Some(Attr::ReadNone), false);
+        m.call(next, unread, vec![op, op]);
+        m.terminate(next, Term::Ret);
+        m.optimise(DEAD);
+        m.mark_helper_handles();
+        let yes = m.bool(true);
+        let marked = handles.map(|h| {
+            let V::Inst(i) = h else { panic!("a call") };
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args[3] == yes)
+        });
+        assert_eq!(marked, [false, true, true, true, false]);
         m.write();
     }
 
