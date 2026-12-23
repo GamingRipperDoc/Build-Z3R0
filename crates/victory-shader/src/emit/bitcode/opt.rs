@@ -280,7 +280,10 @@ impl Module {
                 let hit = match &self.insts[i].op {
                     Op::Call(f, _) if is(*f, "dx.op.isHelperLane") => true,
                     // One value for the wave, whoever asks; of the lane named.
-                    Op::Call(f, args) if is(*f, "dx.op.wave") => is(*f, "dx.op.waveReadLaneAt") && theirs(args[2]),
+                    // (A prefix sum is each lane's own.)
+                    Op::Call(f, args) if is(*f, "dx.op.wave") && !is(*f, "dx.op.wavePrefixOp") => {
+                        is(*f, "dx.op.waveReadLaneAt") && theirs(args[2])
+                    }
                     op => {
                         let mut any = false;
                         for_each_operand(op, |v| any |= theirs(v));
@@ -1384,6 +1387,7 @@ mod tests {
         let helper = m.function("dx.op.isHelperLane.i1", f, Some(Attr::ReadOnly), false);
         let f = m.func_ty(i32t, vec![i32t, i32t]);
         let first = m.function("dx.op.waveReadLaneFirst.i32", f, Some(Attr::NoUnwind), false);
+        let prefix = m.function("dx.op.wavePrefixOp.i32", f, Some(Attr::NoUnwind), false);
         let f = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
         let heap = m.function("dx.op.createHandleFromHeap", f, Some(Attr::ReadNone), false);
         let (op, no) = (m.i32(218), m.bool(false));
@@ -1397,7 +1401,8 @@ mod tests {
         let joined = m.phi(next, i32t);
         m.set_phi(joined, vec![(loaded, b)]);
         let again = m.call(next, first, vec![op, joined]);
-        let handles = [of_wave, own, loaded, joined, again].map(|index| {
+        let sum = m.call(next, prefix, vec![op, joined]);
+        let handles = [of_wave, own, loaded, joined, again, sum].map(|index| {
             let h = m.call(next, heap, vec![op, index, no, no]);
             m.call(next, writes, vec![op, h]);
             h
@@ -1414,7 +1419,7 @@ mod tests {
             let V::Inst(i) = h else { panic!("a call") };
             matches!(&m.insts[i as usize].op, Op::Call(_, args) if args[3] == yes)
         });
-        assert_eq!(marked, [false, true, true, true, false]);
+        assert_eq!(marked, [false, true, true, true, false, true]);
         m.write();
     }
 

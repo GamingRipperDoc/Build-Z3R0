@@ -2406,20 +2406,22 @@ mod tests {
             let Ok(host) = Host::new(warp) else {
                 continue;
             };
-            let (mut lit, mut bad) = (0, Vec::new());
+            if !mesh_shaders(&host, label) {
+                continue;
+            }
+            let (mut lit, mut bad) = ([0; 2], Vec::new());
             // Many sizes: which lanes come first in a wave is the host's to choose.
             for size in 1..24 {
                 let ms = triangle_mesh_to(TRIANGLE, 0.17 * size as f32).unwrap();
-                let Ok(root) = host.root_signature_for(&[
-                    (&ms, D3D12_SHADER_VISIBILITY_MESH),
-                    (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
-                ]) else {
-                    break;
-                };
-                let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
-                    eprintln!("no mesh pipeline on {label}; skipped");
-                    break;
-                };
+                let root = host
+                    .root_signature_for(&[
+                        (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                        (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                    ])
+                    .unwrap();
+                let pso = host
+                    .mesh_pipeline_with(&root, &ms.dxil, &ps.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
                 let draw = Draw {
                     roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0; 2]))],
                     textures: &[(1, 1, &[[1.0, 0.0, 0.0, 1.0]]), (1, 1, &[[2.0, 0.0, 0.0, 1.0]])],
@@ -2433,15 +2435,40 @@ mod tests {
                     .draw(&root, &pso, &draw)
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
                 for (n, t) in texels.iter().enumerate().filter(|t| t.1[2] != 0.0) {
-                    lit += 1;
-                    if t[0] != [1.0, 2.0][n / 32 % 2] {
+                    let row = n / 32 % 2;
+                    lit[row] += 1;
+                    if t[0] != [1.0, 2.0][row] {
                         bad.push((size, n % 32, n / 32, t[0]));
                     }
                 }
             }
             let what = if by_sampler { "sampler" } else { "texture" };
-            assert!(bad.is_empty(), "{label}, {what}: {} of {lit} pixels: {:?}", bad.len(), bad[0]);
+            assert!(lit[0] > 0 && lit[1] > 0, "{label}, {what}: rows covered: {lit:?}");
+            assert!(bad.is_empty(), "{label}, {what}: {} of {lit:?} pixels: {:?}", bad.len(), bad[0]);
         }
+    }
+
+    /// Whether the device has mesh shaders; says so where it has none.
+    #[cfg(windows)]
+    fn mesh_shaders(host: &super::host::Host, label: &str) -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED,
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: the query writes the structure of the given size.
+        let queried = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        let there = queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        if !there {
+            eprintln!("no mesh shaders on the {label} device; skipped");
+        }
+        there
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
@@ -2559,10 +2586,7 @@ mod tests {
     #[cfg(windows)]
     fn edge_flagged_triangles_draw_as_unflagged_ones() {
         use super::host::{Draw, Host, Root};
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
-            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH;
         let _one = super::valu_tests::ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2573,17 +2597,7 @@ mod tests {
                 eprintln!("no SM 6.6 {label} device; skipped");
                 continue;
             };
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            // SAFETY: the query writes the structure of the given size.
-            let queried = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS7,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-                eprintln!("no mesh shaders on the {label} device; skipped");
+            if !mesh_shaders(&host, label) {
                 continue;
             }
             for (prim, culled) in [
