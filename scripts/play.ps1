@@ -12,6 +12,8 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
+# (Not while the installer changes this install or after a run cut short: VIctory-Launcher.cmd.)
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\install-busy.txt')) { throw 'An installer run is still going or did not finish. When none is open, run Install-BuildZ3R0.cmd again to repair this install.' }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'

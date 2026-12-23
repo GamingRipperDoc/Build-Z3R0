@@ -16,6 +16,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+# (Not while the installer changes this install or after a run cut short: VIctory-Launcher.cmd.)
+if (Test-Path -LiteralPath (Join-Path $repo 'install-busy.txt')) {
+    Write-Host 'An installer run is still going or did not finish. When none is open, run Install-BuildZ3R0.cmd again to repair this install.'
+    exit 1
+}
 
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {

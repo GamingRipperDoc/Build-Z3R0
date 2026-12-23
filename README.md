@@ -165,7 +165,9 @@ double-click it.
   top right of the window says so. Clicking it shows the release notes and
   **Update now**, which closes the launcher, updates and opens it again.
   An update keeps your settings, `launcher.json`, your saves and the shader
-  caches. `Install-BuildZ3R0.cmd update` does the same from a console.
+  caches. `Install-BuildZ3R0.cmd update` does the same from a console. If an
+  installer run is cut short, the launcher and the start scripts start nothing
+  until you have run `Install-BuildZ3R0.cmd` again, which repairs the install.
 - **Uninstall** from Apps & features. It removes the program, its shortcuts
   and the entry, and asks whether to remove your settings too. Your saves,
   shader caches and logs stay.

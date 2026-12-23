@@ -82,6 +82,8 @@ param(
     [switch]$UnifiedMemory
 )
 $repo = Split-Path $PSScriptRoot -Parent
+# (Not while the installer changes this install or after a run cut short: VIctory-Launcher.cmd.)
+if ([IO.File]::Exists((Join-Path $repo 'install-busy.txt'))) { throw 'An installer run is still going or did not finish. When none is open, run Install-BuildZ3R0.cmd again to repair this install.' }
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'

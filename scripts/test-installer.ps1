@@ -74,6 +74,30 @@ function Invoke-Installer([string[]]$arguments, [string]$cmd = $installerCmd, [s
     $all = @($arguments) + '-Yes' + $places
     Invoke-Program $cmdExe ('/c ""{0}" {1}"' -f $cmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' ')) $cwd
 }
+# The same with its output in a file, which is read while it runs. Wait-Said waits until it has said something ($pattern)
+# so many times: whether it has before it ended, or in a minute.
+function Start-Said([string]$line, [string]$cwd = $root) {
+    $file = Join-Path $root "said-$([guid]::NewGuid().ToString('n')).txt"
+    Start-Program $cmdExe ('/c "{0} > "{1}" 2>&1"' -f $line, $file) $cwd | Add-Member File $file -PassThru
+}
+function Start-Installer([string[]]$arguments, [string]$cmd = $installerCmd) {
+    $all = @($arguments) + '-Yes', '-StartMenu', $menuDir, '-Desktop', $deskDir, '-UninstallKey', $key
+    Start-Said ('"{0}" {1}' -f $cmd, (($all | ForEach-Object { Format-Argument $_ }) -join ' '))
+}
+function Read-Said($s) {
+    if (-not [IO.File]::Exists($s.File)) { return '' }
+    $r = New-Object IO.StreamReader([IO.File]::Open($s.File, 'Open', 'Read', 'ReadWrite'))
+    try { $r.ReadToEnd() } finally { $r.Dispose() }
+}
+function Wait-Said($s, [string]$pattern, [int]$times = 1) {
+    $until = [DateTime]::Now.AddSeconds(60)
+    while ($true) {
+        $ended = $s.P.HasExited
+        if ([regex]::Matches((Read-Said $s), $pattern).Count -ge $times) { return $true }
+        if ($ended -or [DateTime]::Now -gt $until) { return $false }
+        Start-Sleep -Milliseconds 100
+    }
+}
 function Stop-Started { foreach ($p in $started) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }; $started.Clear() }
 # Every file and folder under one, with the files' hashes: to tell that nothing changed.
 function Get-Snapshot([string]$dir) {
@@ -188,12 +212,27 @@ class StandIn {
         'an entry with ~' = New-Release 'r-tilde' '1.0.0' @{ 'scripts\LAUNCH~1.PS1' = 'x' }
         'an entry twice' = New-Release 'r-twice' '1.0.0' -twice 'LICENSE'
         'an entry under install-places.txt' = New-Release 'r-places' '1.0.0' @{ 'install-places.txt\x' = 'x' }
+        'an entry install-busy.txt' = New-Release 'r-busy' '1.0.0' @{ 'install-busy.txt' = 'x' }
+        'an entry under launcher.lock' = New-Release 'r-lock' '1.0.0' @{ 'launcher.lock\x' = 'x' }
         'an entry under victory.toml' = New-Release 'r-toml' '1.0.0' @{ 'victory.toml\x' = 'x' }
     }
     foreach ($what in $cases.Keys) {
         $dir = Join-Path $refused ([guid]::NewGuid().ToString('n'))
         $r = Invoke-Installer @('-Zip', $cases[$what], '-Dir', $dir)
         Check "refused, $what" "$($r.Code -ne 0) $(Test-Path -LiteralPath $dir)" 'True False'
+    }
+    # A place that holds another program's: a key (its values are all ones the installer writes too), a shortcut. And a
+    # key's path that leads elsewhere.
+    New-Item "$testKey\Other" -Force | Out-Null
+    foreach ($v in @('DisplayName', 'Other app'), @('UninstallString', 'other.exe')) { New-ItemProperty "$testKey\Other" -Name $v[0] -Value $v[1] | Out-Null }
+    New-Item -ItemType Directory "$root\menu-other" | Out-Null
+    $s = $shell.CreateShortcut("$root\menu-other\Build Z3R0.lnk"); $s.TargetPath = "$env:windir\notepad.exe"; $s.Save()
+    $theirs = { $k = Get-Item "$testKey\Other"; "$(@($k.GetValueNames() | Sort-Object | ForEach-Object { "$_=$($k.GetValue($_))" }) -join '|') $(Get-Mark "$root\menu-other\Build Z3R0.lnk")" }
+    $before = & $theirs
+    foreach ($c in @("another program's key", 'menu5', 'Other'), @('a key with ..', 'menu5', 'up\..\Escaped'), @("another program's shortcut", 'menu-other', 'Links')) {
+        $dir = Join-Path $refused ([guid]::NewGuid().ToString('n'))
+        $r = Invoke-Installer @('-Zip', $zipA, '-Dir', $dir) -places @('-StartMenu', "$root\$($c[1])", '-Desktop', "$root\desk5", '-UninstallKey', "$testKey\$($c[2])")
+        Check "refused, $($c[0])" "$($r.Code -ne 0) $($r.All -match 'Nothing was changed') $(Test-Path -LiteralPath $dir) $((& $theirs) -ceq $before) $(Test-Path "$testKey\Escaped")" 'True True False True False'
     }
     # Some other folder's release-files.txt: not an install, nothing in it removed.
     $dir = Join-Path $refused 'not-ours'
@@ -234,7 +273,7 @@ class StandIn {
     $inst = Join-Path $root 'inst'
     $v100 = New-Release 'v100' '1.0.0' @{ 'docs\only-in-1.0.txt' = 'old' }
     $v110 = New-Release 'v110' '1.1.0' @{ 'docs\turn' = 'a file' }
-    $v120 = New-Release 'v120' '1.2.0' @{ 'docs\new-in-1.2.txt' = 'new' }
+    $v120 = New-Release 'v120' '1.2.0' @{ 'docs\new-in-1.2.txt' = 'new'; 'VIctory-Launcher.cmd' = [Text.Encoding]::ASCII.GetString($base['VIctory-Launcher.cmd']) + "rem 1.2.0`r`n" }
     $menuLink = Join-Path $menuDir 'Build Z3R0.lnk'
     $deskLink = Join-Path $deskDir 'Build Z3R0.lnk'
     $r = Invoke-Installer @('-Zip', $v100, '-Dir', $inst)
@@ -324,9 +363,56 @@ class StandIn {
     Check 'cut short: exit code' ($r.Code -ne 0) $true
     Check 'cut short: version.txt' ([IO.File]::ReadAllText("$inst\version.txt").Trim()) '1.1.0'
     Check 'cut short: the list names both releases' (@([IO.File]::ReadAllLines($listFile) | Where-Object { $_ }) -join '|') (@(@($oldList) + @($newList) | Sort-Object -Unique) -join '|')
+    # Nothing starts from it and each start says why, also with the script it leads to moved away. (The title named here is
+    # not there, and PLAY_FRAMEGEN.cmd is given no mode: nothing could start one without the marker either.)
+    Check "cut short: the marker, and 1.2.0's VIctory-Launcher.cmd" "$(Test-Path "$inst\install-busy.txt") $([IO.File]::ReadAllText("$inst\VIctory-Launcher.cmd").Contains('rem 1.2.0'))" 'True True'
+    $marked = 'Aninstallerrunisstillgoingordidnotfinish\.Whennoneisopen,runInstall-BuildZ3R0\.cmdagaintorepairthisinstall\.'
+    $job = Join-Path $root 'job.json'
+    [IO.File]::WriteAllText($job, '{"title":"test","kind":"none"}')
+    $psLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $inst + '\scripts\{0}" {1}'
+    $starts = @(
+        @{ What = 'launcher.ps1 -Job'; Exe = $psExe; Line = $psLine -f 'launcher.ps1', "-Job `"$job`""; Code = 1 }
+        @{ What = 'launcher.ps1 -Picture'; Exe = $psExe; Line = $psLine -f 'launcher.ps1', "-Picture `"$root\cut.png`""; Code = 1 }
+        @{ What = 'play-foxhound.ps1'; Exe = $psExe; Line = $psLine -f 'play-foxhound.ps1', "-Exe `"$root\none\x.exe`""; Code = 1 }
+        @{ What = 'play.ps1'; Exe = $psExe; Line = $psLine -f 'play.ps1', "-Build release -Exe `"$root\none\x.exe`""; Code = 1 }
+        @{ What = 'play-framegen.ps1'; Exe = $psExe; Line = $psLine -f 'play-framegen.ps1', "-GameDir `"$root\none`""; Code = 1 }
+        @{ What = 'Play-VIctory.cmd'; Exe = $cmdExe; Line = "/c `"`"$inst\Play-VIctory.cmd`"`""; Code = 2 }
+        @{ What = 'VIctory-Launcher.cmd check'; Exe = $cmdExe; Line = "/c `"`"$inst\VIctory-Launcher.cmd`" check`""; Code = 1; Away = 'launcher.ps1' }
+        @{ What = 'PLAY_FRAMEGEN.cmd'; Exe = $cmdExe; Line = "/c `"`"$inst\PLAY_FRAMEGEN.cmd`"`""; Code = 1; Away = 'play-framegen.ps1' }
+    )
+    foreach ($s in $starts) {
+        if ($s.Away) { Move-Item -LiteralPath "$inst\scripts\$($s.Away)" "$root\away.ps1" }
+        try { $r = Invoke-Program $s.Exe $s.Line $inst @{ VICTORY_GAME_DIR = "$root\none" } } finally { if ($s.Away) { Move-Item -LiteralPath "$root\away.ps1" "$inst\scripts\$($s.Away)" } }
+        # (Compared without spaces: PowerShell breaks an error's lines at the console's width.)
+        Check "cut short: $($s.What)" "$($r.Code) $(($r.All -replace '\s') -match $marked) $($r.All -match 'Not found|Choose')" "$($s.Code) True False"
+    }
+    Check 'cut short: the job file, and no picture' "$(Test-Path $job) $(Test-Path "$root\cut.png")" 'True False'
+    Move-Item -LiteralPath "$inst\scripts\settings-file.ps1" "$root\away.ps1"
+    try { $r = Invoke-Program $psExe ($psLine -f 'launcher.ps1', '-Check') $inst } finally { Move-Item -LiteralPath "$root\away.ps1" "$inst\scripts\settings-file.ps1" }
+    Check 'cut short: launcher.ps1 -Check' "$($r.Code) $($r.All.Trim() -replace '\s+', ' ')" '0 Install : not whole (an installer run is still going or did not finish) Program : missing'
     $r = Invoke-Installer @('update', '-Zip', $v120, '-Dir', $inst)
+    Check 'run again after it: the marker' (Test-Path "$inst\install-busy.txt") $false
     Check 'run again after it' "$($r.Code) $([IO.File]::ReadAllText("$inst\version.txt").Trim()) $(Test-Path "$inst\docs\new-in-1.2.txt") $(Test-Path "$inst\docs\turn")" '0 1.2.0 True False'
     Check "run again after it: the player's files" (Get-PlayerMarks) $marks
+    # Cut short after version.txt was written: the same version is installed again.
+    [IO.File]::WriteAllText("$inst\install-busy.txt", 'x')
+    $r = Invoke-Installer @('update', '-Zip', $v120, '-Dir', $inst)
+    Check 'the same release again, with the marker' "$($r.Code) $($r.All -match 'up to date') $(Test-Path "$inst\install-busy.txt")" '0 False False'
+
+    # A launcher that no command line shows: a script calls it, with a job of no kind, which waits for Enter, and goes on
+    # after it. An update waits for the launcher, not for the script.
+    [IO.File]::WriteAllText($job, '{"title":"test","kind":"none"}')
+    [IO.File]::WriteAllText("$root\host.ps1", "& '$inst\scripts\launcher.ps1' -Job '$job'`r`nStart-Sleep 120")
+    $caller = Start-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f "$root\host.ps1")
+    $started.Add($caller.P)
+    $until = [DateTime]::Now.AddSeconds(60)
+    while ((Test-Path $job) -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 100 }
+    $s = Start-Installer @('update', '-Zip', $v120, '-Dir', $inst)
+    $waited = Wait-Said $s 'Waiting for a launcher \(launcher\.lock\) to close'
+    $caller.P.StandardInput.WriteLine('')
+    $r = Wait-Program $s
+    Check 'an update with a launcher called by a script' "$waited $($r.Code) $((Read-Said $s) -match 'up to date') $($caller.P.HasExited)" 'True 0 True False'
+    Stop-Started
 
     # The launcher's start-up over a row the Settings page saved (as Save writes it).
     . (Join-Path $PSScriptRoot 'settings-file.ps1')
@@ -405,9 +491,34 @@ class StandIn {
     Check "uninstall: the player's files" (@($player | ForEach-Object { Get-Mark (Join-Path $inst $_) }) -join ',') $marks
     Check 'uninstall: shortcuts and entry' "$(Test-Path $menuLink) $(Test-Path $deskLink) $(Test-Path -LiteralPath $key)" 'False False False'
     Check 'uninstall: launcher state and cache' "$(Test-Path "$local\victory\launcher.json") $(Test-Path "$local\victory\cache\shaders\x")" 'True True'
-    $r = Invoke-Installer @('-Zip', $v120, '-Dir', $inst)
+    # The same install and uninstall, held at the shortcuts and the entry by this script (as another run would). Every step
+    # waits for what the installer says, so it is known where it is: at the check before the changes; at the running check
+    # after it, which a launcher opened here holds up; and at the shortcuts, its files copied.
+    $another = 'Waiting for another run of the installer'
+    $held = New-Object Threading.Mutex($true, 'Local\BuildZ3R0-places')
+    $s = Start-Installer @('-Zip', $v120, '-Dir', $inst)
+    $steps = @(Wait-Said $s $another)
+    $open = $null; try { $open = [IO.File]::Open("$inst\launcher.lock", 'OpenOrCreate', 'Read', 'ReadWrite') } catch { $steps += 'launcher.lock taken' }
+    $held.ReleaseMutex()
+    $steps += Wait-Said $s 'Waiting for a launcher \(launcher\.lock\) to close'
+    [void]$held.WaitOne(60000)
+    if ($open) { $open.Dispose() }
+    $steps += Wait-Said $s $another 2
+    Check 'an install held at the shortcuts: it waited' "$steps" "True True True$(if ("$steps" -ne 'True True True') { " $(Read-Said $s)" })"
+    Check 'an install held at the shortcuts: none made' "$(Test-Path $menuLink) $(Test-Path $deskLink) $(Test-Path -LiteralPath $key)" 'False False False'
+    [IO.File]::WriteAllText($job, '{"title":"test","kind":"none"}')
+    $r = Invoke-Program $psExe ($psLine -f 'launcher.ps1', "-Job `"$job`"") $inst
+    Check 'an install held at the shortcuts: a launcher' "$($r.Code) $($r.All -match 'The installer is changing this install right now') $(Test-Path $job)" '1 True True'
+    $held.ReleaseMutex()
+    $r = Wait-Program $s
+    Check 'an install held at the shortcuts: freed' "$(Test-Path $menuLink) $(Test-Path $deskLink) $(Test-Path -LiteralPath $key) $(@(Get-ChildItem -LiteralPath $inst -Force | Where-Object { $_.Name -in 'install-busy.txt', 'launcher.lock' }).Count)" 'True True True 0'
     Check 'install again over the kept files' "$($r.Code) $((@($player | ForEach-Object { Get-Mark (Join-Path $inst $_) }) -join ',') -eq $marks)" '0 True'
-    $r = Invoke-Installer @('uninstall', '-RemoveSettings') "$inst\Install-BuildZ3R0.cmd"
+    [void]$held.WaitOne(60000)
+    $s = Start-Installer @('uninstall', '-RemoveSettings') "$inst\Install-BuildZ3R0.cmd"
+    Check 'an uninstall held at the shortcuts' "$(Wait-Said $s $another) $(Test-Path $menuLink) $(Test-Path $deskLink) $(Test-Path -LiteralPath $key)" 'True True True True'
+    $held.ReleaseMutex(); $held.Dispose(); $held = $null
+    $r = Wait-Program $s
+    Check 'an uninstall held at the shortcuts: freed' "$(Test-Path $menuLink) $(Test-Path $deskLink) $(Test-Path -LiteralPath $key)" 'False False False'
     Check 'uninstall with the settings' "$($r.Code) $(Test-Path $inst) $(Test-Path "$local\victory\launcher.json") $(Test-Path "$local\victory\cache\shaders\x")" '0 False False True'
 
     # --- Other places, relative paths, check -------------------------------------------------------------------
@@ -426,6 +537,8 @@ class StandIn {
     $open = [IO.File]::Open("$inst2\victory-settings.txt", 'Open', 'Read', 'None')
     try { $r = Invoke-Installer @('uninstall', '-RemoveSettings', '-Dir', $inst2) -places @('-StartMenu', $menu2, '-Desktop', $desk2, '-UninstallKey', $key2) } finally { $open.Dispose() }
     Check 'uninstall stopped by a settings file in use' "$($r.Code -ne 0) $(Test-Path "$inst2\README.md") $(Test-Path -LiteralPath $key2) $(Test-Path "$menu2\Build Z3R0.lnk") $(Test-Path "$desk2\Build Z3R0.lnk") $(Test-Path "$inst2\Install-BuildZ3R0.cmd") $(Test-Path "$inst2\release-files.txt")" 'True False True True True True True'
+    $r = Invoke-Program $cmdExe "/c `"`"$inst2\VIctory-Launcher.cmd`" check`""
+    Check 'uninstall stopped: the marker, and what the launcher says' "$(Test-Path "$inst2\install-busy.txt") $(($r.All -replace '\s') -match $marked)" 'True True'
     # The registered command itself, from another folder, told to ask nothing (and finishing that uninstall).
     $u = "$((Get-ItemProperty -LiteralPath $key2).UninstallString)"
     $at = $u.IndexOf('" ')
@@ -435,7 +548,7 @@ class StandIn {
 
     # Two installs with the same places: the second takes the entry and the shortcuts over, an update of the first
     # leaves them to it, and uninstalling the first leaves them too.
-    $instA = Join-Path $root 'inst-a'; $instB = Join-Path $root 'inst-b'
+    $instA = Join-Path $root 'inst (a) & co'; $instB = Join-Path $root 'inst-b'
     $menuAB = Join-Path $root 'menu-ab'; $deskAB = Join-Path $root 'desk-ab'; $keyAB = "$testKey\UninstallAB"
     $placesAB = @('-StartMenu', $menuAB, '-Desktop', $deskAB, '-UninstallKey', $keyAB)
     $codes = @(
@@ -445,15 +558,55 @@ class StandIn {
     ) -join ','
     $k = Get-ItemProperty -LiteralPath $keyAB
     Check 'an update of the first of two installs' "$codes $($k.InstallLocation)|$($k.DisplayVersion) $($shell.CreateShortcut("$menuAB\Build Z3R0.lnk").TargetPath) $([IO.File]::ReadAllText("$instA\version.txt").Trim())" "0,0,0 $instB|1.0.0 $instB\VIctory-Launcher.cmd 1.1.0"
+    # The first is uninstalled with three notices of a run cut short left open: from a shortcut (a window that shows for a
+    # moment; the folder's name is one cmd has to be given in quotes), and from the install's own folder. None may keep
+    # the folder. (Without the two scripts nothing else opens.)
+    Remove-Item -LiteralPath "$instA\scripts\launcher.ps1", "$instA\scripts\play-framegen.ps1"
+    [IO.File]::WriteAllText("$instA\install-busy.txt", 'x')
+    $s = $shell.CreateShortcut("$root\notice.lnk"); $s.TargetPath = "$instA\VIctory-Launcher.cmd"; $s.WorkingDirectory = $instA; $s.WindowStyle = 7; $s.Save()
+    Start-Process "$root\notice.lnk"
+    $open = foreach ($line in "`"$instA\PLAY_FRAMEGEN.cmd`"", "`"$instA\VIctory-Launcher.cmd`" check") {
+        $s = Start-Said $line $instA; $started.Add($s.P)
+        Wait-Said $s 'repair this install\.\s+\S'   # (at its "Press any key")
+    }
+    $until = [DateTime]::Now.AddSeconds(30)
+    do {
+        $window = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" | Where-Object { "$($_.CommandLine)".Contains("@`"$instA\VIctory-Launcher.cmd`" check") })
+        Start-Sleep -Milliseconds 200
+    } while (-not $window.Count -and [DateTime]::Now -lt $until)
+    foreach ($w in $window) { $started.Add((Get-Process -Id $w.ProcessId)) }
+    Remove-Item -LiteralPath "$instA\install-busy.txt"
     $r = Invoke-Installer @('uninstall', '-Dir', $instA) -places $placesAB
+    Check 'uninstalling with three notices open' "$open $($window.Count) $(@($started | Where-Object { $_.HasExited }).Count)" 'True True 1 0'
+    Stop-Started
     Check 'uninstalling the first of two installs' "$($r.Code) $(Test-Path $instA) $(Test-Path -LiteralPath $keyAB) $(Test-Path "$menuAB\Build Z3R0.lnk") $(Test-Path "$deskAB\Build Z3R0.lnk")" '0 False True True True'
+    # (An empty key is not known to be the installer's: it stays.)
+    Remove-ItemProperty -Path $keyAB -Name *
     $r = Invoke-Installer @('uninstall', '-Dir', $instB) -places $placesAB
-    Check 'uninstalling the second' "$($r.Code) $(Test-Path $instB) $(Test-Path -LiteralPath $keyAB) $(Test-Path "$menuAB\Build Z3R0.lnk") $(Test-Path "$deskAB\Build Z3R0.lnk")" '0 False False False False'
+    Check 'uninstalling the second, its key emptied' "$($r.Code) $(Test-Path $instB) $(Test-Path -LiteralPath $keyAB) $(Test-Path "$menuAB\Build Z3R0.lnk") $(Test-Path "$deskAB\Build Z3R0.lnk")" '0 False True False False'
 
+    # A first install cut short twice: before its list had its name (and with only a name in the key), then at the second
+    # shortcut (a file is where its folder goes). The next run, told other places, finishes in the first ones.
+    $inst3 = "$root\inst3"; $menu3 = Join-Path $root 'menu3'; $desk3 = Join-Path $root 'desk3'; $key3 = "$testKey\Uninstall3"
+    New-Item -ItemType Directory $inst3 | Out-Null
+    [IO.File]::WriteAllText("$inst3\release-files.txt.$('0123456789abcdef' * 2).new", 'x')
+    New-Item $key3 -Force | Out-Null; New-ItemProperty $key3 -Name DisplayName -Value 'Build Z3R0' | Out-Null
+    [IO.File]::WriteAllText($desk3, 'a file')
+    $r = Invoke-Installer @('-Zip', $zipA, '-Dir', $inst3) -places @('-StartMenu', $menu3, '-Desktop', $desk3, '-UninstallKey', $key3)
+    $named = if (Test-Path "$inst3\install-places.txt") { [IO.File]::ReadAllLines("$inst3\install-places.txt") -join '|' }
+    Check 'a first install cut short at the second shortcut' "$($r.Code -ne 0) $(Test-Path "$menu3\Build Z3R0.lnk") $named" "True True key=$key3|shortcut=$menu3\Build Z3R0.lnk|shortcut=$desk3\Build Z3R0.lnk"
+    Remove-Item -LiteralPath $desk3
     $r = Invoke-Installer @('-Zip', 'Build-Z3R0-1.0.0.zip', '-Dir', '..\inst3') -cwd $zips
     Check 'relative -Zip and -Dir' "$($r.Code) $(if (Test-Path "$root\inst3\version.txt") { [IO.File]::ReadAllText("$root\inst3\version.txt").Trim() })" '0 1.0.0'
+    $k = Get-ItemProperty -LiteralPath $key3
+    Check 'relative: in the places of the run cut short' "$(Test-Path "$menu3\Build Z3R0.lnk") $(Test-Path "$desk3\Build Z3R0.lnk") $($k.InstallLocation)|$($k.DisplayVersion)|$($k.EstimatedSize -gt 0) $(Test-Path $menuLink) $(Test-Path -LiteralPath $key)" "True True $inst3|1.0.0|True False False"
+    # Its places now name what is not its own: the key of another program of that name, a shortcut to one of its files.
+    Set-ItemProperty -LiteralPath $key3 -Name URLInfoAbout -Value 'https://example.com'
+    $s = $shell.CreateShortcut("$root\readme.lnk"); $s.TargetPath = "$inst3\README.md"; $s.Save()
+    if (Test-Path "$inst3\install-places.txt") { [IO.File]::AppendAllText("$inst3\install-places.txt", "shortcut=$root\readme.lnk`r`n") }
     $r = Invoke-Installer @('uninstall', '-Dir', "$root\inst3")
     Check 'relative: uninstalled' "$($r.Code) $(Test-Path "$root\inst3")" '0 False'
+    Check "relative: uninstalled, only its own places" "$(Test-Path "$menu3\Build Z3R0.lnk") $(Test-Path "$desk3\Build Z3R0.lnk") $(Test-Path "$root\readme.lnk") $((Get-ItemProperty -LiteralPath $key3 -ErrorAction SilentlyContinue).InstallLocation)" "False False True $inst3"
 
     $r = Invoke-Installer @('check', '-Zip', $zipA)
     $lines = @($r.Out -split "`r?`n" | Where-Object { $_ })

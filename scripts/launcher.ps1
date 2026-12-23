@@ -25,6 +25,10 @@ param(
     # Used by the window itself: the work one of its buttons starts, in a console window of its own.
     [string]$Job
 )
+# (This try goes to the last line, which closes launcher.lock however the script ends, also in a PowerShell that stays
+# open. The lines in it are not indented for it.)
+$launcherLock = $null
+try {
 $repo = Split-Path $PSScriptRoot -Parent
 $exeName = 'game_scarlett_master.exe'
 $stateDir = Join-Path $env:LOCALAPPDATA 'victory'
@@ -39,6 +43,34 @@ $installVersion = $null
 # (The installer writes version.txt last: an install without a version that reads is not whole.)
 if ($isInstall) { try { $installVersion = [version]([IO.File]::ReadAllText((Join-Path $repo 'version.txt')).Trim() -replace '^v', '') } catch { } }
 $installer = Join-Path $repo 'Install-BuildZ3R0.cmd'
+# Nothing starts while the installer changes the install, nor after a run of it cut short (install-busy.txt; it needs no
+# other script to say so). A launcher keeps launcher.lock open, shared with other launchers, and the installer to itself.
+if ($isInstall) {
+    $busy = Join-Path $repo 'install-busy.txt'
+    if ($Check -and -not $Job) {
+        if ([IO.File]::Exists($busy)) {
+            'Install        : not whole (an installer run is still going or did not finish)'
+            'Program        : missing'
+            return
+        }
+    } else {
+        $refusal = $null
+        try { $launcherLock = [IO.File]::Open((Join-Path $repo 'launcher.lock'), 'OpenOrCreate', 'Read', 'ReadWrite') }
+        catch {
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            # shortcut: only a sharing violation is the installer; after any other error (a folder the player may not
+            # write) the launcher opens without the lock.
+            if ($e.HResult -eq -2147024864) { $refusal = 'The installer is changing this install right now: open the launcher again when it has finished.' }
+        }
+        if (-not $refusal -and [IO.File]::Exists($busy)) { $refusal = 'An installer run is still going or did not finish. When none is open, run Install-BuildZ3R0.cmd again to repair this install.' }
+        if ($refusal) {
+            if ($Job -or $Picture) { Write-Host $refusal }
+            else { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($refusal, 'Build Z3R0 launcher') }
+            exit 1
+        }
+    }
+}
 . (Join-Path $PSScriptRoot 'settings-file.ps1')
 
 # cargo, also where a Rust installed a minute ago has put it (this window's PATH is from before).
@@ -1471,3 +1503,4 @@ Start-UpdateCheck
 try { [void]$form.ShowDialog() }
 catch { [void][Windows.Forms.MessageBox]::Show("The launcher stopped: $_", $caption) }
 finally { $timer.Stop() }
+} finally { if ($launcherLock) { $launcherLock.Dispose() } }

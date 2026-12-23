@@ -1,5 +1,10 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+rem (Not while the installer changes this install or after a run cut short: VIctory-Launcher.cmd.)
+if exist "%~dp0install-busy.txt" (
+  echo An installer run is still going or did not finish. When none is open, run Install-BuildZ3R0.cmd again to repair this install. 1>&2
+  exit /b 2
+)
 if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
   echo Usage: Play-VIctory.cmd pareto-residency 1>&2
   exit /b 2

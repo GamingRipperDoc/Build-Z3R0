@@ -61,10 +61,17 @@ $here = if ($env:BZ3R0_SELF) { [IO.Path]::GetDirectoryName($env:BZ3R0_SELF) } el
 $kept = 'victory-settings.txt', 'victory-presets.txt', 'victory-auto.txt', 'victory-auto.lock', 'victory.toml'
 # Where an install put its shortcuts and its Apps and features entry (lines key=... and shortcut=...).
 $places = 'install-places.txt'
+# There while an install is being changed and after a run that was cut short: the launcher and the start scripts look for
+# it and start nothing, and the next run repairs the install, the same version too.
+$busyFile = 'install-busy.txt'
+$busyText = "The installer is changing this folder, or a run of it did not finish: run Install-BuildZ3R0.cmd again.`r`n"
+# Every launcher open from the install keeps this open, shared; a run that changes the install has it alone.
+$lockFile = 'launcher.lock'
 # Fetched into an install by Get-AMD-FSR.cmd and Get-NVIDIA-DLSS.cmd: parts of the program, removed with it.
 $fetched = 'amd-sdk', 'nvidia-sdk'
 $stateDir = Join-Path $env:LOCALAPPDATA 'victory'
 $defaultKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BuildZ3R0'
+$keyValues = 'DisplayName', 'URLInfoAbout', 'DisplayVersion', 'InstallLocation', 'UninstallString', 'NoModify', 'NoRepair', 'EstimatedSize'
 # What the launcher and a start need: a release without one of them is refused before anything changes.
 $required = '.victory-root', 'version.txt', 'release-files.txt', 'Install-BuildZ3R0.cmd', 'VIctory-Launcher.cmd',
     'scripts\launcher.ps1', 'scripts\settings-file.ps1', 'scripts\play-foxhound.ps1', 'scripts\card-lost.ps1',
@@ -118,7 +125,7 @@ function Test-ReleasePath([string]$rel) {
     }
     # (Their names are reserved whole: no release file goes under one either.)
     $first = $rel.Split([char]'\')[0]
-    $first -notin $kept -and $first -ne $places -and $first -notin $fetched
+    $first -notin $kept -and $first -notin $places, $busyFile, $lockFile -and $first -notin $fetched
 }
 
 # A list of release paths as a whole: each allowed, none twice (case ignored), none the folder of another.
@@ -224,6 +231,22 @@ function Get-Running {
         try { $path = [IO.Path]::Combine((Get-Physical ([IO.Path]::GetDirectoryName($path))), [IO.Path]::GetFileName($path)) } catch { continue }
         if ($path.StartsWith("$Dir\", [StringComparison]::OrdinalIgnoreCase)) { "$what ($($p.ProcessId))" }
     }
+    # (Also a launcher started in another way than its .cmd, by the file it keeps open.)
+    $f = Get-Inside $lockFile
+    if ([IO.File]::Exists($f)) { try { [IO.File]::Open($f, 'Open', 'ReadWrite', 'None').Dispose() } catch { if (Test-InUse $_) { "a launcher ($lockFile)" } } }
+}
+
+# Whether an error is Windows saying that another program has the file open.
+function Test-InUse($err) {
+    $e = $err.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    $e.HResult -eq -2147024864
+}
+
+# The install for this run alone, until the stream is closed (which deletes the file): no launcher starts meanwhile.
+function Lock-Launchers {
+    try { New-Object IO.FileStream((Get-Inside $lockFile), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 8, [IO.FileOptions]::DeleteOnClose) }
+    catch { if (Test-InUse $_) { throw 'A launcher was opened just now: close it, then run this again.' }; throw }
 }
 
 # Waits a little for them to close (the launcher closes itself when it starts an update), then refuses.
@@ -237,15 +260,29 @@ function Wait-NotRunning {
     }
 }
 
+# A mutex the installer's runs share, waited for at most $ms; nothing when another run keeps it.
+function Get-Mutex([string]$name, [int]$ms) {
+    $m = New-Object Threading.Mutex($false, "Local\BuildZ3R0-$name")
+    $got = $false
+    try { $got = $m.WaitOne($ms) }
+    catch { if ($_.Exception -is [Threading.AbandonedMutexException] -or $_.Exception.InnerException -is [Threading.AbandonedMutexException]) { $got = $true } else { throw } }
+    if ($got) { $m } else { $m.Dispose() }
+}
+
 # One run at a time on a folder, whatever spelling of it each was given.
 function Lock-Folder {
     $hash = [Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Dir.ToLowerInvariant()))
-    $m = New-Object Threading.Mutex($false, ('Local\BuildZ3R0-' + (-join ($hash | ForEach-Object { $_.ToString('x2') }))))
-    $got = $false
-    try { $got = $m.WaitOne(0) }
-    catch { if ($_.Exception -is [Threading.AbandonedMutexException] -or $_.Exception.InnerException -is [Threading.AbandonedMutexException]) { $got = $true } else { throw } }
-    if (-not $got) { $m.Dispose(); throw "Another run of the installer is working on $Dir." }
+    $m = Get-Mutex (-join ($hash | ForEach-Object { $_.ToString('x2') })) 0
+    if (-not $m) { throw "Another run of the installer is working on $Dir." }
     $m
+}
+
+# One run at a time at the shortcuts and the entry, which installs in different folders share.
+function Use-Places([scriptblock]$do) {
+    $m = Get-Mutex 'places' 0
+    if (-not $m) { Say 'Waiting for another run of the installer (shortcuts and entry) ...'; $m = Get-Mutex 'places' 60000 }
+    if (-not $m) { throw 'Another run of the installer keeps the shortcuts and the entry: run this again when it has finished.' }
+    try { & $do } finally { $m.ReleaseMutex(); $m.Dispose() }
 }
 
 # --- The release on GitHub ----------------------------------------------------------------------------------------
@@ -325,10 +362,11 @@ function Read-Places {
     $f = Join-Path $Dir $places
     if ([IO.File]::Exists($f)) {
         foreach ($l in [IO.File]::ReadAllLines($f)) {
-            if ($l -match '^key=(HKCU:\\.+)$') { $r.Key = $Matches[1] } elseif ($l -match '^shortcut=(.+\.lnk)$') { $r.Shortcuts += $Matches[1] }
+            if ($l -match '^key=(.+)$') { $r.Key = $Matches[1] } elseif ($l -match '^shortcut=(.+\.lnk)$') { $r.Shortcuts += $Matches[1] }
         }
     }
     if (-not $r.Key) { $r.Key = if ($UninstallKey) { $UninstallKey } else { $defaultKey } }
+    if ($r.Key -notmatch '^HKCU:(\\[A-Za-z0-9]([A-Za-z0-9 ._-]*[A-Za-z0-9_-])?)+$') { throw "$($r.Key) is not a key the installer writes its entry to (install-places.txt or -UninstallKey names it)." }
     if (-not $r.Shortcuts.Count) {
         $menu = if ($StartMenu) { Get-Full $StartMenu } else { [Environment]::GetFolderPath('Programs') }
         $desk = if ($Desktop) { Get-Full $Desktop } else { [Environment]::GetFolderPath('Desktop') }
@@ -337,8 +375,35 @@ function Read-Places {
     $r
 }
 
+# Whose a key is: 'none' (not there), 'empty', 'ours' or 'other'. Ours has this repository's address, or, from a run cut
+# short before it wrote that, no value but the installer's; the name alone could be another program's. (Should the
+# repository get another address, installs from before have this one: both are ours then.)
+function Get-KeyOwner([string]$path) {
+    $k = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $k) { return 'none' }
+    if ($k.SubKeyCount) { return 'other' }
+    if (-not $k.ValueCount) { return 'empty' }
+    $url = $k.GetValue('URLInfoAbout')
+    $known = if ($null -eq $url) { -not @($k.GetValueNames() | Where-Object { $_ -notin $keyValues }).Count } else { "$url" -ceq "https://github.com/$repoName" }
+    if ($known -and "$($k.GetValue('DisplayName'))" -ceq 'Build Z3R0') { 'ours' } else { 'other' }
+}
+
+function Get-Target([string]$link) { "$((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath)" }
+
+# Throws when a place holds something that is not Build Z3R0's to write over (another install's it may: Set-Places).
+function Test-Places($p, [bool]$links) {
+    if ((Get-KeyOwner $p.Key) -eq 'other') { throw "$($p.Key) holds another program's entry (install-places.txt or -UninstallKey names it)." }
+    if (-not $links) { return }
+    foreach ($l in $p.Shortcuts) {
+        if ([IO.File]::Exists($l) -and (Get-Target $l) -notmatch '\\VIctory-Launcher\.cmd$') { throw "$l is a shortcut to something else: move it away, then run this again." }
+    }
+}
+
 function Set-Places([version]$version, [bool]$links) {
     $p = Read-Places
+    Test-Places $p $links
+    # (First: a run cut short after this leaves nothing outside $Dir that the next one, or an uninstall, does not find.)
+    Write-Atomic (Join-Path $Dir $places) (Join-Lines (@("key=$($p.Key)") + @($p.Shortcuts | ForEach-Object { "shortcut=$_" })))
     if ($links) {
         foreach ($l in $p.Shortcuts) {
             New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($l)) | Out-Null
@@ -350,17 +415,17 @@ function Set-Places([version]$version, [bool]$links) {
             $s.Save()
         }
     }
-    Write-Atomic (Join-Path $Dir $places) (Join-Lines (@("key=$($p.Key)") + @($p.Shortcuts | ForEach-Object { "shortcut=$_" })))
     # shortcut: one registered install per user: an install elsewhere takes the key (and the shortcuts' names) over,
     # and an update leaves a key another install took over as it is.
     $owner = if (Test-Path -LiteralPath $p.Key) { "$((Get-ItemProperty -LiteralPath $p.Key).InstallLocation)".TrimEnd('\') } else { '' }
     if (-not $links -and $owner -and $owner -ne $Dir) { return }
-    New-Item -Path $p.Key -Force | Out-Null
+    # (Made when it is not there. New-Item -Force would empty one that is.)
+    [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($p.Key.Substring(6)).Dispose()
     $cmd = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
     $size = [int]((Get-ChildItem -LiteralPath $Dir -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1KB)
     $text = [ordered]@{
-        DisplayName = 'Build Z3R0'; DisplayVersion = "$version"; InstallLocation = $Dir
-        UninstallString = "`"$cmd`" /c `"`"$Dir\Install-BuildZ3R0.cmd`" uninstall`""; URLInfoAbout = "https://github.com/$repoName"
+        DisplayName = 'Build Z3R0'; URLInfoAbout = "https://github.com/$repoName"   # (first: Get-KeyOwner)
+        DisplayVersion = "$version"; InstallLocation = $Dir; UninstallString = "`"$cmd`" /c `"`"$Dir\Install-BuildZ3R0.cmd`" uninstall`""
     }
     foreach ($k in $text.Keys) { New-ItemProperty -Path $p.Key -Name $k -Value $text[$k] -PropertyType String -Force | Out-Null }
     foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $p.Key -Name $k -Value 1 -PropertyType DWord -Force | Out-Null }
@@ -400,43 +465,52 @@ function Install-Files($new, [string[]]$oldList, [string]$zipFile, [string]$work
         }
     } finally { $z.Dispose() }
     # Again, right before the first change: a launcher may have been opened during the download, the question or the
-    # unpacking. shortcut: a launcher opened while the files are copied is not stopped; a lock the launcher checks would.
+    # unpacking.
     Wait-NotRunning
     New-Item -ItemType Directory -Force $Dir | Out-Null
-    # From here the list names every file this run may write, so a run cut short is finished by the next one.
-    Write-Atomic (Join-Path $Dir 'release-files.txt') (Join-Lines $union)
-    foreach ($f in $oldList) { if (-not $newSet.ContainsKey($f)) { Remove-Listed $f } }
-    foreach ($f in $new.Files) {
-        if ($f -in 'version.txt', 'release-files.txt') { continue }
-        $to = Get-Inside $f
-        New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($to)) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $stage $f) -Destination $to -Force
-    }
-    Set-Places $new.Version ($Mode -eq 'install')
-    Write-Atomic (Join-Path $Dir 'release-files.txt') (Join-Lines $new.Files)
-    # The last step: until version.txt says the new version, an update starts again.
-    Write-Atomic (Join-Path $Dir 'version.txt') ([IO.File]::ReadAllText((Join-Path $stage 'version.txt')))
+    $alone = Lock-Launchers
+    try {
+        # From here the list names every file this run may write, so a run cut short is finished by the next one.
+        Write-Atomic (Join-Path $Dir 'release-files.txt') (Join-Lines $union)
+        [IO.File]::WriteAllText((Get-Inside $busyFile), $busyText)
+        foreach ($f in $oldList) { if (-not $newSet.ContainsKey($f)) { Remove-Listed $f } }
+        # (First the file a player opens after a run cut short: it is the one that says so.)
+        $first = 'VIctory-Launcher.cmd'
+        foreach ($f in @($first) + @($new.Files -ne $first)) {
+            if ($f -in 'version.txt', 'release-files.txt') { continue }
+            $to = Get-Inside $f
+            New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($to)) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $stage $f) -Destination $to -Force
+        }
+        Use-Places { Set-Places $new.Version ($Mode -eq 'install') }
+        Write-Atomic (Join-Path $Dir 'release-files.txt') (Join-Lines $new.Files)
+        Write-Atomic (Join-Path $Dir 'version.txt') ([IO.File]::ReadAllText((Join-Path $stage 'version.txt')))
+        # The last step: until it is gone, an update starts again.
+        [IO.File]::Delete((Get-Inside $busyFile))
+    } finally { $alone.Dispose() }
 }
 
 function Install-Release {
     if ($Dir.Contains('%')) { throw "$Dir holds a %, which Windows would read as a variable in the uninstall command: pick another folder." }
-    $installed = [IO.File]::Exists((Join-Path $Dir 'release-files.txt'))
-    if ($Mode -eq 'update' -and -not ($installed -and [IO.File]::Exists((Join-Path $Dir 'version.txt')))) {
-        throw "There is no install in $Dir to update: run Install-BuildZ3R0.cmd without 'update' to install."
-    }
     $lock = Lock-Folder
     try {
+        $installed = [IO.File]::Exists((Join-Path $Dir 'release-files.txt'))
+        if ($Mode -eq 'update' -and -not ($installed -and [IO.File]::Exists((Join-Path $Dir 'version.txt')))) {
+            throw "There is no install in $Dir to update: run Install-BuildZ3R0.cmd without 'update' to install."
+        }
+        $busy = [IO.File]::Exists((Get-Inside $busyFile))
         Wait-NotRunning
         $old = $null
         if ($installed) {
             try { $old = Get-Version ([IO.File]::ReadAllText((Join-Path $Dir 'version.txt'))) } catch { if ($Mode -eq 'update') { throw } }
         } elseif ([IO.Directory]::Exists($Dir)) {
             # A first install goes into an empty folder, or one that holds only the player's own files (what an
-            # uninstall that kept the settings leaves).
-            $other = @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $kept -notcontains $_.Name })
+            # uninstall that kept the settings leaves), or the first list of a run cut short before it had its name.
+            $other = @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($kept -notcontains $_.Name -and $_.Name -notmatch '^release-files\.txt\.[0-9a-f]{32}\.new$') })
             if ($other.Count) { throw "$Dir holds files that are not an install ($($other[0].Name) and others): pick an empty folder (-Dir) or empty it." }
         }
         $oldList = @(Get-InstalledList)
+        try { Use-Places { Test-Places (Read-Places) ($Mode -eq 'install') } } catch { throw "$($_.Exception.Message) Nothing was changed." }
         $release = $null
         if ($Zip) {
             $zipFile = Get-Full $Zip
@@ -449,7 +523,7 @@ function Install-Release {
             $want = $release.Version
         }
         if ($Mode -eq 'update' -and $old) {
-            if ($want -eq $old) { Say "Build Z3R0 $old is installed: it is up to date."; $script:done = $true; return }
+            if ($want -eq $old -and -not $busy) { Say "Build Z3R0 $old is installed: it is up to date."; $script:done = $true; return }
             if ($want -lt $old) { throw "The release found ($want) is older than the one installed ($old): nothing was changed." }
         }
         if (-not $Yes -and $Mode -eq 'install') {
@@ -483,6 +557,7 @@ function Install-Release {
 function Uninstall-Release {
     if (-not [IO.File]::Exists((Join-Path $Dir 'release-files.txt'))) { throw "There is no install in $Dir." }
     $lock = Lock-Folder
+    $alone = $null
     try {
         # (Also the launcher: a window left open would write its state again when it closes.)
         Wait-NotRunning
@@ -498,9 +573,12 @@ function Uninstall-Release {
         }
         $p = Read-Places
         Wait-NotRunning   # (again, after the questions)
+        $alone = Lock-Launchers
+        [IO.File]::WriteAllText((Get-Inside $busyFile), $busyText)
         # The program and the settings asked for first. The shortcuts, the entry, this installer and its list go only
-        # once they are gone, so a run stopped by a file in use can be run again (from Apps and features too).
-        $last = 'Install-BuildZ3R0.cmd', 'release-files.txt'
+        # once they are gone, so a run stopped by a file in use can be run again (from Apps and features too). As long
+        # as a shortcut is there, so is the file it opens, which says that a run did not finish.
+        $last = 'VIctory-Launcher.cmd', 'Install-BuildZ3R0.cmd', 'release-files.txt'
         foreach ($f in $list) { if ($last -notcontains $f) { Remove-Listed $f } }
         foreach ($d in $fetched) {
             $full = Join-Path $Dir $d
@@ -513,25 +591,26 @@ function Uninstall-Release {
             foreach ($n in $kept) { $f = Join-Path $Dir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
             foreach ($n in 'launcher.json', 'launcher-preloaded.json') { $f = Join-Path $stateDir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         }
-        foreach ($l in $p.Shortcuts) {
-            if (-not [IO.File]::Exists($l)) { continue }
-            $target = (New-Object -ComObject WScript.Shell).CreateShortcut($l).TargetPath
-            if ("$target".StartsWith("$Dir\", [StringComparison]::OrdinalIgnoreCase)) { [IO.File]::Delete($l) }
+        Use-Places {
+            foreach ($l in $p.Shortcuts) { if ([IO.File]::Exists($l) -and (Get-Target $l) -eq "$Dir\VIctory-Launcher.cmd") { [IO.File]::Delete($l) } }
+            # (Its folder is not written yet when a run was cut short there. DeleteSubKey takes no key with keys under it.)
+            if ((Get-KeyOwner $p.Key) -eq 'ours' -and "$((Get-ItemProperty -LiteralPath $p.Key).InstallLocation)".TrimEnd('\') -in '', $Dir) {
+                [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($p.Key.Substring(6))
+            }
         }
-        if ((Test-Path -LiteralPath $p.Key) -and "$((Get-ItemProperty -LiteralPath $p.Key).InstallLocation)".TrimEnd('\') -eq $Dir) {
-            Remove-Item -LiteralPath $p.Key -Recurse -Force
-        }
+        Remove-Listed 'VIctory-Launcher.cmd'
         # (With the temporary files a run cut short left: Write-Atomic's names, which no one else's file has.)
-        $gone = @($places) + @(Get-ChildItem -LiteralPath $Dir -File -Force | Where-Object { $_.Name -match '^(version\.txt|release-files\.txt|install-places\.txt)\.[0-9a-f]{32}\.new$' } | ForEach-Object Name)
+        $gone = @($places, $busyFile) + @(Get-ChildItem -LiteralPath $Dir -File -Force | Where-Object { $_.Name -match '^(version\.txt|release-files\.txt|install-places\.txt)\.[0-9a-f]{32}\.new$' } | ForEach-Object Name)
         foreach ($n in $gone) { $f = Join-Path $Dir $n; if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         # Last: until now a run again knows what to remove.
         Remove-Listed 'Install-BuildZ3R0.cmd'
         Remove-Listed 'release-files.txt'
+        $alone.Dispose()
         $left = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
         if ($left.Count) { Say "Build Z3R0 is removed. Left in ${Dir}: $($left -join ', ')." }
         else { [IO.Directory]::Delete($Dir); Say 'Build Z3R0 is removed.' }
         $script:done = $true
-    } finally { $lock.ReleaseMutex(); $lock.Dispose() }
+    } finally { if ($alone) { $alone.Dispose() }; $lock.ReleaseMutex(); $lock.Dispose() }
 }
 
 # --- What was asked -----------------------------------------------------------------------------------------------
