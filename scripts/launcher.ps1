@@ -315,16 +315,16 @@ function Get-Needs([string]$gameDir, $system, $card) {
     }
     $needs.fsr.there = $fsrThere; $needs.fsr.frames = $fsrGen
 
-    # (The files scripts\get-nvidia-sdks.ps1 fetches one by one: a download that stopped leaves some of them.)
+    # (A start looks for the interposer alone. scripts\get-nvidia-sdks.ps1 fetches the files one by one: a download that
+    # stopped leaves some of them.)
     $dlss = Get-DlssDir
-    $lacks = { param([string[]]$names) @($names | Where-Object { -not [IO.File]::Exists([IO.Path]::Combine($dlss, "$_.dll")) }).Count -gt 0 }
-    $dlssThere = -not (& $lacks 'sl.interposer', 'sl.common', 'sl.dlss', 'nvngx_dlss')
-    $dlssGen = -not (& $lacks 'sl.dlss_g', 'sl.reflex', 'sl.pcl', 'nvngx_dlssg')
-    $needs.dlss = if ($dlssThere -and $dlssGen) { @{ state = 'ok'; text = 'Found: DLSS and frame generation.' } }
+    $lacks = @('sl.interposer', 'sl.common', 'sl.dlss', 'sl.dlss_g', 'sl.reflex', 'sl.pcl', 'nvngx_dlss', 'nvngx_dlssg' | Where-Object { -not [IO.File]::Exists([IO.Path]::Combine($dlss, "$_.dll")) })
+    $dlssThere = $lacks -notcontains 'sl.interposer'
+    $needs.dlss = if (-not $lacks) { @{ state = 'ok'; text = 'Found: DLSS and frame generation.' } }
     elseif (-not $card -or $card.Maker -ne 'NVIDIA') { @{ state = 'optional'; text = 'Not there. Only for NVIDIA cards.' } }
     elseif ($env:VICTORY_STREAMLINE_DIR) { @{ state = 'optional'; text = 'Not all in the folder VICTORY_STREAMLINE_DIR names.' } }
-    else { @{ state = 'optional'; text = $(if ($dlssThere) { 'Found without the frame generation files.' } else { "Not all there. About 70 MB from NVIDIA's GitHub." }); button = 'Download'; work = 'dlss' } }
-    $needs.dlss.there = $dlssThere; $needs.dlss.frames = $dlssGen
+    else { @{ state = 'optional'; text = $(if ($lacks.Count -lt 8) { 'Some of the files are missing.' } else { "Not there. About 70 MB from NVIDIA's GitHub." }); button = 'Download'; work = 'dlss' } }
+    $needs.dlss.there = $dlssThere; $needs.dlss.whole = -not $lacks
 
     $cache = Get-CacheDir
     $shaders = [IO.Path]::Combine($cache, 'shaders')
@@ -388,10 +388,12 @@ function Get-Effect($c, $needs, $card) {
     $maker = if ($kind -eq 'fsr') { 'AMD' } else { 'NVIDIA' }
     $without = "the game will use its own upscaling$(if ($wanted) { ', and frame generation will be off' })."
     if ($kind -eq 'dlss' -and $card -and $card.Maker -ne 'NVIDIA') { return @{ off = 'Off: needs an RTX card'; say = "DLSS needs an NVIDIA RTX card: $without"; fetch = '' } }
-    $how = if ($needs[$kind].button) { ' Download gets what is missing.' } else { " VICTORY_$(if ($kind -eq 'fsr') { 'FSR' } else { 'STREAMLINE' })_DIR names the folder they are looked for in." }
+    $named = if ($kind -eq 'fsr') { 'VICTORY_FSR_DIR' } else { 'VICTORY_STREAMLINE_DIR' }
+    $how = if ($needs[$kind].button) { ' Download gets what is missing.' } elseif (Test-Path "env:$named") { " $named names the folder they are looked for in." }
     if (-not $needs[$kind].there) { return @{ off = "Off: $maker's files are missing"; say = "$maker's files are missing: $without$how"; fetch = $kind } }
-    if (-not $needs[$kind].frames) {
-        return @{ off = "Off: $maker's files are missing"; say = $(if ($wanted) { "$maker's files for frame generation are missing: $($kind.ToUpper()) will run without frame generation.$how" }); fetch = $(if ($wanted) { $kind }) }
+    if ($kind -eq 'dlss' -and -not $needs.dlss.whole) { return @{ off = ''; say = "Some of NVIDIA's files are missing: DLSS or its frame generation may not run.$how"; fetch = 'dlss' } }
+    if ($kind -eq 'fsr' -and -not $needs.fsr.frames) {
+        return @{ off = "Off: AMD's file is missing"; say = $(if ($wanted) { "AMD's frame generation file is missing: FSR will run without frame generation.$how" }); fetch = $(if ($wanted) { 'fsr' }) }
     }
     @{ off = ''; say = $(if ($kind -eq 'fsr' -and [int]$c.frameGen -gt 2) { "AMD's frame generation shows 2 frames for 1, not $($c.frameGen)." }); fetch = '' }
 }

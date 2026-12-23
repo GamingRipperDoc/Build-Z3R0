@@ -2636,7 +2636,7 @@ impl HwRtManager {
                         stride,
                     } => {
                         if start_address == 0 || count == 0 || stride < 24 {
-                            empty += 1;
+                            empty += usize::from(start_address == 0 || count == 0);
                             continue;
                         }
                         let bytes = count.saturating_mul(stride);

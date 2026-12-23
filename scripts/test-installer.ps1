@@ -486,16 +486,16 @@ class StandIn {
     # (Its functions alone, taken out of the script: nothing of this PC is looked at.)
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'launcher.ps1'), [ref]$null, [ref]$null)
     foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Get-Effect', 'Get-MemoryNote', 'Get-Tenths' }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
-    function Get-Said([string]$upscaling, [int]$frames, [bool]$fsr, [bool]$fsrFrames, [bool]$dlss, [string]$maker, [bool]$dlssFrames = $dlss) {
-        $e = Get-Effect @{ upscaling = $upscaling; frameGen = $frames } @{ fsr = @{ there = $fsr; frames = $fsrFrames; button = 'Download' }; dlss = @{ there = $dlss; frames = $dlssFrames; button = 'Download' } } ([pscustomobject]@{ Maker = $maker })
+    function Get-Said([string]$upscaling, [int]$frames, [bool]$fsr, [bool]$fsrFrames, [bool]$dlss, [string]$maker, [bool]$dlssWhole = $dlss) {
+        $e = Get-Effect @{ upscaling = $upscaling; frameGen = $frames } @{ fsr = @{ there = $fsr; frames = $fsrFrames; button = 'Download' }; dlss = @{ there = $dlss; whole = $dlssWhole; button = 'Download' } } ([pscustomobject]@{ Maker = $maker })
         "$($e.off)|$("$($e.say)" -match 'own upscaling')|$("$($e.say)" -match 'frame generation will be off|without frame generation')|$($e.fetch)"
     }
     Check 'FSR and frames, all there' (Get-Said 'fsr-quality' 2 $true $true $false 'AMD') '|False|False|'
     Check "FSR and frames, AMD's files missing" (Get-Said 'fsr-quality' 2 $false $false $false 'AMD') "Off: AMD's files are missing|True|True|fsr"
     Check "FSR alone, AMD's files missing" (Get-Said 'fsr-quality' 0 $false $false $false 'AMD') "Off: AMD's files are missing|True|False|fsr"
-    Check 'FSR and frames, the third file missing' (Get-Said 'fsr-quality' 2 $true $false $false 'AMD') "Off: AMD's files are missing|False|True|fsr"
+    Check 'FSR and frames, the third file missing' (Get-Said 'fsr-quality' 2 $true $false $false 'AMD') "Off: AMD's file is missing|False|True|fsr"
     Check "DLSS and frames, NVIDIA's files missing" (Get-Said 'dlss-quality' 2 $true $true $false 'NVIDIA') "Off: NVIDIA's files are missing|True|True|dlss"
-    Check "DLSS and frames, the files for frames missing" (Get-Said 'dlss-quality' 2 $true $true $true 'NVIDIA' $false) "Off: NVIDIA's files are missing|False|True|dlss"
+    Check "DLSS and frames, some of NVIDIA's files missing" (Get-Said 'dlss-quality' 2 $true $true $true 'NVIDIA' $false) '|False|False|dlss'
     Check 'DLSS on another card' (Get-Said 'dlss-quality' 2 $true $true $true 'AMD') 'Off: needs an RTX card|True|True|'
     Check "the title's own upscaling" (Get-Said 'own' 2 $true $true $true 'AMD') 'Off: needs FSR or DLSS|False|False|'
     # What is found on disk: a download that stopped, and a switch that names another folder.
@@ -505,18 +505,23 @@ class StandIn {
     $repo = "$root\sdk-home"; $program = "$repo\victory.exe"; $runtime = "$repo\D3D12Core.dll"; $preloadFile = "$repo\preload.json"; $isInstall = $false
     $rtx = [pscustomobject]@{ Maker = 'NVIDIA' }; $on10 = [pscustomobject]@{ Windows = 'Windows 10' }
     function Add-Files([string]$dir, [string[]]$names) { [void](New-Item -ItemType Directory -Force $dir); foreach ($n in $names) { [IO.File]::WriteAllText("$dir\$n.dll", 'x') } }
-    function Get-Found { $n = Get-Needs '' $on10 $rtx; "$($n.dlss.state) $($n.dlss.there) $($n.dlss.frames) $($n.dlss.work)|$($n.fsr.state) $($n.fsr.there) $($n.fsr.work)" }
+    function Get-Found { $n = Get-Needs '' $on10 $rtx; "$($n.dlss.state) $($n.dlss.there) $($n.dlss.whole) $($n.dlss.work)|$($n.fsr.state) $($n.fsr.there) $($n.fsr.work)" }
+    # What a start with DLSS picked says to do about files that are not there.
+    function Get-How($card) { ((Get-Effect @{ upscaling = 'dlss-quality'; frameGen = 0 } (Get-Needs '' $on10 $card) $card).say -split '\. ?', 2)[1] }
     $sdkVars = $env:VICTORY_FSR_DIR, $env:VICTORY_STREAMLINE_DIR
     try {
         $env:VICTORY_FSR_DIR = $env:VICTORY_STREAMLINE_DIR = $null
         Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.interposer'
-        Check 'an NVIDIA download that stopped after its first file' (Get-Found) 'optional False False dlss|optional False fsr'
-        Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.common', 'sl.dlss', 'nvngx_dlss', 'sl.reflex', 'sl.pcl'
-        Check 'an NVIDIA download without the files for frames' (Get-Found) 'optional True False dlss|optional False fsr'
-        Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.dlss_g', 'nvngx_dlssg'
+        Check 'an NVIDIA download that stopped after its first file' (Get-Found) 'optional True False dlss|optional False fsr'
+        Check 'what to do about it' (Get-How $rtx) 'Download gets what is missing.'
+        Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'sl.common', 'sl.dlss', 'sl.dlss_g', 'nvngx_dlss', 'sl.reflex', 'sl.pcl'
+        Check 'an NVIDIA download without its last file' (Get-Found) 'optional True False dlss|optional False fsr'
+        Check 'no card found and no folder named: neither is said' (Get-How $null) ''
+        Add-Files "$repo\nvidia-sdk\Streamline\bin\x64" 'nvngx_dlssg'
         Check 'an NVIDIA download that is whole' (Get-Found) 'ok True True |optional False fsr'
         $env:VICTORY_FSR_DIR = $env:VICTORY_STREAMLINE_DIR = "$root\sdk-elsewhere"
         Check 'folders of their own with nothing in them: Download would not fill them' (Get-Found) 'optional False False |optional False '
+        Check 'which switch names them' (Get-How $rtx) 'VICTORY_STREAMLINE_DIR names the folder they are looked for in.'
     } finally { $env:VICTORY_FSR_DIR, $env:VICTORY_STREAMLINE_DIR = $sdkVars }
     }
     Check 'memory: just under the line is not rounded over it' "$((Get-MemoryNote (Get-Tenths 12.98GB)) -match 'Only 12\.9 GB')|$(Get-MemoryNote (Get-Tenths 13GB))" 'True|'
