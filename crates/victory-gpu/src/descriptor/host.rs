@@ -1790,7 +1790,7 @@ pub(crate) fn device_removed() -> Option<String> {
     // SAFETY: a plain query.
     let reason = unsafe { host.device.GetDeviceRemovedReason() }.err()?;
     // (Before its words are asked for: the report's deadline is running then.)
-    crate::host::card_lost::report();
+    crate::host::card_lost::report(reason.clone());
     Some(reason.to_string())
 }
 

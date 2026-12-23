@@ -53,17 +53,11 @@ enum Cause<'a> {
     Failure(std::fmt::Arguments<'a>),
 }
 
-/// Writes the report, once, for a host device that is gone. Called only by who has just found it gone, before
-/// anything that may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits for it.
-pub(crate) fn report() {
-    // (Asked again also without a deadline: it has only just answered.)
-    write_once(|_| removed().map_or(Cause::Failure(format_args!("the host device was removed")), Cause::Lost));
-}
-
-/// Why the host device is gone, if it is. Never makes the host: a failure before it was made is no card loss.
-fn removed() -> Option<windows::core::Error> {
-    // SAFETY: a plain query.
-    super::host_made().and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
+/// Writes the report, once, for a host device that is gone, for `reason`. Called by who has just found it gone,
+/// before anything that may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits
+/// for it.
+pub(crate) fn report(reason: windows::core::Error) {
+    write_once(|_| Cause::Lost(reason));
 }
 
 /// Writes the report, once, for a host failure that ends the run (`fail`, with its words): a card loss if the
@@ -73,8 +67,11 @@ pub(super) fn report_failure(what: std::fmt::Arguments) {
     if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
         return;
     }
-    // (The driver may stall on the question, so it is asked only once the deadline runs.)
-    write_once(|deadline| deadline.then(removed).flatten().map_or(Cause::Failure(what), Cause::Lost));
+    // (Never makes the host: a failure before it was made is no card loss. The driver may stall on the question, so
+    // it is asked only once the deadline runs.)
+    // SAFETY: a plain query.
+    let removed = |host: &super::Host| unsafe { host.device.GetDeviceRemovedReason() }.err();
+    write_once(|deadline| deadline.then(super::host_made).flatten().and_then(removed).map_or(Cause::Failure(what), Cause::Lost));
 }
 
 /// The report, by whichever thread comes first; the others wait for it. `cause` is asked for once the first lines

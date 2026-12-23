@@ -684,9 +684,8 @@ pub(crate) fn removal_context() -> String {
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// host device removed, once [`card_lost`] has its report.
 pub(crate) fn log_removal_context() {
-    card_lost::report();
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -6143,8 +6142,8 @@ impl Host {
                 .collect();
             if !flights.is_empty() {
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    card_lost::report();
+                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    card_lost::report(reason);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
@@ -6749,8 +6748,8 @@ impl Host {
                     format!("{flights} submissions sent ahead, settled together")
                 });
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    card_lost::report();
+                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    card_lost::report(reason);
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
@@ -7375,8 +7374,8 @@ impl Host {
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
         // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            card_lost::report();
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            card_lost::report(reason);
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),
