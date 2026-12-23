@@ -226,7 +226,7 @@ $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($NoWarmup) { ' -NoWarmup' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
-if (-not (Test-Path $victory)) {
+if (-not (Test-Path -LiteralPath $victory)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
@@ -235,7 +235,7 @@ if (-not (Test-Path $victory)) {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
         else { cargo build --release --locked -p victory }
     } finally { Pop-Location }
-    if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; return }
+    if (-not (Test-Path -LiteralPath $victory)) { Write-Host "The build did not make $victory."; return }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).

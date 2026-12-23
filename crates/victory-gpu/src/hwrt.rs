@@ -1062,7 +1062,8 @@ static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
 // instances naming a structure we did not have, 20: BLAS let go for the budget,
 // 21: meshes left out of a structure (not decoded, of a kind we cannot build, not
-// in memory we follow, with an index past their vertices), empty ones aside
+// in memory we follow, with an index past their vertices); those without one whole
+// triangle or box are not counted
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -2381,6 +2382,7 @@ impl HwRtManager {
                         let (host_ib, icount, ifmt_eff, vcount_eff, ib_staged) =
                             if index_format == TITLE_MESHLET_IFMT {
                                 if index_buffer == 0 || index_count < 3 {
+                                    empty += 1;
                                     continue;
                                 }
                                 if !b.is_rehydrate {
@@ -2445,6 +2447,7 @@ impl HwRtManager {
                                             DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT
                                         )
                                     {
+                                        empty += usize::from(index_buffer == 0 || index_count < 3);
                                         continue;
                                     }
                                     let icount = (index_count / 3) * 3;
@@ -2569,6 +2572,7 @@ impl HwRtManager {
                                 } else {
                                     let vc = (vertex_count / 3) * 3;
                                     if vc < 3 {
+                                        empty += 1;
                                         continue;
                                     }
                                     (0, 0, DXGI_FORMAT_UNKNOWN, vc, false)
