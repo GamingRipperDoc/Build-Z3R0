@@ -63,8 +63,8 @@ param(
     # AMD FSR in place of the title's upscaling and of DLSS: FSR 4 on a Radeon it supports (RX 9000, 7000, 6000)
     # with a current driver, FSR 3.1 on other cards (the log names the one that runs). native: the scene at the
     # output's size, FSR as anti-aliasing; quality, balanced, performance: the scene smaller (2/3, 0.58, 1/2 of
-    # the output a side) and upscaled. Needs AMD's two files (Get-AMD-FSR.cmd in the repository's folder fetches
-    # them once). Other than off, it stands in for -Dlss.
+    # the output a side) and upscaled. Needs AMD's files (Get-AMD-FSR.cmd in the repository's folder fetches them
+    # once). Other than off, it stands in for -Dlss.
     [ValidateSet('off', 'native', 'quality', 'balanced', 'performance')][string]$Fsr = 'off',
     # The game is not started. Every shader in your copy is translated into the shader cache, and the pipelines
     # earlier runs wrote down are made, so that the driver's cache has them: what a run otherwise does while you
@@ -178,8 +178,9 @@ if ($Fsr -ne 'off') {
             else { Write-Host "No amd_fidelityfx_framegeneration_dx12.dll in ${ffx}: FSR without frame generation. Run Get-AMD-FSR.cmd again to fetch it." }
         }
     } else {
-        Write-Host "No AMD FSR files in ${ffx}: running without FSR. Get-AMD-FSR.cmd in the repository folder"
-        Write-Host "fetches them from AMD once (about 55 MB); VICTORY_FSR_DIR names another folder."
+        # (With -Dlss, DLSS takes over, and brings its own frame generation; the next block says when it cannot.)
+        Write-Host "No AMD FSR files in ${ffx}: running without FSR$(if ($Dlss -eq 'off') { ', with the title''s own upscaling and no frame generation' })."
+        Write-Host "Get-AMD-FSR.cmd in the repository folder fetches them from AMD once (about 87 MB); VICTORY_FSR_DIR names another folder."
         $Fsr = 'off'
     }
 }

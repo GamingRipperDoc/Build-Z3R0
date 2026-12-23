@@ -1,4 +1,4 @@
-# Fetches the three AMD files FSR upscaling and FSR frame generation need (about 85 MB) from AMD's own GitHub into
+# Fetches the three AMD files FSR upscaling and FSR frame generation need (about 87 MB) from AMD's own GitHub into
 # amd-sdk\FidelityFX\signedbin here (git-ignored), where scripts\play-foxhound.ps1 looks for them with -Fsr.
 # They are AMD's, under AMD's licence (saved beside them: read it); this repository does not carry them, so
 # each person gets them from AMD directly. Get-AMD-FSR.cmd in the repository's folder runs this.
@@ -39,7 +39,7 @@ function Test-SignedByAmd([string]$Path) {
     $signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'Advanced Micro Devices'
 }
 
-Write-Host "AMD FSR SDK $Tag (FSR upscaling and frame generation), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 85 MB):"
+Write-Host "AMD FSR SDK $Tag (FSR upscaling and frame generation), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 87 MB):"
 foreach ($dll in $dlls) {
     $to = Join-Path $bin $dll
     # (With -Tag given they are fetched again: the files there may be another release's.)
@@ -49,7 +49,7 @@ foreach ($dll in $dlls) {
         Remove-Item -LiteralPath $to -Force
         throw "$dll did not arrive with a valid signature of AMD's: removed again."
     }
-    Write-Host ("  {0}  {1:N1} MB" -f $dll, ((Get-Item -LiteralPath $to).Length / 1MB))
+    Write-Host ("  {0}  {1:N1} MB" -f $dll, ((Get-Item -LiteralPath $to).Length / 1e6))
 }
 $licence = Join-Path $ffx 'license.md'
 try { Get-File "$base/docs/license.md" $licence; Write-Host "  licence: $licence (AMD's: read it)" }

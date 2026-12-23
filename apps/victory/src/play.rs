@@ -157,7 +157,7 @@ pub(crate) struct Play {
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// AMD FSR in place of the title's upscaling and of DLSS (needs AMD's
-    /// two files, which `scripts\get-amd-fsr.ps1` fetches): FSR 4 on a
+    /// files; a start without them says how to fetch them): FSR 4 on a
     /// Radeon it supports, FSR 3.1 elsewhere. native: no upscaling.
     #[arg(long, default_value = "off", value_parser = FSR_MODES)]
     fsr: String,
@@ -360,6 +360,23 @@ fn settings_with(
     (s, series_s)
 }
 
+/// What to say when AMD FSR was asked for and its files are not there: what a
+/// start with the settings `s` runs in its place, and how to put the files where
+/// [`fsr_dir`] looks (`home`: the folder of settings; the script's own default,
+/// `amd-sdk` beside itself, is not one of its places).
+fn no_fsr(s: &BTreeMap<String, String>, home: &Path) -> String {
+    let instead = if s.get("VICTORY_DLSS").is_some_and(|v| v == "1") {
+        "DLSS runs in FSR's place"
+    } else {
+        "the title runs with its own upscaling and without frame generation"
+    };
+    format!(
+        "No AMD FSR files: {instead}. To fetch them (about 87 MB), in the repository's folder: \
+         .\\Get-AMD-FSR.cmd -To \"{}\" (VICTORY_FSR_DIR names another folder).",
+        home.join("amd-sdk").display()
+    )
+}
+
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
 pub(crate) fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
@@ -490,10 +507,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let amd = fsr_dir(&here);
     let wants_fsr =
         menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_FSR").map_or(o.fsr.as_str(), |(_, v)| v.as_str()) != "off";
-    if wants_fsr && amd.is_none() {
-        println!("No AMD FSR files: running without FSR (`scripts\\get-amd-fsr.ps1` fetches them; VICTORY_FSR_DIR names their folder).");
-    }
     let (mut s, series_s) = settings_with(o, &menu, streamline.as_deref(), amd.as_deref());
+    if wants_fsr && amd.is_none() {
+        println!("{}", no_fsr(&s, &home));
+    }
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -689,6 +706,23 @@ mod tests {
         // the menu's line goes over the option, both ways
         assert_eq!(start("off", "VICTORY_MENU_FSR=native\r\n", Some(amd)), ["1", "native", "", "native", "off"]);
         assert_eq!(start("quality", "VICTORY_MENU_FSR=off\r\n", Some(amd)), ["", "", "1", "off", "quality"]);
+    }
+
+    #[test]
+    fn missing_fsr_files_are_said_with_what_runs_instead() {
+        let mut o = options();
+        (o.fsr, o.framegen) = ("quality".to_owned(), Some(2));
+        let home = Path::new(r"C:\a home\victory");
+        let (own, _) = settings_with(&o, &[], None, None);
+        let said = no_fsr(&own, home);
+        assert!(said.contains("without frame generation"), "{said}");
+        // the folder the command names is the one `fsr_dir` looks in
+        assert!(said.contains(r#"Get-AMD-FSR.cmd -To "C:\a home\victory\amd-sdk""#), "{said}");
+        assert!(home.join(victory_hle::fsr::DEFAULT_DIR).starts_with(home.join("amd-sdk")));
+        // NVIDIA's files there: DLSS runs, with its frame generation
+        let (dlss, _) = settings_with(&o, &[], Some(Path::new(r"C:\nvidia")), None);
+        let said = no_fsr(&dlss, home);
+        assert!(said.contains("DLSS runs") && !said.contains("without frame generation"), "{said}");
     }
 
     #[test]
