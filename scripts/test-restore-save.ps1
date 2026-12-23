@@ -40,7 +40,7 @@ Put "$copy3\saves\s" 'three'; Put "$copy3\storage\t" 'three2'; New-Item -ItemTyp
 Check 'listing changes nothing' ((Is "$live\saves\s" 'new') -and (Is "$live\storage\t" 'new2'))
 
 # the second installation fails: both originals come back
-function global:Move-Item { param($LiteralPath, $Destination)
+function Move-Item { param($LiteralPath, $Destination)
     if ($Destination -like '*\0000ABCD\storage' -and $LiteralPath -like '*.partial*') { throw 'injected' }
     Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination }
 Refuses 'failure at the second installation' '*injected*' { & $Script -DataDir $data -From auto-000001-20260101-120000 }
@@ -83,24 +83,31 @@ Refuses 'R2: restore with a lock file there' "*Another restore*$lockPath*" { & $
 Check 'R2: the lock file is untouched' (Is $lockPath 'sentinel')
 Remove-Item -LiteralPath $lockPath
 
+# A game started between the first look and the lock (a made-up answer to the second look): refused, and the lock let go
+$looks = @{ N = 0 }
+function Get-Process { $looks.N++; if ($looks.N -gt 1) { 'victory' } }
+Refuses 'a game started before the lock was taken' '*The game was started*' { & $Script -DataDir $data -Title 0000ABCD -From auto-000003-20260101-120002 }
+Remove-Item function:Get-Process
+Check 'and no lock file is left' (-not (Test-Path -LiteralPath $lockPath))
+
 # R1: restore B starts while restore A is between moving the save aside and installing its copy
 $before = State $live
-$global:T = @{ Script = $Script; Data = $data; Out = "$Root\b-out.txt"; Err = "$Root\b-err.txt"; Done = $false; Code = $null }
-function global:Move-Item { param($LiteralPath, $Destination)
-    if (-not $global:T.Done -and $Destination -like '*\0000ABCD\saves' -and $LiteralPath -like '*.partial*') {
-        $global:T.Done = $true
-        $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$($global:T.Script)`" -DataDir `"$($global:T.Data)`" -Title 0000ABCD -From auto-000003-20260101-120002"
-        $p = Start-Process powershell -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $global:T.Out -RedirectStandardError $global:T.Err
+$T = @{ Script = $Script; Data = $data; Out = "$Root\b-out.txt"; Err = "$Root\b-err.txt"; Done = $false; Code = $null }
+function Move-Item { param($LiteralPath, $Destination)
+    if (-not $T.Done -and $Destination -like '*\0000ABCD\saves' -and $LiteralPath -like '*.partial*') {
+        $T.Done = $true
+        $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$($T.Script)`" -DataDir `"$($T.Data)`" -Title 0000ABCD -From auto-000003-20260101-120002"
+        $p = Start-Process powershell -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $T.Out -RedirectStandardError $T.Err
         $null = $p.Handle  # (keeps ExitCode readable)
-        if ($p.WaitForExit(60000)) { $global:T.Code = $p.ExitCode } else { $p.Kill(); $global:T.Code = 'timeout' }
+        if ($p.WaitForExit(60000)) { $T.Code = $p.ExitCode } else { $p.Kill(); $T.Code = 'timeout' }
     }
     Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination }
 $a = $null; try { & $Script -DataDir $data -Title 0000ABCD -From auto-000001-20260101-120000 | Out-Null; $a = 'finished' } catch { $a = "$_" }
 Remove-Item function:Move-Item
-$out = (Get-Content -LiteralPath $global:T.Out, $global:T.Err -Raw -ErrorAction SilentlyContinue) -join ' '
+$out = (Get-Content -LiteralPath $T.Out, $T.Err -Raw -ErrorAction SilentlyContinue) -join ' '
 $said = (($out -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 2) -join ' / ').Trim()
-Check "R1: the second restore ran ($($global:T.Done))" $global:T.Done
-Check "R1: the second restore refused, naming the lock (exit $($global:T.Code): $said)" ($global:T.Code -ne 0 -and $global:T.Code -ne 'timeout' -and $out -like '*Another restore*' -and ($out -replace '\s').Contains($lockPath -replace '\s'))   # (a window's width breaks the lines)
+Check "R1: the second restore ran ($($T.Done))" $T.Done
+Check "R1: the second restore refused, naming the lock (exit $($T.Code): $said)" ($T.Code -ne 0 -and $T.Code -ne 'timeout' -and $out -like '*Another restore*' -and ($out -replace '\s').Contains($lockPath -replace '\s'))   # (a window's width breaks the lines)
 Check "R1: the first restore finished ($a)" ($a -eq 'finished')
 Check 'R1: live is exactly the first copy' ((State $live) -eq (State $copy))
 Check 'R1: no saves\saves' (-not (Test-Path -LiteralPath "$live\saves\saves"))

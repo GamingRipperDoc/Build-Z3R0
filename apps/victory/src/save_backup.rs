@@ -29,6 +29,18 @@ enum Outcome {
     Copied(PathBuf),
 }
 
+/// Refuses a start while `scripts\restore-save.ps1` holds its lock: it is moving the save's folders. (The script
+/// looks for a running game once it has the lock, so one of the two always sees the other. A lock that nobody holds
+/// was left by a PC that lost its power, and is the script's to explain.)
+pub(crate) fn not_while_restoring(data_dir: &Path, title: u32) -> Result<()> {
+    let lock = data_dir.join(format!("{title:08X}")).join("restore-save.lock");
+    // ERROR_SHARING_VIOLATION
+    if std::fs::File::open(&lock).is_err_and(|e| e.raw_os_error() == Some(32)) {
+        anyhow::bail!("the save is being restored: start the game again when that is done ({} is held)", lock.display());
+    }
+    Ok(())
+}
+
 /// The step of a start. A failure is said and the start goes on.
 pub(crate) fn at_start(data_dir: &Path, title: u32) {
     let keep = std::env::var("VICTORY_SAVE_BACKUPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5);
@@ -269,6 +281,22 @@ mod tests {
             Outcome::Copied(p) => p,
             o => panic!("{o:?}"),
         }
+    }
+
+    #[test]
+    fn no_start_while_a_restore_holds_its_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("restoring");
+        let data = dir.join("data");
+        let start = || not_while_restoring(&data, 0xABCD);
+        assert!(start().is_ok(), "no lock");
+        let lock = data.join(ID).join("restore-save.lock");
+        // (As the script holds it: shared with nobody.)
+        let held = std::fs::File::options().write(true).create_new(true).share_mode(0).open(&lock).unwrap();
+        assert!(start().unwrap_err().to_string().contains("being restored"));
+        drop(held);
+        assert!(start().is_ok(), "a lock that nobody holds");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A fixed time, so a copy's whole name is known in advance.

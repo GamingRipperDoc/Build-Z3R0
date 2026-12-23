@@ -145,6 +145,8 @@ try {
     throw "Could not create the restore lock ${lockPath}: $($e.Message)"
 }
 try {
+    # (Again, now that a game started from here on sees the lock and does not go on.)
+    if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game was started: close it first.' }
     if (Test-Inside $set $live) { throw "$set is inside the save's folder." }
     foreach ($r in $roots) { Assert-NoLinkInside (Join-Path $source $r); Assert-NoLinkInside (Join-Path $live $r) }
 

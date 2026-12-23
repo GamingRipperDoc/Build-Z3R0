@@ -253,6 +253,7 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    crate::save_backup::not_while_restoring(&cfg.data_dir, title.id)?;
     if execute {
         crate::save_backup::at_start(&cfg.data_dir, title.id);
     }
