@@ -232,9 +232,10 @@ struct Memory {
     /// again in it); the page last asked for got no place for want of room.
     full: bool,
     turned: bool,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Per host view heap (by address): the heap the run was taken in
+    /// (`HostHeap::id`: one made where another was let go has its address),
+    /// the first slot of its run, and how many copies have their view there.
+    heaps: HashMap<usize, (u64, u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -1272,6 +1273,28 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// `heap`'s run of slots for the copies' views (held for its life: not given
+/// back with a list's slots), and how many copies have theirs there. A heap
+/// made where one was let go is another (`HostHeap::id`): it takes a run of
+/// its own, its views all written again.
+fn run(heaps: &mut HashMap<usize, (u64, u32, u32)>, heap: &HostHeap) -> Option<(u32, u32)> {
+    let key = std::ptr::from_ref(heap) as usize;
+    if let Some(&(id, base, made)) = heaps.get(&key)
+        && id == heap.id()
+    {
+        return Some((base, made));
+    }
+    // (A run of one let go went with its heap.)
+    heaps.remove(&key);
+    let base = heap.dynamic(COPIES + 1)?;
+    // Every slot of the run: a number shows no view of another kind.
+    for n in 0..=COPIES {
+        heap.null_raw_uav_at(base + n);
+    }
+    heaps.insert(key, (heap.id(), base, 0));
+    Some((base, 0))
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1410,24 +1433,15 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
-        }
-    };
+    let (base, made) = run(&mut m.heaps, heap)?;
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    m.heaps.insert(
+        std::ptr::from_ref(heap) as usize,
+        (heap.id(), base, m.copies.len() as u32),
+    );
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1715,5 +1729,28 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn a_view_heap_made_where_one_was_let_go_takes_a_run_of_its_own() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let at = std::ptr::from_ref(&heap) as usize;
+        let mut heaps = HashMap::new();
+        let (base, made) = run(&mut heaps, &heap).unwrap();
+        assert_eq!(made, 0);
+        // Views of three copies written: the same heap keeps its run, takes no other.
+        heaps.insert(at, (heap.id(), base, 3));
+        assert_eq!(run(&mut heaps, &heap), Some((base, 3)));
+        assert_eq!(heap.dynamic(1), Some(base + COPIES + 1));
+        // The run of a heap that was at this address before (let go, this one made there).
+        heaps.insert(at, (heap.id().wrapping_add(1), base, 3));
+        let (again, made) = run(&mut heaps, &heap).unwrap();
+        assert_eq!(made, 0);
+        assert_ne!(again, base);
+        // Taken in this heap: the next slot it gives is past the whole run.
+        assert_eq!(heap.dynamic(1), Some(again + COPIES + 1));
+        assert_eq!(heaps.get(&at), Some(&(heap.id(), again, 0)));
     }
 }
