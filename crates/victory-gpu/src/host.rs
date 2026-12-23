@@ -4857,7 +4857,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
-mod card_lost;
+pub(crate) mod card_lost;
 mod card_steps;
 // Used by the diagnostics build only.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]

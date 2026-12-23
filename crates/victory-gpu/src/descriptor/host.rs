@@ -1788,8 +1788,10 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub(crate) fn device_removed() -> Option<String> {
     let host = host()?;
     // SAFETY: a plain query.
-    let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
+    let reason = unsafe { host.device.GetDeviceRemovedReason() }.err()?;
+    // (Before its words are asked for: the report's deadline is running then.)
+    crate::host::card_lost::report();
+    Some(reason.to_string())
 }
 
 /// Writes of title view-heap slots with a placed texture view and with a

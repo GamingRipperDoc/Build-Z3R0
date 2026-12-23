@@ -95,7 +95,7 @@ if (-not $Title) {
 $set = Join-Path $sets $Title
 $live = Join-Path $DataDir $Title
 
-if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game is running: close it first.' }
+if (Get-Process victory* -ErrorAction SilentlyContinue) { throw 'The game is running: close it first.' }
 $source = if ([IO.Path]::IsPathRooted($From)) { $From } else { Join-Path $set $From }
 $source = [IO.Path]::GetFullPath($source).TrimEnd('\')
 # A copy named by its full path, as the start's log names it: in its real folder, as the rest.
@@ -146,7 +146,7 @@ try {
 }
 try {
     # (Again, now that a game started from here on sees the lock and does not go on.)
-    if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'The game was started: close it first.' }
+    if (Get-Process victory* -ErrorAction SilentlyContinue) { throw 'The game was started: close it first.' }
     if (Test-Inside $set $live) { throw "$set is inside the save's folder." }
     foreach ($r in $roots) { Assert-NoLinkInside (Join-Path $source $r); Assert-NoLinkInside (Join-Path $live $r) }
 

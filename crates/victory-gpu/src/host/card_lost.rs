@@ -55,8 +55,15 @@ enum Cause<'a> {
 
 /// Writes the report, once, for a host device that is gone. Called only by who has just found it gone, before
 /// anything that may stall; takes no lock of the layer's, and a second thread that fails meanwhile waits for it.
-pub(super) fn report() {
-    report_failure(format_args!("the host device was removed"));
+pub(crate) fn report() {
+    // (Asked again also without a deadline: it has only just answered.)
+    write_once(|_| removed().map_or(Cause::Failure(format_args!("the host device was removed")), Cause::Lost));
+}
+
+/// Why the host device is gone, if it is. Never makes the host: a failure before it was made is no card loss.
+fn removed() -> Option<windows::core::Error> {
+    // SAFETY: a plain query.
+    super::host_made().and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
 }
 
 /// Writes the report, once, for a host failure that ends the run (`fail`, with its words): a card loss if the
@@ -66,16 +73,8 @@ pub(super) fn report_failure(what: std::fmt::Arguments) {
     if std::env::var_os("VICTORY_CARD_REPORT").is_none() {
         return;
     }
-    // (Never makes the host: a failure before it was made is no card loss. The driver may stall on the question, so
-    // it is asked only once the deadline runs.)
-    write_once(|deadline| {
-        // SAFETY: a plain query.
-        let removed = |host: &super::Host| unsafe { host.device.GetDeviceRemovedReason() }.err();
-        match deadline.then(super::host_made).flatten().and_then(removed) {
-            Some(removed) => Cause::Lost(removed),
-            None => Cause::Failure(what),
-        }
-    });
+    // (The driver may stall on the question, so it is asked only once the deadline runs.)
+    write_once(|deadline| deadline.then(removed).flatten().map_or(Cause::Failure(what), Cause::Lost));
 }
 
 /// The report, by whichever thread comes first; the others wait for it. `cause` is asked for once the first lines
@@ -112,7 +111,6 @@ fn write_once<'a>(cause: impl FnOnce(bool) -> Cause<'a>) {
         } else {
             "off"
         };
-        let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
         // The time and the mode are on disk before the switches are gathered (memory may have run out) and before
         // anything else is asked: with them alone the script starts the game again. A new file only: nothing already
         // there is written over.
@@ -122,6 +120,7 @@ fn write_once<'a>(cause: impl FnOnce(bool) -> Cause<'a>) {
             .open(&path)
             .and_then(|mut file| {
                 file.write_all(head(at, &time, mode).as_bytes())?;
+                let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
                 file.write_all(settings(&switches(vars), super::submitting_phase()).as_bytes())?;
                 file.write_all(ended(cause(deadline), deadline).as_bytes()).map(|()| file)
             });

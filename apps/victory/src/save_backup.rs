@@ -34,11 +34,12 @@ enum Outcome {
 /// was left by a PC that lost its power, and is the script's to explain.)
 pub(crate) fn not_while_restoring(data_dir: &Path, title: u32) -> Result<()> {
     let lock = data_dir.join(format!("{title:08X}")).join("restore-save.lock");
-    // ERROR_SHARING_VIOLATION
-    if std::fs::File::open(&lock).is_err_and(|e| e.raw_os_error() == Some(32)) {
-        anyhow::bail!("the save is being restored: start the game again when that is done ({} is held)", lock.display());
+    match std::fs::File::open(&lock) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("the save is being restored: start the game again when that is done ({})", lock.display()))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The step of a start. A failure is said and the start goes on.
