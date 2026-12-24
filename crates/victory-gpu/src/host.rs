@@ -4191,7 +4191,8 @@ pub(crate) mod slot_stats {
     /// Tables the list had already; then, each as tables and slots: made
     /// though the list had a longer copy of the same table with the same
     /// records; made longer than a copy the list had (the shorter one's
-    /// slots); made though another list made the same this frame.
+    /// slots); made though another list, or this one before a cut, made the
+    /// same this frame.
     static CACHE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
     /// Given back: slots, lists, slots times the milliseconds held, the
     /// longest held in milliseconds.
@@ -4284,7 +4285,7 @@ pub(crate) mod slot_stats {
             "dynamic descriptor slots taken per frame: {:.0} in {:.0} tables ({:.0} for draws, {:.0} for dispatches) and {:.0} \
              for root views; tables/slots by size 1, 2-8, 9-16, 17-32, 33-64, 65-128, 129 and more: {}; the list had the \
              table already {:.0} times; made though the list had a longer copy with the same records {:.0} ({:.0} slots); \
-             made longer than a copy the list had {:.0} ({:.0} slots of the shorter); made though another list made the \
+             made longer than a copy the list had {:.0} ({:.0} slots of the shorter); made though another list, or this one before a cut, made the \
              same this frame {:.0} ({:.0} slots); given back {:.0} by {:.0} lists, held {:.0} ms on average and {} ms at \
              most; the most held at once by lists not taken for sending yet {}, being prepared {}, sent to the card {}; \
              held when a draw found none (the average of {} such moments): {}, {}, {}",

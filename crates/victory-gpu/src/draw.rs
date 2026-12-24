@@ -630,8 +630,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n, how);
         }
         self.slots_back();
-        self.fresh_tables.clear();
-        self.fresh_longest.clear();
+        self.forget_tables();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1924,15 +1923,29 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
-    /// `list` is a new host list that continues the title's list (it was
-    /// cut at a wait for a memory value, `crate::list::cut`): a new host
-    /// list has nothing set, so what the title set so far is set again.
+    /// `list` continues the title's list, which was cut at a wait for a
+    /// memory value (`crate::list::cut`). Tables made in the part before are
+    /// made again for a draw or dispatch of this one: their constants were
+    /// read when that part was submitted, before the wait, into memory that
+    /// goes back when that part has run, which is before this one does. The
+    /// dynamic slots stay taken: the parts before the cut have not run yet.
+    /// They go with the last part and are given back when that has run.
+    pub(crate) fn cut(&mut self, list: &HostList) {
+        self.forget_tables();
+        self.replay(list);
+    }
+
+    fn forget_tables(&mut self) {
+        self.fresh_tables.clear();
+        self.fresh_longest.clear();
+    }
+
+    /// `list` has nothing set any more (it is a new host list, [`State::cut`],
+    /// or work of ours ran on it): what the title set so far is set again.
     /// The pipeline, the root signatures and the heaps are set by the next
     /// draw or dispatch (`bind`, which is told here that the host list has
     /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the tables made in
-    /// them stay: the parts before the cut have not run yet, and they are
-    /// given back when the title's list is reset.
+    /// draw anyway.
     /// shortcut: the render target views are made again from the handles'
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
@@ -5470,7 +5483,8 @@ impl State {
             }
         }
         // One entry a key, the frame in its low byte: the same list finds its
-        // own copies in `fresh_tables`, so a key met again is another list's.
+        // own copies in `fresh_tables`, so a key met again is another list's
+        // (or this one's from before a cut, [`State::cut`]).
         static SEEN: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
         let mixed = (hash ^ table.rotate_left(29) ^ u64::from(n).rotate_left(51)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let tag = mixed & !0xff | crate::frame::current() & 0xff;
@@ -6774,6 +6788,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{descriptor_heap_bindings, staging_budget_per_frame};
+
+    /// The part after a cut makes its tables itself (their constants are the
+    /// earlier part's, gone when that has run) and still holds the slots of
+    /// those before; work of ours on the same host list changes neither.
+    #[cfg(windows)]
+    #[test]
+    fn a_cut_forgets_the_tables_and_keeps_their_slots() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let mut state = super::State::default();
+        let table = super::FreshTable { first: 7, epoch: 0, ready: Vec::new(), told: [0; 3] };
+        state.fresh_tables.insert((0x1000, 4, 1), table);
+        state.fresh_longest.insert(0x1000, (4, 7, 1));
+        state.dynamic.push((usize::MAX, u64::MAX, 7, 4));
+        state.replay(&list);
+        assert_eq!((state.fresh_tables.len(), state.fresh_longest.len()), (1, 1));
+        state.cut(&list);
+        assert_eq!((state.fresh_tables.len(), state.fresh_longest.len()), (0, 0));
+        assert_eq!(state.dynamic.len(), 1);
+        list.close();
+    }
 
     #[test]
     fn descriptor_bindings_omit_empty_slots_and_preserve_heap_order() {
