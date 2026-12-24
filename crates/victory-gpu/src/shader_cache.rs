@@ -13,7 +13,7 @@
 //! cached before them are still served.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
@@ -200,6 +200,8 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
+    /// What it translated last, for when the entry can't be written.
+    made: Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -213,7 +215,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        let entry = encode(&shader);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(entry)
     }
 }
 
@@ -227,11 +231,22 @@ fn cached(
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
+        made: Mutex::new(None),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                // Translated, but not kept (a full disk): it draws all the same.
+                let Some(shader) = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    return Err(format!("{e:#}"));
+                };
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| tracing::warn!(error = format!("{e:#}"), "translated shaders can't be kept on disk"));
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+        };
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
@@ -574,6 +589,18 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+
+        // A translation that can't be written is given all the same (here:
+        // files stand where the folders would be made).
+        for first in 0..=255u8 {
+            let folder = dir.path().join(format!("{first:02x}"));
+            if !folder.exists() {
+                std::fs::write(folder, b"").unwrap();
+            }
+        }
+        for one in 0..8u8 {
+            assert_eq!(cached(&cache, &build, &[one], translate), Ok(shader()));
+        }
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
