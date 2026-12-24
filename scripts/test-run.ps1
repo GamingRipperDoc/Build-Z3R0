@@ -249,9 +249,9 @@ if ($gone) {
     Write-Done $gone; return
 }
 # The run's own log: play-foxhound.ps1 prints "Log: <path>" before it starts the title (kept for the batch's
-# watchdog in <Name>.logpath).
+# watchdog in <Name>.logpath). (No mods but those in -Switches: not one saved in victory-settings.txt.)
 $log = ''
-& $play -Exe $exe -Build $Build -Profile $Profile -Res 1440 -Dlss off -Fps 1000 -More $more -NoWarmup *>&1 | ForEach-Object {
+& $play -Exe $exe -Build $Build -Profile $Profile -Res 1440 -Dlss off -Fps 1000 -More $more -Mods '' -NoWarmup *>&1 | ForEach-Object {
     if (-not $log -and "$_" -match '^Log: (.+)$') { $log = $Matches[1].Trim(); $log | Set-Content -LiteralPath $logPath }
 }
 $code = $LASTEXITCODE

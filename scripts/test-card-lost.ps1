@@ -164,7 +164,7 @@ foreach ($f in 'loader', 'upscaler', 'framegeneration') { '' | Set-Content -Lite
 $keep = $env:LOCALAPPDATA
 # (UTF-8, as the stand-in writes it: Windows PowerShell would read it as ANSI.)
 function Read-Record([string]$file) { Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction SilentlyContinue }
-function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [switch]$Failure, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt', [string]$exe = $title) {
+function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]$earlier = 0, [switch]$Marker, [switch]$Warm, [switch]$Failure, [string]$saved = 'VICTORY_KEYS_FILE=keys.txt', [string]$exe = $title, [hashtable]$options = @{}) {
     $env:LOCALAPPDATA = Join-Path $root "local-$name"   # logs and reports stay in the temporary folder
     $env:STANDIN_RECORD = Join-Path $root "$name.record"; $env:STANDIN_BOXES = Join-Path $root "$name.boxes"
     $env:STANDIN_TEXTS = Join-Path $root "$name.texts"
@@ -176,7 +176,7 @@ function Start-Tree([string]$name, [hashtable]$more, [string]$say = '-1', [long]
     if ($earlier) { "at=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $earlier)`r`nmode=game-rt" | Set-Content (Join-Path $cards 'card-lost-old.txt') }
     if ($Marker) { 'x' | Set-Content (Join-Path $cards 'next-start-without-rt.txt') }
     $saved | Set-Content -LiteralPath (Join-Path $tree 'victory-settings.txt')
-    $out = & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $exe -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) *>&1 | Out-String
+    $out = & (Join-Path $tree 'scripts\play-foxhound.ps1') -Exe $exe -Profile series-x-rt -Dlss off -Fsr quality -FrameGen -More $more -NoWarmup:(-not $Warm) @options *>&1 | Out-String
     @{ starts = @(Read-Record $env:STANDIN_RECORD); warms = @(Read-Record "$env:STANDIN_RECORD.warm"); boxes = @(Get-Content $env:STANDIN_BOXES -ErrorAction SilentlyContinue) -join ','
        marker = Test-Path (Join-Path $cards 'next-start-without-rt.txt'); out = $out
        markerText = Get-Content -LiteralPath (Join-Path $cards 'next-start-without-rt.txt') -ErrorAction SilentlyContinue
@@ -255,6 +255,29 @@ try {
     Check 'relative title: the warm-up' @($r.warms | Where-Object { $_.Contains("|TITLE=$root|") }).Count 2
     Check "relative title: the menu's restart" @($r.starts | Where-Object { $_.Contains("|VICTORY_MENU_ARGS=-Exe '$($there -replace "'", "''")' ") }).Count 2
     Check 'relative title: play.ps1' (& $named (Read-Record (Join-Path $root 'play.record'))) 1
+
+    # Mods: the folders there are, in the order asked for, and once more through the line the F1 menu's restart has
+    # PowerShell run (menu.rs restart). The names and the title's path hold what PowerShell would read in such a line.
+    $odd = "it's $([char]0x2019)x$([char]0x2018) `$HOME; (2) & y"
+    $modsDir = Join-Path $root 'local-mods\victory\mods'
+    foreach ($d in "$modsDir\$odd", "$modsDir\plain", "$modsDir\off", "$root\elsewhere") { New-Item -ItemType Directory -Force $d | Out-Null }
+    New-Item -ItemType Junction -Path "$modsDir\linked" -Target "$root\elsewhere" | Out-Null
+    try {
+        $exe = Join-Path $root "$odd.exe"; '' | Set-Content -LiteralPath $exe
+        $want = "|VICTORY_MODS=$modsDir\plain|$modsDir\$odd|"
+        $r = Start-Tree 'mods' $unattended -exe $exe -options @{ Mods = "plain|gone|linked|..|$odd" }
+        Check 'mods: started with those there' ($r.starts.Count -eq 1 -and $r.starts[0].Contains($want)) $true
+        Check 'mods: said which are not' "$($r.out -like "*The mod 'gone' is not in*") $($r.out -like "*The mod 'linked' is not in*") $($r.out -like "*The mod '..' is not in*") $($r.out -like "*'plain' is not*")" 'True True True False'
+        $line = if ("$($r.starts)" -match '\|VICTORY_MENU_ARGS=(-Exe .*? -Mods .*?)\|VICTORY_MENU_\w+=') { $Matches[1] }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$($tree -replace "'", "''")\scripts\play-foxhound.ps1' $line" | Out-Null
+        $again = @(Read-Record $env:STANDIN_RECORD)
+        Check 'mods: the restart has them, and the title' ($again.Count -eq 2 -and $again[1].Contains($want) -and $again[1].Contains("|TITLE=$exe|")) $true
+    } finally { [IO.Directory]::Delete("$modsDir\linked") }   # (the link alone)
+    $r = Start-Tree 'mods-none' $unattended -saved 'VICTORY_MODS=C:\x' -options @{ Mods = '' }
+    Check 'mods: none asked for goes over a saved line' ($r.starts[0] -match '\|VICTORY_MODS=') $false
+    Check 'mods: none, also after a restart' ($r.starts[0] -match "\|VICTORY_MENU_ARGS=[^|]* -Mods ''\|") $true
+    $r = Start-Tree 'mods-saved' $unattended -saved 'VICTORY_MODS=C:\x'
+    Check 'mods: not asked about, a saved line stays' ($r.starts[0] -match '\|VICTORY_MODS=C:\\x\|' -and $r.starts[0] -notmatch ' -Mods ') $true
 
     $r = Start-Tree 'empty' @{ VICTORY_KEYS = '' }
     Check 'empty key schedule: no report asked for' ($r.starts[0] -match 'VICTORY_CARD_REPORT') $false

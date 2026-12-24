@@ -266,6 +266,11 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
+    // `VICTORY_MODS=<folder>|<folder>`: the player's mods (README, "Mods").
+    if let Some(mods) = std::env::var_os("VICTORY_MODS").filter(|v| !v.is_empty()) {
+        let folders: Vec<_> = mods.to_string_lossy().split('|').filter(|f| !f.is_empty()).map(Into::into).collect();
+        victory_hle::modules::files::use_mods(&folders);
+    }
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });

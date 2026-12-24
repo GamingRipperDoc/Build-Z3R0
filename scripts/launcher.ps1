@@ -9,8 +9,9 @@
 #   scripts\launcher.ps1                  the window
 #   scripts\launcher.ps1 -Check           what it found, as text, and no window (for a bug report; no paths in it)
 #   scripts\launcher.ps1 -Picture x.png   the window drawn into a picture and closed (a test aid); -Page settings
-#                                         draws the Settings page, -Page notes the update's notes (with -Offer,
-#                                         a line as Install-BuildZ3R0.cmd check prints it, standing in for the check)
+#                                         draws the Settings page, -Page mods the Mods page, -Page notes the
+#                                         update's notes (with -Offer, a line as Install-BuildZ3R0.cmd check prints
+#                                         it, standing in for the check)
 #
 # In an install made by Install-BuildZ3R0.cmd (README, "Install") nothing is built: it shows the version, and at
 # each start it asks the installer, in the background, whether a newer one is out.
@@ -20,7 +21,7 @@
 param(
     [switch]$Check,
     [string]$Picture,
-    [ValidateSet('main', 'settings', 'notes')][string]$Page = 'main',
+    [ValidateSet('main', 'settings', 'mods', 'notes')][string]$Page = 'main',
     [string]$Offer,
     # Used by the window itself: the work one of its buttons starts, in a console window of its own.
     [string]$Job
@@ -454,6 +455,8 @@ function Get-PlayOptions($c, [string]$gameDir, [bool]$precache) {
     # Frames shown for each one drawn: 0 is off. AMD's makes 2; more than 2 is DLSS on an RTX 50.
     if ([int]$c.frameGen -ge 2 -and $c.upscaling -ne 'own') { $o.FrameGen = $true; $o.FrameGenX = [int]$c.frameGen }
     if ($c.unifiedMemory) { $o.UnifiedMemory = $true }
+    # (Also when none is on: a line for mods in victory-settings.txt then takes no effect.)
+    $o.Mods = @($c.mods) -join '|'
     if ($precache) { $o.Precache = $true }
     $o
 }
@@ -507,6 +510,11 @@ function Clear-MenuChoices {
     else { Remove-Item -LiteralPath $menuFile -Force }
 }
 
+# The mods there are: the folders in %LOCALAPPDATA%\victory\mods, by name (README, "Mods"). A linked folder is not
+# one, as for scripts\play-foxhound.ps1.
+$modsDir = Join-Path $stateDir 'mods'
+function Get-Mods { @(Get-ChildItem -LiteralPath $modsDir -Directory -ErrorAction SilentlyContinue | Where-Object { -not $_.LinkType } | Sort-Object Name) }
+
 $system = Get-System
 $cards = @(Get-Cards)
 $card = if ($cards.Count) { $cards[0] } else { $null }
@@ -515,7 +523,7 @@ $card = if ($cards.Count) { $cards[0] } else { $null }
 $state = $null
 if (Test-Path -LiteralPath $stateFile) { try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { } }
 $choice = @{
-    console = 'series-x'; rayTracing = $false; res = '1440'; fps = 1000; frameGen = 0; unifiedMemory = $false
+    console = 'series-x'; rayTracing = $false; res = '1440'; fps = 1000; frameGen = 0; unifiedMemory = $false; mods = @()
     upscaling = if ($card -and $card.Maker -eq 'NVIDIA') { 'dlss-quality' } elseif ($card -and $card.Maker -eq 'AMD') { 'fsr-quality' } else { 'own' }
 }
 $gameDir = $null
@@ -534,6 +542,7 @@ if (-not $state) {
 $choice.frameGen = if ($choice.frameGen -is [bool]) { if ($choice.frameGen) { 2 } else { 0 } } else { [int]$choice.frameGen }
 $menuRead = Get-MenuTime
 Add-MenuChoices $choice
+$modsOn = @($choice.mods | ForEach-Object { "$_" })   # (names; one whose folder is gone is kept, and left out of a start)
 
 if ($Check) {
     $free = Get-FreeMemory
@@ -550,6 +559,8 @@ if ($Check) {
     "NVIDIA files   : $($needs.dlss.state): $($needs.dlss.text)"
     "Shader cache   : $($needs.cache.state): $($needs.cache.text) Pipeline list: $(if ($needs.cache.book) { 'there' } else { 'none yet' })."
     "Choices        : $(Get-ChoiceWord $choice), frame rate $($choice.fps)"
+    $mods = @(Get-Mods)
+    "Mods           : $(@($mods | Where-Object { $modsOn -contains $_.Name }).Count) on, $($mods.Count) there"
     $saved = Get-MenuSaved
     # (Names only: a switch's value can be a path.)
     "F1 menu saved  : $(if ($saved.Count) { @($saved.Keys) -join ', ' } else { 'nothing' })"
@@ -765,6 +776,7 @@ function Get-Picked($combo) { $combo.Tag[$combo.SelectedIndex] }
 function Add-Tick($parent, [string]$text, [bool]$on) {
     $t = New-Object VictoryLauncher.DarkTick
     $t.Text = $text; $t.Checked = $on
+    $t.UseMnemonic = $false; $t.AccessibleName = $text   # (a mod called map&HUD: no shortcut, and read out whole)
     $parent.Controls.Add($t); $t
 }
 # How high a label is when its text has $w to wrap in, and how wide it is on one line.
@@ -845,6 +857,10 @@ $fpsPairs = @(@('1000', 'No limit'), @('30', '30 (the title''s own)'), @('60', '
 if ("$($choice.fps)" -notin '1000', '30', '60', '120') { $fpsPairs += , @("$($choice.fps)", "$($choice.fps)") }
 $fps = Add-Choice $howCard 'Frame rate' $fpsPairs "$($choice.fps)"
 $unified = Add-Tick $howCard 'Unified memory (new)' ([bool]$choice.unifiedMemory)
+$modsLabel = Add-Label $howCard 'Mods'
+$modsText = Add-Label $howCard ''
+$modsText.AutoEllipsis = $true
+$modsButton = Add-Button $howCard 'Choose...' 'Choose mods'
 # (In the place of a drop-down that decides nothing now: what will happen, and why. The choice in it is kept.)
 $resOff = Add-Label $howCard 'Only for Series X' $font $quiet
 $frameGenOff = Add-Label $howCard '' $font $quiet
@@ -856,6 +872,7 @@ $tips.SetToolTip($up, "AMD FSR runs on any card (FSR 4 on a Radeon RX 9000, 7000
 $tips.SetToolTip($frameGen, "Shows generated frames between the drawn ones. Needs AMD FSR or NVIDIA DLSS as the upscaling.`r`nAMD's shows 2 for 1 whatever is picked; more than 2 is DLSS on an RTX 50.")
 $tips.SetToolTip($rayTracing, "The title's own ray tracing: light indoors as it should be, much slower outdoors (README).")
 $tips.SetToolTip($unified, "The title's graphics heap is read by the card in place, not copied.`r`nFaster on the PC this was tested on (32 ms a frame for 39); tested for minutes, not hours.")
+$tips.SetToolTip($modsButton, 'Mods stand in for files of your copy while you play; your copy is not changed.')
 $tips.SetToolTip($forget, 'Deletes victory-settings.txt, where the F1 menu saved them.')
 
 # This PC
@@ -919,6 +936,9 @@ function Set-Cards([double]$w) {
     Set-At $speedPart 16 $y ($right - 32) 17; $y += 22
     foreach ($r in @($upLabel, $up, $null), @($frameGenLabel, $frameGen, $frameGenOff), @($fpsLabel, $fps, $null)) { Set-Row $r $y $field; $y += 34 }
     Set-At $unified 140 $y $field 24; $y += 34
+    Set-At $modsLabel 16 ($y + 5) 122 19
+    Set-At $modsText 140 ($y + 5) ($field - 96) 19
+    Set-At $modsButton ($right - 104) $y 88 28; $y += 38
     $room = $right - 32 - $(if ($forget.Tag) { 104 } else { 0 })
     $h = [math]::Min((Get-High $menuNote $room), 50)
     Set-At $menuNote 16 $y $room $h
@@ -1004,6 +1024,7 @@ function Get-Choices {
     @{
         console = Get-Picked $console; res = Get-Picked $res; upscaling = Get-Picked $up; fps = [int](Get-Picked $fps)
         frameGen = [int](Get-Picked $frameGen); rayTracing = $rayTracing.Checked; unifiedMemory = $unified.Checked
+        mods = @($script:modsOn)
     }
 }
 
@@ -1072,9 +1093,15 @@ function Update-Window {
     $res.Visible = $c.console -eq 'series-x'; $resOff.Visible = $c.console -ne 'series-x'
     $frameGen.Visible = -not $effect.off; $frameGenOff.Visible = [bool]$effect.off
     $frameGenOff.Text = $effect.off
+    $mods = @(Get-Mods); $on = @($mods | Where-Object { $script:modsOn -contains $_.Name } | ForEach-Object { $_.Name })
+    $modsText.Text = if ($on.Count -gt 1) { "$($on.Count) on" } elseif ($on.Count) { $on[0] } elseif ($mods.Count) { "None on ($($mods.Count) there)" } else { 'None' }
+    $modsText.ForeColor = if ($on.Count) { $ink } else { $quiet }
+    $tips.SetToolTip($modsText, $(if ($on.Count) { $on -join "`r`n" } else { $modsText.Text }))
+    $modsButton.Enabled = -not $busy
     # The menu's switches this window has no control for stay in its file and are named here.
     $saved = Get-MenuSaved
-    $others = @($saved.Keys | Where-Object { $menuOurs -notcontains $_ } | ForEach-Object { "$($_ -replace '^VICTORY_', '')=$($saved[$_])" })
+    # (Mods set there by hand stay there too, for a start without this window: -Mods goes over them.)
+    $others = @($saved.Keys | Where-Object { $menuOurs -notcontains $_ -and $_ -ne 'VICTORY_MODS' } | ForEach-Object { "$($_ -replace '^VICTORY_', '')=$($saved[$_])" })
     $menuNote.Text = if ($others.Count) { "Also saved by the in-game F1 menu: $($others -join ', ')" } else { 'The in-game F1 menu (F1 while playing) changes these too; this window opens with what it saved.' }
     $tips.SetToolTip($menuNote, $menuNote.Text)
     Show-If $forget ([bool]$others.Count)
@@ -1332,6 +1359,142 @@ function Show-Settings([string]$picture) {
     if ($go) { Start-Work 'auto' 'Auto settings' $null }
 }
 
+# --- The Mods page ----------------------------------------------------------------------------------------------
+# A tick for each mod folder. The mods that are on go to the start in the order of their names, and the last one that
+# has a file is the one whose file the title gets.
+$modsPage = $null   # the open page: its list, what it says without mods, and its rows
+
+# What a mod holds, looked at as the program does (crates\victory-hle\src\modules\files.rs): all its files by their
+# path in it, but for links and its about.txt; that one's first line; how many of the files your copy has too.
+function Read-Mod($dir) {
+    # (A set: in a hashtable a file called Count or Keys would hide those.)
+    $m = @{ name = $dir.Name; files = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase); size = 0; about = ''; known = 0 }
+    $todo = New-Object Collections.Stack
+    $todo.Push($dir.FullName)
+    while ($todo.Count) {
+        foreach ($i in Get-ChildItem -LiteralPath $todo.Pop() -Force -ErrorAction SilentlyContinue) {
+            # (LinkType opens the file: asked only where there can be a link.)
+            if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $i.LinkType -in 'Junction', 'SymbolicLink') { continue }
+            if ($i.PSIsContainer) { $todo.Push($i.FullName); continue }
+            $path = $i.FullName.Substring($dir.FullName.Length + 1)
+            if ($path -eq 'about.txt') {
+                try {
+                    $r = New-Object IO.StreamReader $i.FullName
+                    try { $b = New-Object char[] 200; $n = $r.ReadBlock($b, 0, 200) } finally { $r.Dispose() }
+                    $m.about = ((New-Object string $b, 0, $n) -split '[\r\n]')[0].Trim()
+                } catch { }
+                continue
+            }
+            [void]$m.files.Add($path); $m.size += $i.Length
+            if ($script:gameDir -and [IO.File]::Exists([IO.Path]::Combine($script:gameDir, $path))) { $m.known++ }
+        }
+    }
+    $m
+}
+function Format-Size([double]$n) { if ($n -ge 1GB) { '{0:n1} GB' -f ($n / 1GB) } elseif ($n -ge 1MB) { '{0:n1} MB' -f ($n / 1MB) } else { '{0:n0} KB' -f [math]::Ceiling($n / 1KB) } }
+
+# The rows, from the folders there are now; $on: the names ticked. Says how high they came out.
+function Read-ModsPage($on) {
+    $p = $script:modsPage
+    foreach ($c in @($p.panel.Controls)) { if ($c -ne $p.empty) { $p.panel.Controls.Remove($c); $c.Dispose() } }
+    $p.rows = @(foreach ($d in Get-Mods) {
+        $m = Read-Mod $d
+        $m.tick = Add-Tick $p.panel $m.name ($on -contains $m.name)
+        $n = $m.files.Count
+        $holds = if ($n) { "$n $(if ($n -eq 1) { 'file' } else { 'files' }), $(Format-Size $m.size)" } else { 'No files' }
+        $m.say = Add-Label $p.panel "$holds$(if ($m.about) { " - $($m.about)" })" $small $quiet
+        $m.note = Add-Label $p.panel '' $small $amber
+        $m.tick.Add_CheckedChanged({ [void](Set-ModsPage) })
+        $m
+    })
+    Show-If $p.empty (-not $p.rows.Count)
+    Set-ModsPage
+}
+
+# Whose file the title gets, for every file of the mods that are on: the last one's.
+function Get-Winners([object[]]$on) {
+    $last = @{}
+    foreach ($m in $on) { foreach ($f in $m.files) { $last[$f] = $m.name } }
+    $last
+}
+
+# What to know about each mod with the ticks as they are, and every row in its place.
+function Set-ModsPage {
+    $p = $script:modsPage
+    $on = @($p.rows | Where-Object { $_.tick.Checked })
+    $last = Get-Winners $on
+    $p.panel.SuspendLayout()
+    $at = $p.panel.AutoScrollPosition.Y / $scale   # (places count from what is in sight)
+    $y = 4
+    foreach ($m in $p.rows) {
+        $say = @()
+        if ($m.files.Count -and $script:gameDir -and -not $m.known) { $say += "Your copy has none of its files. A mod's folder is laid out like the title's own." }
+        if ($m.tick.Checked) {
+            $lost = @{}
+            foreach ($f in $m.files) { if ($last[$f] -ne $m.name) { $lost[$last[$f]]++ } }
+            foreach ($o in $on | Where-Object { $lost[$_.name] }) {
+                $n = $lost[$o.name]
+                $say += "$n of its files $(if ($n -eq 1) { 'is' } else { 'are' }) also in $($o.name), which comes later: the title gets that one's."
+            }
+        }
+        $m.note.Text = $say -join "`r`n"
+        $m.tick.AccessibleDescription = "$($m.say.Text) $($m.note.Text)".Trim()
+        Set-At $m.tick 20 ($at + $y) 580 24
+        $h = Get-High $m.say 552
+        Set-At $m.say 46 ($at + $y + 24) 552 $h
+        $y += 24 + $h
+        $h = Get-High $m.note 552
+        Set-At $m.note 46 ($at + $y + 2) 552 $h
+        $y += $h + 14
+    }
+    $p.panel.ResumeLayout()
+    $y
+}
+
+function Show-Mods([string]$picture) {
+    $f = New-Dialog "$caption`: mods"
+    $top = Add-Panel $f $back
+    $panel = Add-Panel $f $back
+    $panel.AutoScroll = $true
+    $look::DarkScroll($panel)
+    $intro = Add-Label $top "A mod is a folder of files that stand in for the title's own while you play. Your copy is not changed, and without the tick everything is as before. Mods are other people's files: take them from people you trust." $small $quiet
+    $introHigh = Get-High $intro 600
+    Set-At $intro 20 14 600 $introHigh
+    $empty = Add-Label $panel "There are no mods yet.`r`n`r`n1.  Press Open the folder.`r`n2.  Put the mod's folder in it (if it is a zip, unpack it first).`r`n3.  Press Look again."
+    Set-At $empty 20 8 580 (Get-High $empty 580)
+    $script:modsPage = @{ panel = $panel; empty = $empty; rows = @() }
+    $listHigh = Read-ModsPage $script:modsOn
+    # (As high as the mods there are now, within the screen; Look again does not change it.)
+    $topHigh = 14 + $introHigh + 10
+    $high = [math]::Min([math]::Max($listHigh, 190), [math]::Min(420, [math]::Floor((Get-Area).Height / $scale) - 110 - $topHigh))
+    Set-At $top 0 0 640 $topHigh
+    Set-At $panel 0 $topHigh 640 $high
+    $bottom = Add-Panel $f $look::Card
+    Set-At $bottom 0 ($topHigh + $high) 640 60
+    $f.ClientSize = $bottom.Size + (New-Object Drawing.Size(0, $bottom.Top))
+    $folder = Add-Button $bottom 'Open the folder' 'Open the folder of the mods'
+    $lookAgain = Add-Button $bottom 'Look again'
+    $save = Add-Button $bottom 'Save'
+    $cancel = Add-Button $bottom 'Cancel'
+    Set-At $folder 20 14 130 32; Set-At $lookAgain 158 14 98 32; Set-At $save 416 14 98 32; Set-At $cancel 522 14 98 32
+    $save.Main = $true
+    $save.DialogResult = 'OK'; $cancel.DialogResult = 'Cancel'
+    $f.CancelButton = $cancel
+    $folder.Add_Click({
+        try { New-Item -ItemType Directory -Force $modsDir | Out-Null; Start-Process explorer.exe -ArgumentList ('"{0}"' -f $modsDir) }
+        catch { [void][Windows.Forms.MessageBox]::Show("The folder could not be opened: $($_.Exception.Message)", $caption) }
+    })
+    $lookAgain.Add_Click({ [void](Read-ModsPage @($script:modsPage.rows | Where-Object { $_.tick.Checked } | ForEach-Object { $_.name })) })
+    if ($picture) { Save-Picture $f $picture; $script:modsPage = $null; return }
+    if ($f.ShowDialog($form) -eq 'OK') {
+        $script:modsOn = @($script:modsPage.rows | Where-Object { $_.tick.Checked } | ForEach-Object { $_.name })
+        Save-State
+    }
+    $f.Dispose()
+    $script:modsPage = $null
+    Update-Window
+}
+
 # --- Updates (an install only) -----------------------------------------------------------------------------------
 # At start the installer is asked, in the background, for the newest release (Install-BuildZ3R0.cmd check: one
 # line of JSON); the window never waits for it, and stops listening after a minute.
@@ -1442,6 +1605,7 @@ $again.Add_Click({
     Read-Memory; Read-Menu; Update-Window
 })
 $settingsButton.Add_Click({ Show-Settings })
+$modsButton.Add_Click({ Show-Mods })
 $update.Add_LinkClicked({ Show-Notes })
 $forget.Add_Click({
     $file = Join-Path $repo 'victory-settings.txt'
@@ -1493,6 +1657,7 @@ if ($Picture) {
     if ($Offer) { Show-Offer ($Offer | ConvertFrom-Json) }
     switch ($Page) {
         'settings' { Show-Settings $Picture }
+        'mods' { Show-Mods $Picture }
         'notes' { Show-Notes $Picture }
         default { Save-Picture $form $Picture }
     }

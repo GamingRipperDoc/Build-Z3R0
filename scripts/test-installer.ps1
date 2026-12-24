@@ -295,7 +295,8 @@ class StandIn {
     foreach ($n in $player) { [IO.File]::WriteAllText((Join-Path $inst $n), "# the player's $n`r`n") }
     New-Item -ItemType Directory "$inst\amd-sdk", "$local\victory\cache\shaders" -Force | Out-Null
     [IO.File]::WriteAllText("$inst\amd-sdk\x.dll", 'fetched')
-    [IO.File]::WriteAllText("$local\victory\launcher.json", '{"console":"series-s","fps":120}')
+    [IO.File]::WriteAllText("$local\victory\launcher.json", '{"console":"series-s","fps":120,"mods":["one"]}')
+    [void](New-Item -ItemType Directory -Force "$local\victory\mods\one", "$local\victory\mods\two"); [IO.File]::WriteAllText("$local\victory\mods\one\x.bin", 'x')
     [IO.File]::WriteAllText("$local\victory\cache\shaders\x", 'cache')
     function Get-PlayerMarks { (@($player | ForEach-Object { Join-Path $inst $_ }) + "$inst\amd-sdk\x.dll", "$local\victory\launcher.json", "$local\victory\cache\shaders\x" | ForEach-Object { Get-Mark $_ }) -join ',' }
     $marks = Get-PlayerMarks
@@ -421,6 +422,7 @@ class StandIn {
     Write-SettingsFile "$inst\victory-settings.txt" ([ordered]@{ VICTORY_MENU_FPS = '60'; VICTORY_MENU_FSR = 'quality'; VICTORY_MENU_FRAMEGEN = '2' })
     $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Check' -f "$inst\scripts\launcher.ps1") $inst
     Check 'the launcher after a saved row' "$($r.Out -match 'Choices\s+: series-s\|.*\|v=1\.2\.0, frame rate 60') $($r.Out -match 'Install\s+: version 1\.2\.0')" 'True True'
+    Check 'the launcher with a mod on' ($r.Out -match 'Mods\s+: 1 on, 2 there') $true
     Check "the launcher with AMD's files missing" ($r.Out -match "Note\s+: AMD's files are missing: .* own upscaling, and frame generation will be off\.") $true
     # An install whose version.txt is not there (a first install cut short): not whole, nothing to start.
     Move-Item -LiteralPath "$inst\version.txt" "$root\version.txt.away"
@@ -430,7 +432,7 @@ class StandIn {
     # The installed launcher's window, its Settings page and the release notes, drawn into pictures (as a start
     # builds them; -Check stops before).
     $stateBefore = Get-Mark "$local\victory\launcher.json"
-    foreach ($page in 'main', 'settings', 'notes') {
+    foreach ($page in 'main', 'settings', 'mods', 'notes') {
         $png = Join-Path $root "$page.png"
         $r = Invoke-Program $psExe ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Picture "{1}" -Page {2} -Offer "{{\"version\":\"9.9.9\",\"notes\":\"x\"}}"' -f "$inst\scripts\launcher.ps1", $png, $page) $inst
         Check "the launcher: a picture of $page" "$($r.Code) $([IO.File]::Exists($png))" "0 True$(if ($r.Code -ne 0) { " $($r.All)" })"
@@ -653,6 +655,30 @@ class StandIn {
     Check "DLSS and frames, some of NVIDIA's files missing" (Get-Said 'dlss-quality' 2 $true $true $true 'NVIDIA' $false) '|False|False|dlss'
     Check 'DLSS on another card' (Get-Said 'dlss-quality' 2 $true $true $true 'AMD') 'Off: needs an RTX card|True|True|'
     Check "the title's own upscaling" (Get-Said 'own' 2 $true $true $true 'AMD') 'Off: needs FSR or DLSS|False|False|'
+    # Mods: what a folder holds, and the choice as the start script gets it, also when it is none.
+    & {
+    foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Get-Mods', 'Read-Mod', 'Get-Winners', 'Get-PlayOptions' }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
+    $modsDir = "$root\mods"; $gameDir = "$root\mods-copy"; $exeName = 'x.exe'
+    foreach ($p in 'mods\one\Data\a.bin', 'mods\one\b.bin', 'mods\one\Count', 'mods\two\about.txt', 'mods-copy\data\A.bin', 'mods-away\c.bin') {
+        [void](New-Item -ItemType Directory -Force (Split-Path "$root\$p")); [IO.File]::WriteAllText("$root\$p", 'abc')
+    }
+    [IO.File]::WriteAllText("$modsDir\one\about.txt", "By nobody`r`nmore")
+    foreach ($l in 'linked', 'one\linked') { [void](New-Item -ItemType Junction -Path "$modsDir\$l" -Target "$root\mods-away") }
+    try {
+        Check 'mods: those there' (@(Get-Mods | ForEach-Object { $_.Name }) -join ',') 'one,two'
+        $script:gameDir = $gameDir
+        $m = Read-Mod (Get-Item -LiteralPath "$modsDir\one")
+        Check 'mods: what one holds' "$(@($m.files | Sort-Object) -join ',') $($m.size) $($m.known) $($m.about)" 'b.bin,Count,Data\a.bin 9 1 By nobody'
+        Check 'mods: about.txt alone is no file' (Read-Mod (Get-Item -LiteralPath "$modsDir\two")).files.Count 0
+        $three = foreach ($t in @('A', 'x,y,z'), @('B', 'X,y'), @('C', 'y')) { [pscustomobject]@{ name = $t[0]; files = $t[1] -split ',' } }
+        $w = Get-Winners $three
+        Check 'mods: whose file the title gets' "$($w.x) $($w.y) $($w.z) $((Get-Winners @()).Count)" 'B C A 0'
+    } finally { foreach ($l in 'linked', 'one\linked') { [IO.Directory]::Delete("$modsDir\$l") } }   # (the links alone)
+    foreach ($on in @(@('one', 'two'), 'one|two'), @(@('one'), 'one'), @(@(), '')) {
+        $o = Get-PlayOptions @{ console = 'series-x'; upscaling = 'own'; fps = 60; mods = @($on[0]) } $gameDir $false
+        Check "mods: $(@($on[0]).Count) for the start script" "$($o.Contains('Mods')) $($o.Mods)" "True $($on[1])"
+    }
+    }
     # What is found on disk: a download that stopped, and a switch that names another folder.
     & {
     foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Get-Needs', 'Get-FsrDir', 'Get-DlssDir' }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }

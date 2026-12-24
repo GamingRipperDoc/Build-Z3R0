@@ -79,7 +79,11 @@ param(
     # and written by the card where the title has it. On a Radeon RX 9070 XT: 32 ms a frame for 39 in the
     # opening's heavy stretch, and 62 to 70 for 71 to 74 with ray tracing (README). Off by default: upstream
     # found it slower on a 12 GB card, and it has run for minutes here, not for hours.
-    [switch]$UnifiedMemory
+    [switch]$UnifiedMemory,
+    # The mods to play with (README, "Mods"): names of folders in %LOCALAPPDATA%\victory\mods, 'one|two'. A file in one
+    # stands in for the title's file of the same path; a later mod goes over an earlier one. Given empty: no mods,
+    # whatever victory-settings.txt says.
+    [string]$Mods
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # (Not while the installer changes this install or after a run cut short: VIctory-Launcher.cmd.)
@@ -208,6 +212,16 @@ foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*' -or $k -eq 'VICTORY_BVH_BUILDER') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
+# (By the folders that are there, so that a name is never a path; a linked folder is not one of them.)
+$modNames = @($Mods -split '\|' | Where-Object { $_ })
+if ($PSBoundParameters.ContainsKey('Mods')) {
+    $modsDir = Join-Path $env:LOCALAPPDATA 'victory\mods'
+    $there = @{}
+    Get-ChildItem -LiteralPath $modsDir -Directory -ErrorAction SilentlyContinue | Where-Object { -not $_.LinkType } | ForEach-Object { $there[$_.Name] = $_.FullName }
+    foreach ($m in $modNames) { if (-not $there[$m]) { Write-Host "The mod '$m' is not in ${modsDir} any more: started without it." } }
+    $modDirs = @($modNames | Where-Object { $there[$_] } | ForEach-Object { $there[$_] })
+    if ($modDirs.Count) { $settings.VICTORY_MODS = $modDirs -join '|' } else { $settings.Remove('VICTORY_MODS') }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # (Assigned again by the menu or -More: no longer the ray-tracing block's.)
 foreach ($k in @($menu.Keys) + @($More.Keys)) { $rtOwned.Remove($k) }
@@ -228,7 +242,9 @@ $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 # (In full: the program, and a restart from the menu, run from other folders than this script was called from.)
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($NoWarmup) { ' -NoWarmup' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })"
+# (A line PowerShell runs: it takes curly quotes for quotes too, and a mod's name comes from somebody else.)
+function Protect-Text([string]$text) { [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) }
+$settings.VICTORY_MENU_ARGS = "-Exe '$(Protect-Text $Exe)' -Build $Build -Profile $asked$(if ($fsrAsked -ne 'off') { " -Fsr $fsrAsked" })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($NoWarmup) { ' -NoWarmup' })$(if ($UnifiedMemory) { ' -UnifiedMemory' })$(if ($PSBoundParameters.ContainsKey('Mods')) { " -Mods '$(Protect-Text ($modNames -join '|'))'" })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $victory)) {

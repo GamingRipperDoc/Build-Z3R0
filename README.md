@@ -206,8 +206,9 @@ needs** and **This PC** show:
 | Shader cache | Empty, partly filled by playing, or preloaded and when | **PRELOAD SHADERS**, at the bottom |
 
 **How to play** holds the choices: what it looks like (console, picture size,
-ray tracing) and how smoothly it runs (upscaling, frame generation, frame
-rate, unified memory). At the bottom are two large buttons:
+ray tracing), how smoothly it runs (upscaling, frame generation, frame
+rate, unified memory) and which [mods](#mods) are on. At the bottom are two
+large buttons:
 
 - **PRELOAD SHADERS** fills the shader caches for the choices made, without
   starting the game. It is `-Precache`, described in the next section.
@@ -266,6 +267,42 @@ What to know about it:
 - **Tested on the PC above only.** What it does on an NVIDIA or Intel card,
   on a laptop with two cards and on Windows 11 is written from
   documentation and has not been run there.
+
+### Mods
+
+A mod is a folder of files that stand in for the title's own files while you
+play. Your copy is never changed: when the title opens a file, the layer looks
+in the mods that are on first and hands over theirs if they have it.
+
+1. In the launcher, press **Choose...** beside **Mods**, then **Open the
+   folder** (`%LOCALAPPDATA%\victory\mods`).
+2. Put each mod there in a folder of its own, laid out like the title's folder:
+   `mods\Brighter signs\data\signs.bin` stands in for `data\signs.bin` of
+   your copy.
+3. Press **Look again**, tick the mod and press **Save**. Take the tick away and
+   the next start is without it.
+
+What to know about them:
+
+- **Whole files only.** The title keeps most of its data in a few large archives
+  and texture packs. A mod replaces such a file as a whole, in the title's own
+  format. A file the title cannot read stops it at the start or when it needs
+  it, so when a start fails with a mod on, take its tick away first.
+- **Files the title looks for and does not have** can be added too. A title that
+  lists a folder sees its own files alone.
+- **No code.** The title's program and its DLLs always come from your copy.
+- **Two mods with the same file:** the one later in the list (by name) is used,
+  and the page says so. It also says when your copy has none of a mod's files,
+  which is what a folder too many looks like.
+- **A line about the mod** goes in a file `about.txt` in its folder; the page
+  shows the first line. Links to other folders or files are left out.
+- **Preloading** does not see shaders a mod brings; those are translated while
+  you play.
+- **From a command line:** `scripts\play-foxhound.ps1 -Mods 'one|two'` takes the
+  folders' names, and `victory play --set "VICTORY_MODS=C:\path\one|C:\path\two"`
+  full paths. There the last one goes over the others, and a restart from the F1
+  menu is without them (`--set` is for one start). The log has a line
+  `mod folder=... files=...` for each.
 
 ### Filling the shader caches before you play
 

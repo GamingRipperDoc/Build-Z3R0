@@ -13,10 +13,11 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -122,9 +123,24 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     } else {
         [&VERBATIM[..], root].concat()
     };
+    let is_drive = out.last() == Some(&backslash);
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    let parts = parts(tail);
+    // (`\\?\D:` is the device, not the root of the drive.)
+    if parts.is_empty() && is_drive {
+        out.push(backslash);
+    }
+    for part in parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The names in `tail`, `.` and `..` resolved (`..` stops at the root).
+fn parts(tail: &[u16]) -> Vec<&[u16]> {
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -135,16 +151,96 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
+    parts
+}
+
+/// The files of the player's mods: the path in the title's package each
+/// stands in for ([`key`]), and where it is (NUL-terminated).
+type Overlay = HashMap<Vec<u16>, Vec<u16>>;
+
+static MODS: OnceLock<Overlay> = OnceLock::new();
+
+/// A mod's description for the launcher window, not one of its files.
+const ABOUT: &str = "about.txt";
+
+/// From now on a file in one of `folders` (`VICTORY_MODS`) is what the title
+/// gets when it opens the file of that path in its package (`G:`); in a
+/// later folder it goes over an earlier one's. Whole files only, and data
+/// only: the title's programs are mapped by the loader, not opened here.
+/// shortcut: a folder's listing is the package's alone (the title seen lists
+/// none there); add the mods' files to it when one does.
+pub fn use_mods(folders: &[PathBuf]) {
+    let _ = MODS.set(overlay(folders));
+}
+
+fn overlay(folders: &[PathBuf]) -> Overlay {
+    let mut files = Overlay::new();
+    for folder in folders {
+        let root = root_wide(folder);
+        let (mut left, mut found) = (vec![(folder.clone(), Vec::new())], 0);
+        while let Some((dir, inside)) = left.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::warn!(folder = %dir.display(), %error, "mod: a folder that cannot be read is left out");
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let mut tail: Vec<u16> = inside.clone();
+                tail.push(b'\\'.into());
+                tail.extend(entry.file_name().encode_wide());
+                // (Neither for a link, which is left out: a mod comes from
+                // somewhere else and shows only what is in its folder, and a
+                // link to a folder's own parent would never end.)
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    left.push((entry.path(), tail));
+                } else if kind.is_file() && !(inside.is_empty() && entry.file_name().eq_ignore_ascii_case(ABOUT)) {
+                    let mut host = if root.len() + tail.len() >= LONG {
+                        verbatim(&root, &tail)
+                    } else {
+                        [&root[..], &tail].concat()
+                    };
+                    host.push(0);
+                    files.insert(key(&tail), host);
+                    found += 1;
+                }
+            }
+        }
+        tracing::info!(folder = %folder.display(), files = found, "mod");
     }
-    out
+    files
+}
+
+/// `tail` as [`Overlay`] has it: no `.`, `..` or empty names, `\` between
+/// them, upper case by the table the file system tells names apart with.
+fn key(tail: &[u16]) -> Vec<u16> {
+    let mut clean = parts(tail).join(&u16::from(b'\\'));
+    for unit in &mut clean {
+        *unit = host!("ntdll.dll", "RtlUpcaseUnicodeChar": extern "system" fn(u16) -> u16)(*unit);
+    }
+    clean
+}
+
+/// The mod's file for `tail` in the package, NUL-terminated (none for one
+/// that ends as a folder's).
+fn stand_in(mods: &Overlay, tail: &[u16]) -> Option<Vec<u16>> {
+    if tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        return None;
+    }
+    mods.get(&key(tail)).cloned()
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    place(path, MODS.get())
+}
+
+/// [`translate`] with these mods; with none for what moves or deletes files:
+/// a mod's own never goes away, nor into the package.
+fn place(path: &[u16], mods: Option<&Overlay>) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -160,6 +256,24 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
+    if letter == u16::from(b'G')
+        && let Some(file) = mods.and_then(|mods| stand_in(mods, tail))
+    {
+        return Some(file);
+    }
+    // (A `..` is resolved here too: the host would let it climb out of the
+    // drive's folder, and a drive's root has nothing above it.)
+    let climbs = tail.split(|c| SEPARATORS.contains(c)).any(|part| *part == [u16::from(b'.'); 2]);
+    let resolved: Vec<u16>;
+    let tail = if climbs {
+        let backslash = u16::from(b'\\');
+        let end = tail.last().filter(|c| SEPARATORS.contains(c)).map(|_| backslash);
+        let parts = parts(tail).into_iter().flat_map(|part| std::iter::once(backslash).chain(part.iter().copied()));
+        resolved = parts.chain(end).collect();
+        &resolved
+    } else {
+        tail
+    };
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
@@ -194,6 +308,15 @@ impl Wide {
 }
 
 fn wide(path: *const u16) -> Wide {
+    wide_by(path, translate)
+}
+
+/// [`wide`] past the mods ([`place`]).
+fn wide_own(path: *const u16) -> Wide {
+    wide_by(path, |path| place(path, None))
+}
+
+fn wide_by(path: *const u16, translate: impl Fn(&[u16]) -> Option<Vec<u16>>) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
@@ -219,6 +342,10 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_by(path, translate)
+}
+
+fn narrow_by(path: *const c_char, translate: impl Fn(&[u16]) -> Option<Vec<u16>>) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -335,7 +462,7 @@ pub extern "system" fn CreateFile2(
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
-    match narrow(path) {
+    match narrow_by(path, |path| place(path, None)) {
         Some(p) => {
             host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
         }
@@ -346,7 +473,7 @@ pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
 }
 
 pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
-    let p = wide(path);
+    let p = wide_own(path);
     host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
 }
 
@@ -429,8 +556,9 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
+    // (The long form too: what `translate` gives a long path or one with a `..`.)
     if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
+        && let [letter, colon, sep, ..] = *host.strip_prefix(&VERBATIM[..]).unwrap_or(host)
         && colon == u16::from(b':')
         && SEPARATORS.contains(&sep)
     {
@@ -473,7 +601,7 @@ pub extern "system" fn FindFirstFileExW(
 }
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (wide_own(from), wide_own(to));
     host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
         from.ptr(),
         to.ptr(),
@@ -654,7 +782,7 @@ pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
 }
 
 pub extern "C" fn remove(path: *const c_char) -> i32 {
-    match narrow(path) {
+    match narrow_by(path, |path| place(path, None)) {
         Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
         None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
     }
@@ -859,6 +987,21 @@ mod tests {
             Some(format!(r"{}\appdata0.rpf", package.path().display()))
         );
         assert_ne!(mount(dir.path()), Some('G'), "free letters skip fixed ones");
+        // The package's files alone have the mods over them; and what moves
+        // or deletes a file never gets a mod's. (Here, where `G:` is mounted:
+        // one table for all tests.)
+        let mods = tempfile::tempdir().unwrap();
+        std::fs::write(mods.path().join("Of-a-mod.bin"), "").unwrap();
+        for of in [&mods, &package] {
+            std::fs::write(of.path().join("gone.bin"), "").unwrap();
+        }
+        use_mods(&[mods.path().to_owned()]);
+        let own = Some(format!(r"{}\of-a-mod.bin", package.path().display()));
+        assert_eq!(tr(r"G:\of-a-mod.bin".into()), Some(format!(r"{}\Of-a-mod.bin", mods.path().display())));
+        assert_eq!(tr(format!(r"{letter}:\of-a-mod.bin")), Some(format!(r"{root}\of-a-mod.bin")));
+        assert_eq!(place(&w(r"G:\of-a-mod.bin")[..15], None).map(|v| text(&v)), own);
+        assert_eq!(remove(c"G:\\gone.bin".as_ptr()), 0);
+        assert!(mods.path().join("gone.bin").exists() && !package.path().join("gone.bin").exists());
 
         // Long ones take the `\\?\` form, cleaned up as the host would.
         let long = "d".repeat(250);
@@ -967,6 +1110,99 @@ mod tests {
         assert!(!f.is_null());
         fclose(f);
         assert!(dir.path().join("plain.txt").is_file());
+    }
+
+    /// The folders of three mods over a package, as [`overlay`] and
+    /// [`stand_in`] see them.
+    #[test]
+    fn a_mods_file_stands_in_for_the_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |path: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, path.to_string_lossy().as_bytes()).unwrap();
+        };
+        file(r"one\Data\UI\Icons.bin");
+        file(r"one\both.bin");
+        file(r"two\both.bin");
+        file(r"two\data\new.txt");
+        file(r"two\About.txt");
+        let map = overlay(&[dir.path().join("one"), dir.path().join("gone"), dir.path().join("two")]);
+        assert_eq!(map.len(), 3);
+        let of = |tail: &str| {
+            let tail: Vec<u16> = tail.encode_utf16().collect();
+            stand_in(&map, &tail).map(|p| text(&p))
+        };
+        let at = |path: &str| Some(dir.path().join(path).display().to_string());
+        // As the title writes it: a dot, either separator, any case.
+        for tail in [r"\.\data\ui\icons.bin", "/data//ui/./ICONS.BIN", r"data\x\..\ui\icons.bin", r"\..\data\ui\icons.bin"] {
+            assert_eq!(of(tail), at(r"one\Data\UI\Icons.bin"), "{tail}");
+        }
+        assert_eq!(of(r"\both.bin"), at(r"two\both.bin"), "the later mod's");
+        assert_eq!(of(r"\data\new.txt"), at(r"two\data\new.txt"), "a file the package has not");
+        // The title's own: another file, a folder, the root.
+        for tail in [r"\common.bin", r"\about.txt", r"\data\ui", r"\data\ui\*", r"\both.bin\", "", r"\"] {
+            assert_eq!(of(tail), None, "{tail}");
+        }
+        // Two names or one, as to the file system: not as a text's cases.
+        assert_ne!(key(&[0x130]), key(&w("i\u{307}")[..2]));
+        assert_ne!(key(&[0xd800]), key(&[0xd801]));
+        assert_ne!(key(&[0x3a3]), key(&[0x3c2]), "the two small sigmas");
+        assert_eq!(key(&[0x3a3, 0xe9]), key(&[0x3c3, 0xc9]));
+    }
+
+    /// A `..` too many stays in the drive, as on a drive of the host's.
+    #[test]
+    fn a_path_does_not_climb_out_of_its_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("package");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "inside").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "outside").unwrap();
+        let letter = mount(&root).expect("a free drive letter");
+        for path in [r"\..\a.txt", r"\x\..\..\a.txt", "/../a.txt"] {
+            for prefix in ["", r"\\?\"] {
+                let path: Vec<u16> = format!("{prefix}{letter}:{path}").encode_utf16().collect();
+                let host = text(&translate(&path).unwrap());
+                assert_eq!(std::fs::read_to_string(&host).unwrap(), "inside", "{host}");
+            }
+        }
+        // The host still cleans up what it does for a path without one.
+        let path: Vec<u16> = format!(r"{letter}:\x\..\a.txt.").encode_utf16().collect();
+        assert_eq!(std::fs::read_to_string(text(&translate(&path).unwrap())).unwrap(), "inside");
+        // The volume's free space is asked of its root, however the title names it.
+        for path in [r"\", r"\x\..\"] {
+            let mut n = [0u32; 4];
+            let [a, b, c, d] = &mut n;
+            assert_ne!(GetDiskFreeSpaceW(w(&format!("{letter}:{path}")).as_ptr(), a, b, c, d), 0, "{path}");
+            assert_ne!(n[3], 0, "{path}");
+        }
+        let of = |root: &str, tail: &str| {
+            let w = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            String::from_utf16_lossy(&verbatim(&w(root), &w(tail)))
+        };
+        assert_eq!(of(r"D:\", r"\x\.."), r"\\?\D:\", "the drive's root, not its device");
+        assert_eq!(of(r"D:\", r"\x"), r"\\?\D:\x");
+        assert_eq!(of(r"D:\p", r"\x\.."), r"\\?\D:\p");
+    }
+
+    /// A folder that is a link is not walked (one to its own parent would
+    /// never end).
+    #[test]
+    fn a_mods_linked_folder_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let link = dir.path().join("again");
+        // (A junction: a symbolic link needs a right this user may not have.)
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, dir.path()])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let map = overlay(&[dir.path().to_owned()]);
+        std::fs::remove_dir(&link).unwrap();
+        assert_eq!(map.keys().map(|k| String::from_utf16_lossy(k)).collect::<Vec<_>>(), ["A.TXT"]);
     }
 
     /// A narrow path is rewritten once, as its wide twin is. The inner
