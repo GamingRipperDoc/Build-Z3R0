@@ -156,6 +156,13 @@ fn apply_mouse_sample(
     *mouse
 }
 
+/// The keys of `held` that are the title's: none while one of our text
+/// entries is open, nor after it until all are up (the Enter that closed it).
+fn keys_beside_entry(open: bool, held: Vec<u8>, blocked: &mut bool) -> Vec<u8> {
+    *blocked = open || *blocked && !held.is_empty();
+    if *blocked { Vec::new() } else { held }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> { None }
@@ -1244,6 +1251,10 @@ mod host {
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         mouse: MouseState,
+        /// The title has been given a mouse.
+        mouse_seen: bool,
+        /// See [`super::keys_beside_entry`].
+        keys_blocked: bool,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1267,7 +1278,12 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+            let Some(delta) = crate::modules::lifecycle::captured_mouse_delta() else {
+                // Without the focus the mouse is still there, only at rest.
+                let there = self.mouse_seen && crate::modules::lifecycle::enabled("VICTORY_MOUSE_CAPTURE");
+                return there.then(|| super::apply_mouse_sample(&mut self.mouse, (0, 0), 0, false));
+            };
+            self.mouse_seen = true;
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
@@ -1283,12 +1299,16 @@ mod host {
             // (`VICTORY_DUALSENSE`: 0 off, 1 both).
             if slot == 0 {
                 let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                let before = self.hid_slots;
                 self.pads = super::playstation::slots(
                     super::playstation::mode(),
                     xinput,
                     &mut self.hid_slots,
                     super::playstation::pads,
                 );
+                for id in super::playstation::dropped(before, &self.hid_slots) {
+                    super::playstation::rumble(id, 0, 0);
+                }
             }
             #[allow(unused_mut)]
             let mut pad = self.pads[slot]?;
@@ -1316,14 +1336,19 @@ mod host {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     // Alt+Enter changes the display mode: its Enter is not the title's.
                     // SAFETY: a plain query.
                     .filter(|&vk| vk != 0x0D || unsafe { GetAsyncKeyState(0x12) } >= 0)
                     .collect();
-                down.extend(held);
+                let open = crate::modules::xgameui::entry_open();
+                for vk in super::keys_beside_entry(open, held, &mut self.keys_blocked) {
+                    if !down.contains(&vk) {
+                        down.push(vk);
+                    }
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1715,6 +1740,15 @@ mod tests {
 
     #[test]
     fn mouse_motion_and_buttons_are_suppressed_while_settings_menu_is_open() {
+        let mut blocked = false;
+        let mut keys = |open, held: &[u8]| keys_beside_entry(open, held.to_vec(), &mut blocked);
+        assert_eq!(keys(false, b"W"), b"W");
+        assert_eq!(keys(true, b"W"), b"");
+        assert_eq!(keys(true, b""), b"");
+        assert_eq!(keys(false, b"\r"), b"", "the Enter that closed it");
+        assert_eq!(keys(false, b""), b"");
+        assert_eq!(keys(false, b"\r"), b"\r");
+
         let mut mouse = MouseState::default();
         let active = apply_mouse_sample(&mut mouse, (12, -5), 0b11, false);
         assert_eq!(active, MouseState { position_x: 12, position_y: -5, buttons: 0b11, ..Default::default() });

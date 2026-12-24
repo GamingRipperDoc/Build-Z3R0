@@ -312,6 +312,15 @@ pub(super) fn slots(
     xinput
 }
 
+/// The HID pads that had a slot and have none now (silent, unplugged, or
+/// XInput took over): nothing the title sends reaches them any more.
+pub(super) fn dropped(
+    before: [Option<u64>; super::PADS],
+    now: &[Option<u64>; super::PADS],
+) -> impl Iterator<Item = u64> {
+    before.into_iter().flatten().filter(|id| !now.contains(&Some(*id)))
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -665,13 +674,11 @@ mod host {
             )
         };
         // The speeds the pad was sent last (a new connection's motors are
-        // still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        // still).
+        let mut sent = (0, 0);
         let mut write_failed = false;
-        let why = 'pad: loop {
-            if event.is_null() {
-                break 'pad "no event";
-            }
+        // Sends the ones the title wants, if they are others.
+        let mut send = |wanted: (u16, u16)| {
             if wanted != sent && reports.output > 0 && !wrote.is_null() {
                 sent = wanted;
                 let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
@@ -683,6 +690,11 @@ mod host {
                         "a PlayStation pad rumble report did not go out"
                     );
                 }
+            }
+        };
+        let why = 'pad: loop {
+            if event.is_null() {
+                break 'pad "no event";
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -718,8 +730,11 @@ mod host {
                     break 'pad "read failed";
                 }
                 // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
-                set(None);
+                // pad may be gone without the read failing. Its motors may
+                // still run: without a slot it is to be still.
+                if let Some(wanted) = set(None) {
+                    send(wanted);
+                }
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -738,9 +753,9 @@ mod host {
                 parse(kind, report, bluetooth).map(Some)
             };
             if let Some(state) = state
-                && let Some(asked) = set(state)
+                && let Some(wanted) = set(state)
             {
-                wanted = asked;
+                send(wanted);
             }
         };
         tracing::info!(
@@ -893,12 +908,14 @@ mod tests {
             slots(Mode::Auto, none, &mut assigned, || vec![(1, physical)])[0],
             Some(physical)
         );
+        let before = assigned;
         assert_eq!(
             slots(Mode::Auto, xinput, &mut assigned, || panic!(
                 "HID not needed"
             )),
             xinput
         );
+        assert_eq!(dropped(before, &assigned).collect::<Vec<_>>(), [1]);
         assert_eq!(
             slots(Mode::Off, none, &mut assigned, || panic!("HID disabled")),
             none
@@ -929,10 +946,13 @@ mod tests {
             slots(Mode::Both, xinput, &mut assigned, || vec![(7, a), (8, b)]),
             [Some(a), Some(x), Some(b), None]
         );
+        let before = assigned;
         assert_eq!(
             slots(Mode::Both, xinput, &mut assigned, || vec![(8, b)]),
             [None, Some(x), Some(b), None]
         );
+        assert_eq!(dropped(before, &assigned).collect::<Vec<_>>(), [7]);
+        assert_eq!(dropped(assigned, &assigned).count(), 0);
         assert_eq!(
             slots(Mode::Both, xinput, &mut assigned, || vec![(8, b), (9, a)]),
             [Some(a), Some(x), Some(b), None]

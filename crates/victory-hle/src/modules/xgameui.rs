@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -34,6 +35,16 @@ type This = *const Object;
 
 static PROFILE: u8 = 0;
 static TEXT: u8 = 0;
+
+/// Text entries open now, and whether one opened since [`entry_open`] was last
+/// asked: what is typed there is not the title's.
+static ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a text entry is open, or was since the last time this was asked.
+pub(super) fn entry_open() -> bool {
+    ENTERED.swap(false, Ordering::Relaxed) | (ENTRIES.load(Ordering::Relaxed) > 0)
+}
 
 extern "system" fn profile_card_async(
     _: This,
@@ -64,7 +75,11 @@ extern "system" fn text_entry_async(
     let max_length = max_length_for(scope, max_length);
     tracing::info!(title, description, max_length, "text entry");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match ask(&title, &description, &default, max_length) {
+        ENTRIES.fetch_add(1, Ordering::Relaxed);
+        ENTERED.store(true, Ordering::Relaxed);
+        let answer = ask(&title, &description, &default, max_length);
+        ENTRIES.fetch_sub(1, Ordering::Relaxed);
+        match answer {
             Some(typed) => {
                 tracing::info!(length = typed.chars().count(), "text entry: done");
                 let mut bytes = limit(&typed, max_length).into_bytes();
@@ -341,6 +356,7 @@ mod tests {
         assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
         assert_eq!(method::<Size>(&OBJECT, 0x90)(this, &mut b, &mut size), S_OK);
         assert_eq!(size, 7);
+        assert!(entry_open(), "over before the keys were looked at");
         let mut out = [0 as c_char; 7];
         let mut used = 0;
         let result = method::<Result_>(&OBJECT, 0x98);
