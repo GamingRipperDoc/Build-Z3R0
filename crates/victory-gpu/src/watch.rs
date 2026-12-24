@@ -3002,7 +3002,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
-    crate::hwrt::title_memory_freed(at, len);
+    // (It looks by the range: with no length it would find nothing.)
+    let whole = len == 0 && crate::hwrt::requested();
+    crate::hwrt::title_memory_freed(at, if whole { allocation_end(at, at) - at } else { len });
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
