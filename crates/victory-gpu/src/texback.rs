@@ -136,6 +136,17 @@ fn bucket_capacity(size: u64) -> Option<u64> {
     size.max(POOL_MIN).checked_next_power_of_two()
 }
 
+/// Whether the PC is short of memory, so that no buffer is kept or handed out
+/// again. (Not while a test has turned the pool on: it tests the pool, however
+/// little is free on the PC it runs on.)
+pub(crate) fn short_of_memory() -> bool {
+    #[cfg(test)]
+    if TEST_POOL_OVERRIDE.load(Ordering::Relaxed) == 2 {
+        return false;
+    }
+    crate::residency::pressured()
+}
+
 fn pool_cap(pooled: bool, pressured: bool, limited_ram: bool) -> u64 {
     if !pooled || pressured {
         0
@@ -199,7 +210,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !crate::residency::pressured()
+        && !short_of_memory()
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +231,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 fn give_read_back(raw: RawReadBack) {
     let most = pool_cap(
         readback_pool(),
-        crate::residency::pressured(),
+        short_of_memory(),
         crate::residency::limited_host_ram(),
     );
     let mut freed = Vec::new();

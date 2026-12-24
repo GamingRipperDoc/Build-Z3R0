@@ -457,6 +457,8 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+    }
+    if crate::texback::short_of_memory() {
         crate::texback::trim_read_backs();
     }
     uav_pool::sweep_uav_spare();
