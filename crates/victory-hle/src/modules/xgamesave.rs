@@ -137,6 +137,19 @@ struct Version {
 }
 
 impl Version {
+    /// Whether every blob's file is there.
+    fn is_whole(&self) -> std::io::Result<bool> {
+        for i in 0..self.blobs.len() {
+            match std::fs::metadata(self.blob(i)) {
+                Ok(there) if there.is_file() => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
     fn blob(&self, i: usize) -> PathBuf {
         self.dir.join(i.to_string())
     }
@@ -205,7 +218,8 @@ fn remove_leftover(dir: &Path) {
 /// cannot be removed now, such as a file a virus scanner holds, goes at a later
 /// look: neither is ever read).
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// taken nor removed, and never costs the version below it. Nor does one that
+/// lacks a blob's file, which is taken only where no older version is whole.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
@@ -226,21 +240,29 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     if committed.is_empty() {
         return Ok(None);
     }
+    let mut lacking = None;
     for (at, &number) in committed.iter().enumerate() {
         let version = dir.join(format!("v{number}"));
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        let version = Version { dir: version, highest, name, display, blobs };
+        let whole = match version.is_whole() {
+            // (Nothing else to take: what does read of it is still the save.)
+            Err(_) if lacking.is_none() && at + 1 == committed.len() => false,
+            whole => whole?,
+        };
+        if !whole {
+            lacking = lacking.or(Some(version));
+            continue;
+        }
         for old in &committed[at + 1..] {
             remove_leftover(&dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version {
-            dir: version,
-            highest,
-            name,
-            display,
-            blobs,
-        }));
+        return Ok(Some(version));
+    }
+    if lacking.is_some() {
+        return Ok(lacking);
     }
     // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
@@ -1532,17 +1554,29 @@ mod tests {
     }
 
     /// A newer version folder that does not read (an empty folder, a file,
-    /// a broken manifest) neither hides the committed save, nor removes it,
-    /// nor blocks the next update, which goes above it.
+    /// a broken manifest) or lacks a file neither hides the committed save, nor
+    /// removes it, nor blocks the next update, which goes above it.
     #[test]
     fn an_unreadable_newer_version_does_not_cost_the_save() {
         type Make = fn(&Path);
-        let strays: [(&str, Make); 3] = [
+        let strays: [(&str, Make); 5] = [
             ("empty folder", |p| std::fs::create_dir(p).unwrap()),
             ("file", |p| std::fs::write(p, b"not a version").unwrap()),
             ("broken manifest", |p| {
                 std::fs::create_dir(p).unwrap();
                 std::fs::write(p.join(MANIFEST), [9, 0, 0, 0, b'x']).unwrap();
+            }),
+            ("a file gone", |p| {
+                std::fs::create_dir(p).unwrap();
+                for file in [MANIFEST, "0"] {
+                    std::fs::copy(p.with_file_name("v1").join(file), p.join(file)).unwrap();
+                }
+            }),
+            ("a folder for a file", |p| {
+                std::fs::create_dir_all(p.join("1")).unwrap();
+                for file in [MANIFEST, "0"] {
+                    std::fs::copy(p.with_file_name("v1").join(file), p.join(file)).unwrap();
+                }
             }),
         ];
         for (what, make) in strays {
@@ -1563,6 +1597,55 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    /// A file that cannot even be looked at costs the rest only where an older
+    /// version could be the whole one: refused then, and nothing removed.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_looked_at_does_not_cost_a_lone_version() {
+        // A junction to itself: neither there nor gone.
+        let unreadable = |at: &Path| {
+            std::fs::remove_file(at).unwrap();
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(at).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let kind = std::fs::metadata(at).unwrap_err().kind();
+            assert_ne!(kind, std::io::ErrorKind::NotFound);
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::create_dir(slot.join("v2")).unwrap();
+        for file in [MANIFEST, "0", "1"] {
+            std::fs::copy(slot.join("v1").join(file), slot.join("v2").join(file)).unwrap();
+        }
+        unreadable(&slot.join("v2").join("0"));
+        assert!(current(&slot).is_err(), "v1 may be the whole one");
+        assert!(slot.join("v1").is_dir() && slot.join("v2").is_dir());
+
+        std::fs::remove_dir_all(slot.join("v1")).unwrap();
+        let version = current(&slot).unwrap().expect("the version");
+        assert_eq!(std::fs::read(version.blob(1)).unwrap(), b"old b");
+
+        // Below one that lacks a file it may be the whole one.
+        std::fs::create_dir(slot.join("v3")).unwrap();
+        std::fs::copy(slot.join("v2").join(MANIFEST), slot.join("v3").join(MANIFEST)).unwrap();
+        assert!(current(&slot).is_err());
+        assert!(slot.join("v2").is_dir() && slot.join("v3").is_dir());
+    }
+
+    /// A version that lacks a file, with none below it, still gives the rest.
+    #[test]
+    fn a_lone_version_that_lacks_a_file_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::remove_file(slot.join("v1").join("0")).unwrap();
+        let version = current(&slot).unwrap().expect("the version");
+        assert_eq!(version.blobs, ["a", "b"]);
+        assert_eq!(std::fs::read(version.blob(1)).unwrap(), b"old b");
     }
 
     /// With no readable version at all, reads and updates fail and nothing
