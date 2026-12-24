@@ -14,6 +14,8 @@
 //! Linux's `hid-playstation` and `hid-sony` drivers read and write. Its
 //! generic HID pads are not ported: this reader opens Sony's pads only.
 
+use std::time::{Duration, Instant};
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -325,7 +327,7 @@ pub(super) fn dropped(
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -351,7 +353,7 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, dongle_empty, mac, parse, rumble_report, serial_mac,
+        DONGLE, Motors, PadState, SONY, Sony, dongle_empty, mac, parse, rumble_report, serial_mac,
     };
 
     /// How often to look for newly connected pads.
@@ -673,16 +675,15 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds the pad was sent last (a new connection's motors are
-        // still).
-        let mut sent = (0, 0);
+        let mut motors = Motors::default();
         let mut write_failed = false;
-        // Sends the ones the title wants, if they are others.
+        // Sends the speeds the title wants, if they are others.
         let mut send = |wanted: (u16, u16)| {
-            if wanted != sent && reports.output > 0 && !wrote.is_null() {
-                sent = wanted;
-                let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
-                if !write(handle, wrote, &report) && !write_failed {
+            if reports.output > 0 && !wrote.is_null() {
+                let went = motors.send(wanted, Instant::now(), |(low, high)| {
+                    write(handle, wrote, &rumble_report(kind, bluetooth, reports.output, low, high))
+                });
+                if !went && !write_failed {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -886,9 +887,61 @@ mod host {
     }
 }
 
+/// The motor speeds a pad has, as far as is known.
+struct Motors {
+    /// The last it was sent; none after a write that failed: it may have
+    /// come through all the same.
+    sent: Option<(u16, u16)>,
+    /// When a write failed last.
+    failed: Option<Instant>,
+}
+
+impl Default for Motors {
+    /// A new connection's motors are still.
+    fn default() -> Self {
+        Motors { sent: Some((0, 0)), failed: None }
+    }
+}
+
+impl Motors {
+    /// Has `write` send the speeds `wanted` if the pad has others, or may
+    /// have; after a failure (which holds the pad's reports up) not for half
+    /// a second. False if the write failed.
+    fn send(&mut self, wanted: (u16, u16), now: Instant, write: impl FnOnce((u16, u16)) -> bool) -> bool {
+        const PAUSE: Duration = Duration::from_millis(500);
+        if self.sent == Some(wanted) || self.failed.is_some_and(|at| now.saturating_duration_since(at) < PAUSE) {
+            return true;
+        }
+        let went = write(wanted);
+        self.sent = went.then_some(wanted);
+        self.failed = (!went).then_some(now);
+        went
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop that did not go out is sent again, whatever was sent before.
+    #[test]
+    fn a_rumble_stop_that_failed_is_sent_again() {
+        let (mut motors, start) = (Motors::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let never = |_| panic!("nothing to send");
+        assert!(motors.send((0, 0), at(0), never));
+        assert!(motors.send((9, 9), at(1), |_| true));
+        assert!(!motors.send((0, 0), at(2), |_| false));
+        assert!(motors.send((0, 0), at(3), never), "not at once");
+        // The title wants again what the pad had before: it may be still.
+        let mut got = None;
+        assert!(motors.send((9, 9), at(600), |s| got.replace(s).is_none()));
+        assert_eq!(got, Some((9, 9)));
+        assert!(!motors.send((0, 0), at(601), |_| false));
+        assert!(motors.send((0, 0), at(1200), |s| got.replace(s).is_some()));
+        assert_eq!(got, Some((0, 0)));
+        assert!(motors.send((0, 0), at(1201), never));
+    }
 
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
