@@ -482,7 +482,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            // (As the title's own: what the GPU side noted of it goes first.)
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         if free_watched(address) {
