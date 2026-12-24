@@ -51,6 +51,9 @@ struct Book {
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
+    /// A write failed: what it held is listed above and in no file, and
+    /// nothing is written down any more in this run.
+    failed: bool,
 }
 
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
@@ -98,7 +101,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         });
         spawned.ok()?;
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
+        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0, failed: false }))
     })
     .as_ref()
 }
@@ -108,7 +111,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let Some(book) = book() else { return };
     let id = id_of(key);
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
+    if book.failed || shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
     let mut entry = id.to_vec();
@@ -146,17 +149,28 @@ fn flush() {
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
     for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
-        if let Err(e) = written {
-            tracing::warn!(error = %e, file, "title pipelines not written down");
+        if let Err(e) = append(&dir.join(file), |f| f.write_all(bytes)) {
+            tracing::warn!(error = %e, file, "title pipelines not written down, nor any more in this run");
+            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+            book.failed = true;
+            book.new = Default::default();
+            book.added = 0;
             return;
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
+}
+
+/// Has `write` add to the end of the file at `path`. If it fails (a full
+/// disk) the file is as long as before: what comes behind a part of an entry
+/// is not read.
+fn append(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    // (Not opened to append: such a handle can't cut the file.)
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let end = file.seek(SeekFrom::End(0))?;
+    write(&mut file).inspect_err(|_| {
+        let _ = file.set_len(end);
+    })
 }
 
 /// A key as the book keeps it: its first 16 bytes, from hex.
@@ -945,6 +959,17 @@ mod tests {
 
     /// Only a torn end is ever cut off, and only from a file still as the walk
     /// read it; any other case keeps no book and leaves the bytes alone.
+    #[test]
+    fn a_failed_append_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PIPELINES);
+        append(&path, |f| f.write_all(b"one")).unwrap();
+        let half = |f: &mut std::fs::File| f.write_all(b"tw").and(Err(ErrorKind::StorageFull.into()));
+        assert!(append(&path, half).is_err());
+        append(&path, |f| f.write_all(b"three")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"onethree");
+    }
+
     #[test]
     fn a_book_is_cut_only_at_a_torn_end_it_read() {
         let dir = folder("settle");

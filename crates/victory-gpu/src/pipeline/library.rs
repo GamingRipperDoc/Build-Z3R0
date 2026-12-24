@@ -745,9 +745,15 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
+/// is left beside it as [`NEXT_FILE`] for the next start. One left there by
+/// an earlier save goes: it is older, and the next start would put it back.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(library_file())).or_else(|_| std::fs::rename(tmp, dir.join(next_file())))
+    let next = dir.join(next_file());
+    if std::fs::rename(tmp, dir.join(library_file())).is_err() {
+        return std::fs::rename(tmp, next);
+    }
+    let _ = std::fs::remove_file(next);
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -927,6 +933,8 @@ mod tests {
             file.bytes_mut().copy_from_slice(&new);
         }
         assert_eq!(std::fs::read(&tmp).unwrap(), new);
+        // (One an earlier save had to leave beside it is not read any more.)
+        std::fs::write(dir.path().join(next_file()), b"older").unwrap();
         replace_library(dir.path(), &tmp).unwrap();
         assert!(!tmp.exists());
         // The mapping still reads the old library.
