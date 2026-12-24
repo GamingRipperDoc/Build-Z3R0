@@ -1212,6 +1212,8 @@ mod host {
 
     /// The key's scan code. Windows gives the arrows and the six keys above
     /// them the number pad's: the mark of an extended key is missing.
+    // shortcut: with Num Lock off the number pad's own keys come as the same
+    // virtual keys, and get the mark too. Raw input tells them apart.
     pub(super) fn scan_code(vk: u8) -> u32 {
         // SAFETY: plain query.
         let code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };

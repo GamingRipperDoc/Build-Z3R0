@@ -680,7 +680,7 @@ mod host {
         // Sends the speeds the title wants, if they are others.
         let mut send = |wanted: (u16, u16)| {
             if reports.output > 0 && !wrote.is_null() {
-                let went = motors.send(wanted, Instant::now(), |(low, high)| {
+                let went = motors.send(wanted, Instant::now, |(low, high)| {
                     write(handle, wrote, &rumble_report(kind, bluetooth, reports.output, low, high))
                 });
                 if !went && !write_failed {
@@ -906,15 +906,16 @@ impl Default for Motors {
 impl Motors {
     /// Has `write` send the speeds `wanted` if the pad has others, or may
     /// have; after a failure (which holds the pad's reports up) not for half
-    /// a second. False if the write failed.
-    fn send(&mut self, wanted: (u16, u16), now: Instant, write: impl FnOnce((u16, u16)) -> bool) -> bool {
+    /// a second from its end (it may have waited for the pad). False if the
+    /// write failed.
+    fn send(&mut self, wanted: (u16, u16), now: impl Fn() -> Instant, write: impl FnOnce((u16, u16)) -> bool) -> bool {
         const PAUSE: Duration = Duration::from_millis(500);
-        if self.sent == Some(wanted) || self.failed.is_some_and(|at| now.saturating_duration_since(at) < PAUSE) {
+        if self.sent == Some(wanted) || self.failed.is_some_and(|at| now().saturating_duration_since(at) < PAUSE) {
             return true;
         }
         let went = write(wanted);
         self.sent = went.then_some(wanted);
-        self.failed = (!went).then_some(now);
+        self.failed = (!went).then(now);
         went
     }
 }
@@ -927,7 +928,7 @@ mod tests {
     #[test]
     fn a_rumble_stop_that_failed_is_sent_again() {
         let (mut motors, start) = (Motors::default(), Instant::now());
-        let at = |ms| start + Duration::from_millis(ms);
+        let at = |ms| move || start + Duration::from_millis(ms);
         let never = |_| panic!("nothing to send");
         assert!(motors.send((0, 0), at(0), never));
         assert!(motors.send((9, 9), at(1), |_| true));
@@ -941,6 +942,18 @@ mod tests {
         assert!(motors.send((0, 0), at(1200), |s| got.replace(s).is_some()));
         assert_eq!(got, Some((0, 0)));
         assert!(motors.send((0, 0), at(1201), never));
+        // The pause begins when the write has given up, not when it began.
+        let clock = std::cell::Cell::new(2000);
+        let now = || start + Duration::from_millis(clock.get());
+        let slow = |_| {
+            clock.set(2100);
+            false
+        };
+        assert!(!motors.send((9, 9), now, slow));
+        clock.set(2550);
+        assert!(motors.send((9, 9), now, never));
+        clock.set(2600);
+        assert!(motors.send((9, 9), now, |_| true));
     }
 
     #[test]
