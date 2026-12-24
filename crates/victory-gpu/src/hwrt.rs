@@ -1065,7 +1065,7 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -1075,7 +1075,8 @@ static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 // instances naming a structure we did not have, 20: BLAS let go for the budget,
 // 21: meshes left out of a structure (not decoded, of a kind we cannot build, not
 // in memory we follow, with an index past their vertices); those without one whole
-// triangle or box are not counted
+// triangle or box are not counted, 22: of those, in structures built again from a
+// kept build (17), whose mesh the title may have let go of since
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -2265,11 +2266,13 @@ impl HwRtManager {
         self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
     }
 
-    fn execute_blas_batch(&self, list: &HostList, builds: &[OwnedBuild]) {
+    /// Builds the BLAS of `builds`; how many of their meshes were left out.
+    fn execute_blas_batch(&self, list: &HostList, builds: &[OwnedBuild]) -> u64 {
         let _span = crate::timeline::span("hwrt: BLAS batch");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
-            return;
+            return 0;
         };
+        let mut left_out = 0;
         let started = std::time::Instant::now();
         let mut stage: Vec<u8> = Vec::new();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
@@ -2666,7 +2669,7 @@ impl HwRtManager {
                 }
             }
 
-            STATS[21].fetch_add((b.geometries.len() - empty - host_geoms.len()) as u64, Ordering::Relaxed);
+            left_out += (b.geometries.len() - empty - host_geoms.len()) as u64;
             if !host_geoms.is_empty() {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
@@ -2687,7 +2690,9 @@ impl HwRtManager {
             }
         }
         self.flush_blas_batch(list, &list4, &mut stage, &mut prepared);
+        STATS[21].fetch_add(left_out, Ordering::Relaxed);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        left_out
     }
 
     fn execute_build(
@@ -2728,7 +2733,8 @@ impl HwRtManager {
             let rebuild = self.harvest(now);
             if !rebuild.is_empty() {
                 STATS[17].fetch_add(rebuild.len() as u64, Ordering::Relaxed);
-                self.execute_blas_batch(list, &rebuild);
+                let left_out = self.execute_blas_batch(list, &rebuild);
+                STATS[22].fetch_add(left_out, Ordering::Relaxed);
             }
         }
         let started = std::time::Instant::now();
@@ -3053,6 +3059,7 @@ impl HwRtManager {
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
                     left_out = STATS[21].load(Ordering::Relaxed),
+                    left_out_rebuilt = STATS[22].load(Ordering::Relaxed),
                     remap_matched,
                     remap_missed,
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
@@ -4336,5 +4343,34 @@ void main() {
         );
         assert_eq!(hit2[2], 0xBBB, "refitted tri B must now be closest hit");
         let _ = (&verts_a, &verts_b, &insts);
+
+        // A kept build whose mesh is no longer in memory is told as left out; one with no mesh is not.
+        let mesh = |vertex_buffer: u64, index_count: u32| OwnedGeometry::Triangles {
+            flags: 0,
+            transform3x4: 0,
+            index_format: TITLE_MESHLET_IFMT,
+            vertex_format: TITLE_QUANT24_VFMT,
+            index_count,
+            vertex_count: 3,
+            index_buffer: 0x3000_0001_0000,
+            vertex_buffer,
+            vertex_stride: 8,
+        };
+        let kept = OwnedBuild {
+            dest_va: 0x4400_0000,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: true,
+            flags: 0,
+            num_descs: 2,
+            instance_descs_va: 0,
+            geometries: vec![mesh(0x3000_0000_0000, 3), mesh(0x3000_0000_0000, 0)],
+            postbuild: Vec::new(),
+        };
+        let list = host.new_list().expect("new_list");
+        assert_eq!(mgr.execute_blas_batch(&list, &[kept]), 1);
+        assert!(!mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&0x4400_0000));
+        // SAFETY: open, never run.
+        unsafe { list.list.Close().expect("Close") };
     }
 }

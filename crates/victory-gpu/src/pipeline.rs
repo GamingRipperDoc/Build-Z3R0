@@ -256,10 +256,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// frame and the next ([`builder_rests`]); it turned the builder off for the
 /// rest of the run at first.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
-/// the whole builder and the host side of title memory by address
-/// (`memory.rs`) working on a card; nothing reads the structures before
-/// the programs that walk them translate.
+/// Only with `VICTORY_BVH_BUILDER=1` (the RAY TRACING setting for the title's
+/// own ray tracing): without it nothing reads the structures.
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
