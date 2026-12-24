@@ -787,6 +787,30 @@ fn v_med3_f16_matches_rdna2_with_nan() {
     });
 }
 
+/// Every f32 comparison (VOPC 0x000 to 0x00F: f, lt, eq, le, gt, lg, ge, o, u,
+/// nge, nlg, ngt, nle, neq, nlt, tru) gives the IEEE answer for NaNs,
+/// infinities and signed zeros.
+#[test]
+fn every_f32_comparison_answers_nans_as_ieee() {
+    let f = f32::to_bits;
+    // (The last a signalling NaN.)
+    let values = [f(1.0), f(2.0), f(-0.0), f(0.0), f(f32::INFINITY), f(f32::NAN), 0x7F80_0001];
+    let pairs: Vec<[u32; 4]> = values.iter().flat_map(|&a| values.map(|b| [a, b, 0, 0])).collect();
+    let ieee = |op: u16, a: f32, b: f32| {
+        let ordered = [false, a < b, a == b, a <= b, a > b, a.partial_cmp(&b).is_some_and(|o| o.is_ne()), a >= b, !(a.is_nan() || b.is_nan())];
+        // The second half: the first one's opposites, from the last back.
+        if op < 8 { ordered[usize::from(op)] } else { !ordered[usize::from(15 - op)] }
+    };
+    for op in 0x000u16..=0x00F {
+        // v_cmp_<op>_f32_e64 s20, v1, v2; v_cndmask_b32_e64 v0, 0, 1, s20
+        let body = [vop3(op, 20, vgpr(1), vgpr(2), 0x80), vop3(0x101, 0, 0x80, 0x81, sgpr(20))].concat();
+        run_cases(&build_valu_cs(&body), &pairs, |backend, _, inp, got| {
+            let want = u32::from(ieee(op, f32::from_bits(inp[0]), f32::from_bits(inp[1])));
+            assert_eq!(got, want, "{backend}: v_cmp {op:#05x} ({:#010x}, {:#010x})", inp[0], inp[1]);
+        });
+    }
+}
+
 /// `v_cmp_lg_*` is "less or greater": ordered and not equal, so false when
 /// either operand is a NaN (RDNA2 ISA; the same on gfx1036 hardware).
 #[test]
