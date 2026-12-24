@@ -51,6 +51,11 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// The title memory it reads (address, bytes) and that memory's
+    /// fingerprint before it did, for the looks at every slot it brings up
+    /// to date (`draw.rs`): what the title writes there from then on is a
+    /// change.
+    pub(crate) print: (u64, u64, u64),
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -133,7 +138,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let (at, len) = staging.memory();
+    let print = (at as u64, len as u64, super::fingerprint(at as u64, len as u64));
+    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), print, then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -390,6 +397,11 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
+        // What the looks at either slot compare, though the staging buffer
+        // is let go.
+        crate::texture::unstage(texture);
+        let (from, len, print) = same.print;
+        assert!(from == at as u64 && len > 0 && print == crate::texture::fingerprint(from, len));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);

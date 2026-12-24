@@ -4130,6 +4130,7 @@ impl State {
             } else {
                 None
             };
+            let mut printed = None;
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
@@ -4138,8 +4139,16 @@ impl State {
                         host.texture_slot_show_ahead(job, index, handle);
                     }
                     if let Taken::New(job) = ahead {
+                        // Before a worker reads the memory: what the title
+                        // writes there from now on is a change to the looks.
+                        if heap_recheck() && let Some((at, len)) = crate::texture::staged_memory(resource) {
+                            let _ = job.print.set((at, len, slot_print(index, at, len)));
+                        }
                         crate::texture::ahead::send(job);
                     }
+                    // (Another slot's upload, too: that slot let go of the
+                    // staging buffer, and this one was never looked at again.)
+                    printed = Some(job.print);
                 });
             }
             if ahead.is_none() && crate::residency::upload_refused() {
@@ -4239,11 +4248,15 @@ impl State {
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
-                let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| {
+                if again.is_some() || !heap_recheck() {
+                    return None;
+                }
+                let staged = || crate::texture::staged_memory(resource).map(|(at, len)| (at, len, slot_print(index, at, len)));
+                let memory = printed.or_else(staged);
+                if let Some((at, len, _)) = memory {
                     look_audit(index, at, len, frame, frame, 0, true, true);
-                    (at, len, slot_print(index, at, len))
-                })
+                }
+                memory
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
