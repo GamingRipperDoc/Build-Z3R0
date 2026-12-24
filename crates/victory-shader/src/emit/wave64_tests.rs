@@ -1303,3 +1303,57 @@ fn a_backward_permute_reads_within_the_lanes_half() {
     }
     eprintln!("ran on the hardware device (threads, host wave): {ran:?}");
 }
+
+/// A lane mask whose dwords are written one at a time is still that mask, lanes 32 to 63 too:
+/// another mask's halves moved or combined, or two numbers.
+#[test]
+fn a_mask_written_by_dwords_keeps_its_upper_lanes() {
+    let (lo, hi) = (0x0000_00F1u32, 0x8F00_0002u32);
+    let number = |t: u32| if t < 32 { lo >> t & 1 } else { hi >> (t - 32) & 1 };
+    let compare = |t: u32| u32::from(t >= 40);
+    let v_cmp = 0x7D86_00A8; // v_cmp_le_u32 vcc, 40, v0
+    let cases: [(&[u32], &dyn Fn(u32) -> u32); 6] = [
+        // s_mov_b32 s20, vcc_lo; s_mov_b32 s21, vcc_hi
+        (&[v_cmp, 0xBE94_036A, 0xBE95_036B], &compare),
+        // s_mov_b32 s20, vcc_lo; s_mov_b32 s22, vcc_hi; s_mov_b32 s21, s22
+        (&[v_cmp, 0xBE94_036A, 0xBE96_036B, 0xBE95_0316], &compare),
+        // s_mov_b64 exec, vcc; s_mov_b32 s20, exec_lo; s_mov_b32 s21, exec_hi; s_mov_b64 exec, -1
+        (&[v_cmp, 0xBEFE_046A, 0xBE94_037E, 0xBE95_037F, 0xBEFE_04C1], &compare),
+        // s_or_b32 s20, vcc_lo, 0; s_or_b32 s21, vcc_hi, 0
+        (&[v_cmp, 0x8814_806A, 0x8815_806B], &compare),
+        // s_and_b32 s20, vcc_lo, s0; s_and_b32 s21, vcc_hi, s1
+        (&[v_cmp, 0x8714_006A, 0x8715_016B], &|t| compare(t) & number(t)),
+        // s_mov_b32 s20, s0; s_mov_b32 s21, s1
+        (&[0xBE94_0300, 0xBE95_0301], &number),
+    ];
+    let mut wrong = Vec::new();
+    for (start, want) in cases {
+        let mut body = start.to_vec();
+        body.extend([
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ]);
+        let native = native(&body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let want: Vec<u32> = (0..64).map(want).collect();
+        for host_wave in [64, 32] {
+            let shader = match lowered_on(&native, &p, &HashSet::new(), host_wave) {
+                Ok(shader) => shader,
+                Err(e) => {
+                    wrong.push(format!("{start:08x?}, host waves of {host_wave}: {e:?}"));
+                    continue;
+                }
+            };
+            let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if whole_uav(&shader, host_wave, [lo, hi], 64).is_some_and(|out| out != want) {
+                wrong.push(format!("{start:08x?}, host waves of {host_wave}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
