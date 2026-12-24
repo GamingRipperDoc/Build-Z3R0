@@ -31,3 +31,9 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      # The frame recorder and what else only a diagnostics build has, with the
+      # D3D12 runtime Windows 10 uses (the tests above ran with the system's own).
+      - name: D3D12 runtime
+        run: cargo xtask agility
+      - name: Tests, diagnostics build
+        run: cargo test -p victory-gpu --all-features --locked

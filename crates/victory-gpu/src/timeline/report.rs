@@ -937,29 +937,36 @@ mod tests {
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
-        // A contended lock.
-        let held = lock.lock().unwrap();
-        let second = {
-            let lock = lock.clone();
-            std::thread::spawn(move || {
-                drop(lock.lock().unwrap());
-                record::thread()
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(held);
-        let second = second.join().unwrap();
+        // A contended lock: held until the other is at it. Three times, as a
+        // thread stopped just before its wait finds the lock free.
+        let seconds = [(); 3].map(|()| {
+            let held = lock.lock().unwrap();
+            let (there, started) = std::sync::mpsc::channel();
+            let second = {
+                let lock = lock.clone();
+                std::thread::spawn(move || {
+                    there.send(()).unwrap();
+                    drop(lock.lock().unwrap());
+                    record::thread()
+                })
+            };
+            started.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+            second.join().unwrap()
+        });
         let data = record::end();
         assert_eq!(data.lost, 0);
         let trace = Trace::new(data.events, &[]);
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");
-        let contended = trace.waits[&second]
+        let contended: Vec<u32> = seconds
             .iter()
-            .filter(|w| ms(w.t1 - w.t0) >= 10.0)
-            .find_map(|w| trace.waker(second, w));
-        assert_eq!(contended.map(|c| c.0), Some(me));
+            .filter_map(|&second| trace.waits.get(&second)?.iter().find_map(|w| trace.waker(second, w)))
+            .map(|c| c.0)
+            .collect();
+        assert!(!contended.is_empty() && contended.iter().all(|&c| c == me), "{contended:?}, not {me}");
         let mut names = Names::new();
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
