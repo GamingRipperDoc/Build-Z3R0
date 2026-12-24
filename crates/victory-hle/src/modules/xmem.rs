@@ -1158,7 +1158,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     }
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
+            // (Each address in its turn, not all of them for each.)
+            victory_gpu::kernel_will_write_here(at, bytes);
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }

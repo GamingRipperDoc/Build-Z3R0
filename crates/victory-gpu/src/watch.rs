@@ -2558,11 +2558,33 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     }
 }
 
+/// The ranges of title memory a write of our own into `[at, at + len)`
+/// changes besides that one: the same bytes at every other address the title
+/// shows them at.
+// shortcut: not those of a page shown at more than `MANY_VIEWS` addresses,
+// nor any with `VICTORY_VIEW_GUARD=0` (as for the copies, `elsewhere`). The
+// looks at uploaded textures find such a change later.
+fn others_changed(at: usize, len: usize) -> impl Iterator<Item = (usize, usize)> {
+    let end = at.saturating_add(len);
+    elsewhere(at, len).into_iter().flat_map(move |(page, others)| {
+        let (from, to) = (at.max(page) - page, end.min(page + BLOCK) - page);
+        others.into_iter().map(move |other| (other + from, to - from))
+    })
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    writing_here(at, len);
+    // The placed textures there change with no descriptor written.
+    others_changed(at, len).for_each(|(at, len)| crate::descriptor::host::remapped(at, len));
+}
+
+/// [`writing`] of memory whose other addresses the caller tells of itself
+/// (as `kernel_will_write_here`).
+pub fn writing_here(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2575,7 +2597,6 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
 
@@ -2609,6 +2630,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
+    others_changed(at, len).for_each(|(at, len)| crate::descriptor::host::remapped(at, len));
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
@@ -4361,6 +4383,15 @@ mod tests {
         // Half a page and the next: both blocks, not just the first's.
         writing(other + BLOCK / 2, BLOCK);
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
+        // And the textures there are told of, at either address.
+        if view_guard() {
+            assert_eq!(others_changed(other + BLOCK + 8, 9).collect::<Vec<_>>(), [(guarded + BLOCK + 8, 9)]);
+            assert_eq!(
+                others_changed(other + 8, BLOCK).collect::<Vec<_>>(),
+                [(guarded + 8, BLOCK - 8), (guarded + BLOCK, 8)]
+            );
+        }
+        assert_eq!(others_changed(other, 0).count(), 0);
         drop_views(section, &[guarded, other], SIZE);
     }
 
