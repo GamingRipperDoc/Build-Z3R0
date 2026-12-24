@@ -265,6 +265,8 @@ pub(crate) struct HostHeap {
     /// When [`HostHeap::dynamic`] last took slots (`crate::host::coarse_ms`;
     /// 0: never): a heap that took none for a while is idle ([`HostHeap::pins`]).
     last_take: std::sync::atomic::AtomicU64,
+    /// The frame of the last [`HostHeap::texture_slots_look_again`].
+    looked_again: std::sync::atomic::AtomicU64,
     /// The census's count of this heap's slots while it is idle
     /// ([`HostHeap::pins`]): only the census takes this lock.
     carried: Mutex<Option<Carried>>,
@@ -1315,6 +1317,15 @@ pub(crate) struct TextureQueue {
     /// it through a table, or the title writes another view into it. Always
     /// empty without the switch.
     parked: std::collections::BTreeMap<u32, u64>,
+    /// Slots whose texture was uploaded whole and looked at as often as
+    /// `RECHECK_FRAMES` says, each with its entry's write and what
+    /// [`TextureQueue::checked`] said of it. Out of `slots`, which every
+    /// pass goes over; back in it when their turn comes
+    /// ([`TextureQueue::look_again`]), or for good when they are written.
+    settled: std::collections::HashMap<u32, (u64, Checked), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Their turns, the next one first: slot and write. One whose slot was
+    /// written since is passed over.
+    turns: std::collections::VecDeque<(u32, u64)>,
 }
 
 impl Drop for TextureQueue {
@@ -1337,6 +1348,7 @@ impl TextureQueue {
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
+        self.settled.remove(&index);
         self.slots.insert(index, waiting);
     }
 
@@ -1372,6 +1384,7 @@ impl TextureQueue {
     /// holds now is no texture for the queue.
     fn remove(&mut self, index: u32) {
         self.take_out(index);
+        self.settled.remove(&index);
         self.not_parked(index);
     }
 
@@ -1379,6 +1392,7 @@ impl TextureQueue {
     /// the view of key `key` and no shader read it (`crate::feedback`):
     /// parked with that key.
     fn park(&mut self, index: u32, key: u64) {
+        self.settled.remove(&index);
         if self.parked.insert(index, key).is_none() {
             crate::feedback::PARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1485,9 +1499,16 @@ pub(crate) enum Told {
     Recheck(u64, (u64, u64), u64, u8, u64),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
+    /// As it was at its last look, too: looked at now and then from here on
+    /// ([`TextureQueue::settle`]): memory, fingerprint, upload frame.
+    Settled((u64, u64), u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
 }
+
+/// Frames within which every settled slot has a look
+/// ([`TextureQueue::look_again`]).
+const LOOK_ROUND: usize = 400;
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
 /// (frame written, slot, write number) of those looked at before, with what
@@ -1542,10 +1563,41 @@ impl TextureQueue {
         }
     }
 
+    /// Slot `index` is up to date, and was at every look so far: it leaves
+    /// the queue, and is looked at again when its turn comes.
+    // shortcut: not one a table read took out of the queue before its looks
+    // were over: its draws look at it, for as long as tables read it.
+    fn settle(&mut self, index: u32, write: u64, checked: Checked) {
+        if self.same(index, write).is_some() {
+            self.take_out(index);
+            self.settled.insert(index, (write, checked));
+            self.turns.push_back((index, write));
+        }
+    }
+
+    /// Once a frame: the settled slots whose turn it is are due for a look,
+    /// a few in each frame however many settled in one, so that each has its
+    /// turn within [`LOOK_ROUND`] frames. (Their entries keep the write they
+    /// had: nothing was written.)
+    fn look_again(&mut self, frame: u64) {
+        for _ in 0..self.turns.len().div_ceil(LOOK_ROUND) {
+            let Some((index, write)) = self.turns.pop_front() else { break };
+            if let Some(&(of, checked)) = self.settled.get(&index)
+                && of == write
+            {
+                self.put(index, Waiting { due: frame, written: frame, write, looks: 1, mapped: 0, checked });
+            }
+        }
+    }
+
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
-    /// 4, ... frames, at most `most`.
+    /// 4, ... frames, at most `most`. What an upload before left to compare
+    /// it with goes: the slot may be null when its memory is there again
+    /// ([`HostHeap::texture_slot_gone`]), and is made then only as one that
+    /// waits for its first upload, whatever the bytes are.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            w.checked = (0, 0, 0, 0, 0);
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
@@ -2291,6 +2343,7 @@ impl HostHeap {
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize], vec![0; extra as usize])),
             last_take: std::sync::atomic::AtomicU64::new(0),
+            looked_again: std::sync::atomic::AtomicU64::new(0),
             carried: Mutex::default(),
             released: std::sync::atomic::AtomicU64::new(0),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2644,6 +2697,9 @@ impl HostHeap {
                     textures.note_served(index, write, frame);
                     textures.recheck(index, write, due, at, print, looks, uploaded);
                 }
+                Told::Settled((at, len), print, uploaded) => {
+                    textures.settle(index, write, (at, len, print, crate::draw::SETTLED_LOOKS, uploaded));
+                }
                 Told::Later(at, most) => textures.later(index, write, at, most),
                 Told::Held(due) => textures.hold(index, write, due),
             }
@@ -2718,6 +2774,14 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
+    }
+
+    /// See [`TextureQueue::look_again`].
+    pub(crate) fn texture_slots_look_again(&self, frame: u64) {
+        // (A pass that read an earlier frame's number does not set it back.)
+        if self.looked_again.fetch_max(frame, std::sync::atomic::Ordering::Relaxed) < frame {
+            self.queue(super::queue_site::MADE_DUE).look_again(frame);
+        }
     }
 
     /// See [`TextureQueue::room`].
@@ -2893,7 +2957,6 @@ impl HostHeap {
         }
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
         for &slot in &slots {
@@ -2927,6 +2990,12 @@ impl HostHeap {
             textures.changed(slot, frame, self.changed_due(slot, frame, PAGE_WRITE_AFTER));
         }
         [held, slots.len(), slots.len()]
+    }
+
+    /// Whether host slot `index` shows anything: not one never made, nor
+    /// one made null since (its memory gone, or another texture's now).
+    pub(crate) fn texture_slot_is_made(&self, index: u32) -> bool {
+        self.made.get(index).is_some_and(|key| key != 0)
     }
 
     /// Whether host slot `index` is made from the very record the title
@@ -7548,6 +7617,74 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// Slots whose looks are over are out of the queue, and each has a look
+    /// within every round, a few a frame; one written, parked or made
+    /// another's meanwhile has none.
+    #[test]
+    fn settled_slots_are_looked_at_in_turns() {
+        let mut queue = TextureQueue::default();
+        let checked = |slot: u32| (0x1000 * u64::from(slot), 64, 7, crate::draw::SETTLED_LOOKS, 1);
+        let all = 0..1000u32;
+        for slot in all.clone() {
+            queue.written(slot, 1, 0, false);
+            queue.settle(slot, u64::from(slot) + 1, checked(slot));
+        }
+        assert!(queue.slots.is_empty());
+        queue.written(5, 2, 0, false);
+        queue.done(5, 1001);
+        queue.remove(6);
+        queue.park(7, 1);
+        let mut seen = std::collections::BTreeSet::new();
+        for round in 0..2 {
+            for frame in 0..LOOK_ROUND as u64 {
+                queue.look_again(frame);
+                let due = queue.due(frame, 4096);
+                assert!(due.len() <= 3, "{} at once", due.len());
+                for (slot, write) in due {
+                    assert!(queue.checked(slot) == Some(checked(slot)) && write == u64::from(slot) + 1);
+                    queue.settle(slot, write, checked(slot));
+                    seen.insert(slot);
+                }
+            }
+            assert_eq!(seen.len(), 997, "round {round}");
+            assert!(![5, 6, 7].iter().any(|slot| seen.contains(slot)));
+            seen.clear();
+        }
+        assert!(queue.turns.len() <= 1000);
+        // One whose memory is found gone waits for it like any other.
+        queue.look_again(1000);
+        let (slot, write) = queue.due(1000, 1)[0];
+        queue.later(slot, write, 1000, 16);
+        assert!(queue.checked(slot).is_none() && queue.due(1002, 4096).contains(&(slot, write)));
+    }
+
+    /// A frame's looks at settled slots are taken once, whatever order the
+    /// passes come in that read its number.
+    #[test]
+    fn looks_go_on_once_a_frame() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let at = 0x7fec_0000_0000u64;
+        for slot in [1, 2] {
+            let mut desc = [0u32; 16];
+            let start = at + u64::from(slot) * 0x1_0000;
+            (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+        }
+        let due = || heap.texture_slots_due(u64::MAX, 8).0;
+        let mut told: Vec<_> = due().into_iter().map(|(slot, write)| (slot, write, 1, Told::Settled((at, 64), 7, 1))).collect();
+        assert_eq!(told.len(), 2);
+        heap.texture_slots_told(&mut told);
+        for (frame, looked_at) in [(5, 1), (4, 1), (5, 1), (6, 2)] {
+            heap.texture_slots_look_again(frame);
+            assert_eq!(due().len(), looked_at, "frame {frame}");
+        }
+        // Nothing made them: such a one is not brought back by a look.
+        assert!(!heap.texture_slot_is_made(1));
     }
 
     /// A write of no placed texture view forgets the slot in the spans

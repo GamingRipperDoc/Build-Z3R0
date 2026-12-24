@@ -915,6 +915,34 @@ pub(crate) static HEAP_TEXTURES_NO_PLACE: [AtomicU64; 2] = [const { AtomicU64::n
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// The looks of a texture that was as uploaded at each of them.
+pub(crate) const SETTLED_LOOKS: u8 = RECHECK_FRAMES.len() as u8;
+
+/// Whether such a texture is looked at now and then from there on
+/// (`crate::descriptor::host::TextureQueue::settle`; `VICTORY_LOOKS_GO_ON=0`:
+/// never again, as before). In each of 15 runs with the look audit, which
+/// went on, 5 to 9 textures of 256 KiB and more changed after their last
+/// look, some half an hour later: they kept the old picture, or the part of
+/// the new one that was there.
+fn looks_go_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKS_GO_ON").is_none_or(|v| v != "0"))
+}
+
+/// The title memory the texture of `view` lies in; none for another view.
+fn memory_of(view: &View) -> Option<u64> {
+    match *view {
+        View::Placed(false, ref resource, ref desc) if resource[0] != 1 => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        View::Shader(r, _) if crate::resource::buffer_bytes(r as This).is_none() => {
+            crate::resource::texture_memory(r as This).map(|(memory, _)| memory as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Looks at such textures since the start, and those that found one changed.
+pub(crate) static LOOKS_GONE_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -1313,6 +1341,7 @@ impl Tells<'_> {
                 Told::Recheck(due, at, print, looks, uploaded) => {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
+                Told::Settled(..) => host.texture_slots_told(&mut vec![(index, write, crate::frame::current(), what)]),
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             });
@@ -3520,6 +3549,7 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
+        host.texture_slots_look_again(frame);
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -3724,7 +3754,21 @@ impl State {
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
+                // (Nobody tells the queue of a slot it does not hold that it
+                // holds no texture any more, or was made null as another's
+                // memory lies there now.)
+                if looks >= SETTLED_LOOKS
+                    && (!host.texture_slot_is_made(index)
+                        || heap.handle(index).and_then(crate::descriptor::view).as_ref().and_then(memory_of) != Some(at))
+                {
+                    tells.tell(index, write, Told::Done(None));
+                    continue;
+                }
                 let looked = timed(0, || slot_print(index, at, len));
+                if looks >= SETTLED_LOOKS {
+                    LOOKS_GONE_ON[0].fetch_add(1, Ordering::Relaxed);
+                    LOOKS_GONE_ON[1].fetch_add(u64::from(looked != print), Ordering::Relaxed);
+                }
                 look_audit(index, at, len, frame, uploaded, looks, looked == print, false);
                 if looked != print {
                     slot_painted(index);
@@ -3757,6 +3801,7 @@ impl State {
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None if looks_go_on() => Told::Settled((at, len), print, uploaded),
                         None if look_audit_on() => Told::Recheck(frame + 400, (at, len), print, looks, uploaded),
                         None => Told::Done(None),
                     });
@@ -4139,11 +4184,6 @@ impl State {
                         host.texture_slot_show_ahead(job, index, handle);
                     }
                     if let Taken::New(job) = ahead {
-                        // Before a worker reads the memory: what the title
-                        // writes there from now on is a change to the looks.
-                        if heap_recheck() && let Some((at, len)) = crate::texture::staged_memory(resource) {
-                            let _ = job.print.set((at, len, slot_print(index, at, len)));
-                        }
                         crate::texture::ahead::send(job);
                     }
                     // (Another slot's upload, too: that slot let go of the
