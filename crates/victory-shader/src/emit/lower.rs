@@ -1490,6 +1490,19 @@ thread_local! {
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Runs `f` with `flag` set for this thread. It is put back after a panic too: the thread
+/// that makes pipelines goes on to the next one.
+fn under<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(flag, flag.replace(true));
+    f()
+}
+
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
 
@@ -1502,10 +1515,7 @@ const HOST_LDS_DWORDS: u32 = 8192;
 /// (spinning, bounded): the host has no barrier for part of a group. Groups of whole console
 /// waves only.
 pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
-    let was = PAIR_MEETINGS.replace(true);
-    let r = f();
-    PAIR_MEETINGS.set(was);
-    r
+    under(&PAIR_MEETINGS, f)
 }
 
 /// Polls of a meeting's counter before a host wave goes on without its partner
@@ -1523,10 +1533,7 @@ const MEETING_POLLS: u32 = 1 << 12;
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    under(&LOCAL_ANY, || with_local_waves(f))
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -1546,10 +1553,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    under(&LOCAL_WAVES, f)
 }
 
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -1665,10 +1669,7 @@ thread_local! {
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
-    let before = FIRST_HALF_PAIRS.replace(true);
-    let result = translate();
-    FIRST_HALF_PAIRS.set(before);
-    result
+    under(&FIRST_HALF_PAIRS, translate)
 }
 
 /// Whether programs with console lanes in groups of several host waves take their console

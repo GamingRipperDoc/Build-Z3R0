@@ -660,3 +660,17 @@
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+
+    /// What a translation runs under ends with it when it panics too: the
+    /// thread that makes pipelines goes on to the next one.
+    #[test]
+    fn a_panic_ends_what_a_translation_runs_under() {
+        use super::{FIRST_HALF_PAIRS, LOCAL_ANY, LOCAL_WAVES, PAIR_MEETINGS};
+        let on = || [&FIRST_HALF_PAIRS, &LOCAL_ANY, &LOCAL_WAVES, &PAIR_MEETINGS].map(|f| f.get());
+        let ran = std::panic::catch_unwind(|| {
+            super::with_first_half_pairs(|| super::with_pair_meetings(|| super::with_local_waves_any(|| panic!("{:?}", on()))))
+        });
+        let said = ran.err().and_then(|e| e.downcast::<String>().ok());
+        assert_eq!(said.as_deref().map(String::as_str), Some("[true, true, true, true]"));
+        assert_eq!(on(), [false; 4]);
+    }

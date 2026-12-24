@@ -22,6 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -202,11 +203,22 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    /// A build that panics counts as refused: left unmade, the pipeline would
+    /// stay claimed for good, its worker gone, and draws wait for it in every frame.
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| {
+            catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|_| {
+                tracing::warn!(shaders = ?self.shaders, "making a host pipeline panicked: it is left out");
+                None
+            })
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -906,6 +918,19 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A build that panics leaves its pipeline refused, and its worker makes the next one.
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let (bad, good) = [(); 2].map(|()| Arc::new(Pending::new(Vec::new(), None))).into();
+        let (failed, next) = (bad.clone(), good.clone());
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("a build that panics"));
+            next.make_with(|| None);
+        });
+        worker.join().expect("the worker goes on");
+        assert!(refused(&bad) && refused(&good));
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
