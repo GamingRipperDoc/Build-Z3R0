@@ -525,6 +525,10 @@ const CPP_MAGIC: usize = 0x1993_0520;
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
 unsafe fn thrown(p: &[usize]) -> String {
+    // (`throw;` has no type of its own.)
+    if p[2] == 0 {
+        return "exception again".into();
+    }
     // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
     // type array at +12 (count, then type RVAs), each type's descriptor at
     // +4, whose decorated name starts at +16; the object is at `p[1]`.
@@ -781,6 +785,12 @@ mod tests {
     /// A frame we expect [`unwind`] to report: the helper it is in, and the
     /// helper's name for the message.
     type Expected = (&'static str, fn() -> Captured);
+
+    #[test]
+    fn a_throw_without_a_type_is_reported() {
+        // SAFETY: a record of `throw;`: no object, no type.
+        assert_eq!(unsafe { thrown(&[CPP_MAGIC, 0, 0, 0]) }, "exception again");
+    }
 
     /// The runtime function entry start covering `at`: the image base the
     /// lookup writes, plus the entry's `BeginAddress`. Asking the system for
