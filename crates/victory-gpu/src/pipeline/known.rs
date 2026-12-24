@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -163,10 +164,11 @@ fn flush() {
 
 /// Has `write` add to the end of the file at `path`. If it fails (a full
 /// disk) the file is as long as before: what comes behind a part of an entry
-/// is not read.
+/// is not read. Nobody else writes to it meanwhile: a second game that would
+/// is refused, and writes nothing down any more.
 fn append(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     // (Not opened to append: such a handle can't cut the file.)
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).share_mode(READERS).open(path)?;
     let end = file.seek(SeekFrom::End(0))?;
     write(&mut file).inspect_err(|_| {
         let _ = file.set_len(end);
@@ -181,6 +183,10 @@ fn id_of(key: &str) -> [u8; 16] {
     }
     id
 }
+
+/// What others may do with a book file this one writes to: read it
+/// (`FILE_SHARE_READ`).
+const READERS: u32 = 1;
 
 /// [`id_of`] a key written as the layer writes keys (32 lowercase hex
 /// digits, nothing else); `None` for any other line.
@@ -202,8 +208,8 @@ struct Walk {
 /// as the walk read it. Anything else, a failed walk of any kind among them,
 /// leaves the file as it is.
 // shortcut: one game per cache folder (as for the library and the early list
-// beside it); a second instance repairing or appending meanwhile is not
-// guarded against. Coordinate the processes if two ever share a folder.
+// beside it); of two that repair or append at the same moment one is refused
+// ([`READERS`]), and writes nothing down any more in its run.
 fn settle(path: &Path, walk: &std::io::Result<Option<Walk>>) -> bool {
     match walk {
         Err(_) => false,
@@ -211,6 +217,7 @@ fn settle(path: &Path, walk: &std::io::Result<Option<Walk>>) -> bool {
         Ok(Some(w)) if w.end == w.len => true,
         Ok(Some(w)) => std::fs::OpenOptions::new()
             .write(true)
+            .share_mode(READERS)
             .open(path)
             .is_ok_and(|f| f.metadata().is_ok_and(|m| m.len() == w.len) && f.set_len(w.end).is_ok()),
     }
@@ -966,7 +973,18 @@ mod tests {
         append(&path, |f| f.write_all(b"one")).unwrap();
         let half = |f: &mut std::fs::File| f.write_all(b"tw").and(Err(ErrorKind::StorageFull.into()));
         assert!(append(&path, half).is_err());
-        append(&path, |f| f.write_all(b"three")).unwrap();
+        // While another writes, a torn end is not cut off.
+        {
+            let _other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            assert!(!settle(&path, &Ok(Some(Walk { end: 1, len: 3 }))));
+        }
+        // Another's meanwhile is refused, not written over.
+        append(&path, |f| {
+            assert!(append(&path, |f| f.write_all(b"other")).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"one");
+            f.write_all(b"three")
+        })
+        .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"onethree");
     }
 

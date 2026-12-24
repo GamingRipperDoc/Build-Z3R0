@@ -644,8 +644,16 @@ pub(crate) fn pipeline(
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    // One save at a time, to its end: they write the same files.
+    static SAVING: Mutex<()> = Mutex::new(());
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let _saving = match SAVING.try_lock() {
+        Ok(one) => one,
+        Err(std::sync::TryLockError::Poisoned(one)) => one.into_inner(),
+        Err(_) if !now => return,
+        Err(_) => SAVING.lock().unwrap_or_else(|e| e.into_inner()),
+    };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -662,7 +670,7 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let (bytes, added) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -671,7 +679,7 @@ pub(crate) fn save(now: bool) {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
@@ -683,13 +691,17 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            (size, added)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if library_written.is_err() {
+        // The next save has them to write still.
+        library.added.fetch_add(added, Ordering::Relaxed);
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(next_file()).exists();
@@ -717,7 +729,11 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            // The lists are still to be written, too.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -745,14 +761,13 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start. One left there by
-/// an earlier save goes: it is older, and the next start would put it back.
+/// is left beside it as [`NEXT_FILE`] for the next start. It goes there
+/// first in any case, over one an earlier save left: the next start puts
+/// what it finds there over the library, which must never be an older one.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
     let next = dir.join(next_file());
-    if std::fs::rename(tmp, dir.join(library_file())).is_err() {
-        return std::fs::rename(tmp, next);
-    }
-    let _ = std::fs::remove_file(next);
+    std::fs::rename(tmp, &next)?;
+    let _ = std::fs::rename(&next, dir.join(library_file()));
     Ok(())
 }
 
@@ -935,6 +950,13 @@ mod tests {
         assert_eq!(std::fs::read(&tmp).unwrap(), new);
         // (One an earlier save had to leave beside it is not read any more.)
         std::fs::write(dir.path().join(next_file()), b"older").unwrap();
+        {
+            // (While it can't go, the library stays as it is, too.)
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.path().join(next_file())).unwrap();
+            assert!(replace_library(dir.path(), &tmp).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), old);
+        }
         replace_library(dir.path(), &tmp).unwrap();
         assert!(!tmp.exists());
         // The mapping still reads the old library.
