@@ -1,6 +1,7 @@
 //! The save copied before the title starts: `saves` and `storage` of the title's folder in the data
 //! directory, into `<data directory>\..\save-backups\<its name>\<title id>\auto-<number>-<time>`.
-//! The newest `VICTORY_SAVE_BACKUPS` (5; 0: off) are kept. Nothing is restored from here:
+//! The newest `VICTORY_SAVE_BACKUPS` (5; 0: off) are kept, and the newest with a file in `saves` if
+//! none of those has one. Nothing is restored from here:
 //! `scripts\restore-save.ps1` does that, run by hand.
 
 use std::collections::BTreeMap;
@@ -188,13 +189,58 @@ fn copies(set: &Path) -> Result<(Vec<PathBuf>, u64)> {
     Ok((found.into_iter().map(|(_, p)| p).collect(), next))
 }
 
+/// Whether there is a file in `dir` or below (links are not followed).
+fn has_file(dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        let kind = entry.file_type()?;
+        if kind.is_file() || kind.is_dir() && has_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `copy` has a file in `saves`.
+fn has_save(copy: &Path) -> Result<bool> {
+    let saves = copy.join(ROOTS[0]);
+    Ok(present(&saves)? && not_a_link(&saves).is_ok() && has_file(&saves)?)
+}
+
+/// The newest of `old` with a save, if none of `kept` has one.
+fn spared<'a>(old: &'a [PathBuf], kept: &[PathBuf]) -> Result<Option<&'a PathBuf>> {
+    for copy in kept {
+        if has_save(copy)? {
+            return Ok(None);
+        }
+    }
+    for copy in old.iter().rev() {
+        if has_save(copy)? {
+            return Ok(Some(copy));
+        }
+    }
+    Ok(None)
+}
+
 fn prune(set: &Path, keep: usize) {
     let found = match copies(set) {
         Ok((found, _)) => found,
         Err(e) => return loud(&format!("save backup: old copies not removed: {e:#}")),
     };
-    for old in found.iter().rev().skip(keep) {
-        if let Err(e) = std::fs::remove_dir_all(old) {
+    let (old, kept) = found.split_at(found.len().saturating_sub(keep));
+    if old.is_empty() {
+        return;
+    }
+    // Not known is not "none has one": nothing goes then.
+    let spared = match spared(old, kept) {
+        Ok(spared) => spared,
+        Err(e) => return loud(&format!("save backup: old copies not removed: {e:#}")),
+    };
+    for old in old.iter().rev().filter(|c| Some(*c) != spared) {
+        // Renamed first, which fails while a file in it is held: a copy that is partly gone must not
+        // be taken for a finished one.
+        let gone = old.with_extension("partial");
+        if let Err(e) = std::fs::rename(old, &gone).and_then(|()| std::fs::remove_dir_all(&gone)) {
             loud(&format!("save backup: could not remove the old copy {}: {e}", old.display()));
         }
     }
@@ -437,6 +483,69 @@ mod tests {
         std::fs::write(&save, b"3").unwrap();
         let third = copied(run(1));
         assert!(third.exists() && !later.exists() && theirs.exists() && marked.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_stays_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("held");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"live").unwrap();
+        let old = finished(&set, "auto-000001-20200101-000000", b"old");
+        let files = [old.join("saves").join("c").join("s"), old.join("saves").join("z")];
+        std::fs::write(&files[1], b"z").unwrap();
+        // Readable by others, but not to be deleted.
+        let held = std::fs::File::options().read(true).share_mode(1).open(&files[1]).unwrap();
+        let new = copied(backup(&data, ID, 1, CAP, NOW).unwrap());
+        assert_eq!(copies(&set).unwrap().0, [old.clone(), new.clone()]);
+        assert!(files.iter().all(|f| f.is_file()), "all of it is still there");
+        drop(held);
+        assert_eq!(backup(&data, ID, 1, CAP, NOW).unwrap(), Outcome::Unchanged(new));
+        assert_eq!(entries(&set).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_without_a_save_do_not_push_out_the_last_one_with_it() {
+        let dir = scratch("emptied");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        let older = finished(&set, "auto-000001-20200101-000000", b"older");
+        let good = finished(&set, "auto-000002-20200102-000000", b"good");
+        // The live `saves` has no file, but `storage` changes at every start.
+        let storage = data.join(ID).join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        for n in 0..4u8 {
+            std::fs::write(storage.join("s"), [n]).unwrap();
+            copied(backup(&data, ID, 2, CAP, NOW).unwrap());
+        }
+        assert!(good.join("saves").join("c").join("s").is_file() && !older.exists());
+        assert_eq!(entries(&set).len(), 3);
+        // A save again: the count holds as before.
+        for n in 0..2u8 {
+            std::fs::write(data.join(ID).join("saves").join("c").join("s"), [n]).unwrap();
+            copied(backup(&data, ID, 2, CAP, NOW).unwrap());
+        }
+        assert!(!good.exists());
+        assert_eq!(entries(&set).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Nor does a copy whose save cannot be looked at count as one without.
+    #[test]
+    fn nothing_is_removed_while_a_copy_cannot_be_read() {
+        let dir = scratch("unread");
+        let (data, set) = (dir.join("data"), set_of(&dir));
+        let old = finished(&set, "auto-000001-20200101-000000", b"old");
+        // (A file here: a folder that cannot be listed.)
+        std::fs::remove_dir_all(old.join("saves")).unwrap();
+        std::fs::write(old.join("saves"), b"x").unwrap();
+        let storage = data.join(ID).join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("s"), b"s").unwrap();
+        copied(backup(&data, ID, 1, CAP, NOW).unwrap());
+        assert!(old.join(MARKER).is_file());
+        assert_eq!(entries(&set).len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
