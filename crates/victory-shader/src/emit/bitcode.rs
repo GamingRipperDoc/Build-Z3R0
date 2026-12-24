@@ -113,7 +113,7 @@ pub(crate) enum Cast {
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
-    pub const FALSE: u8 = 0;
+    // (0, always false, and TRUE are not emitted: see `Lower::compare`.)
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
     pub const OGE: u8 = 3;

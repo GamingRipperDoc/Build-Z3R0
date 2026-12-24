@@ -1602,6 +1602,11 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            // (A removed device's fences all count as reached: asked after the
+            // wait, or its buffers would be read as the zeros they hold.)
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {}", err(e)));
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();

@@ -787,6 +787,21 @@ fn v_med3_f16_matches_rdna2_with_nan() {
     });
 }
 
+/// The comparisons that ask nothing (always false, always true) come out as the
+/// constants they are, for floats as for integers: no `fcmp false` or `fcmp
+/// true`, which other compilers never write.
+#[test]
+fn comparisons_that_ask_nothing_are_constants() {
+    let program = |op: u16| {
+        let body = [vop3(op, 20, vgpr(1), vgpr(2), 0x80), vop3(0x101, 0, 0x80, 0x81, sgpr(20))].concat();
+        build_valu_cs(&body).dxil
+    };
+    // v_cmp_f_f32, v_cmp_f_f16; v_cmp_tru_f32, v_cmp_tru_f16
+    for (float, integer) in [(0x000, 0x080), (0x0C8, 0x080), (0x00F, 0x087), (0x0EF, 0x087)] {
+        assert!(program(float) == program(integer), "{float:#05x} differs from {integer:#05x}");
+    }
+}
+
 /// Every f32 comparison (VOPC 0x000 to 0x00F: f, lt, eq, le, gt, lg, ge, o, u,
 /// nge, nlg, ngt, nle, neq, nlt, tru) gives the IEEE answer for NaNs,
 /// infinities and signed zeros.
