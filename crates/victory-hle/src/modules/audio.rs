@@ -19,6 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -332,6 +334,28 @@ struct Voice {
     trace: Trace,
 }
 
+impl Voice {
+    fn new(skip: usize) -> Voice {
+        Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        }
+    }
+}
+
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Instant,
@@ -378,24 +402,32 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+    /// (The title reads and writes the words concurrently, like the
+    /// hardware's.)
+    fn word<'a>(self, word: usize) -> &'a AtomicU32 {
+        // SAFETY: inside the context array, which is aligned and stays while
+        // `XMA` is held.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        self.word(word).load(Acquire)
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word(word).store(value, std::sync::atomic::Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// The word's other bits may be the title's, written at this moment (an
+    /// input it has just filled): they are not put back as they were.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let _ = self.word(word).fetch_update(AcqRel, Acquire, |w| Some((w & !mask) | ((value << shift) & mask)));
     }
 
     fn channels(self) -> usize {
@@ -422,23 +454,7 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
-        *slot = Some(Voice {
-            decoder: None,
-            pcm: VecDeque::new(),
-            skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
-            ended: false,
-            trace: Trace {
-                since: Instant::now(),
-                produced: 0,
-                taken: 0,
-                takes: 0,
-                partial_takes: 0,
-                frames: 0,
-                bad_frames: 0,
-                peak: 0,
-                ended_ms: None,
-            },
-        });
+        *slot = Some(Voice::new(context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES));
         drop(slot);
         wake_decoder();
     }
@@ -596,7 +612,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
-        context.set_field(0, 20 + current, 1, 0);
+        used_up(context, current);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
@@ -605,7 +621,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     let Some(frame) = xma::read_frame(data, at) else {
         // This input is used up.
-        context.set_field(0, 20 + current, 1, 0);
+        used_up(context, current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
@@ -652,10 +668,30 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        used_up(context, current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// Input `current` is the title's again, and the other one, if it waits, is
+/// the one being read from here on: a title refills an input as soon as it
+/// is free, and what it puts there comes after what waits in the other.
+fn used_up(context: Context, current: u32) {
+    let other = 1 - current;
+    let take_other = || {
+        if context.field(0, 20 + other, 1) == 1 {
+            context.set_field(4, 31, 1, other);
+        }
+    };
+    context.set_field(2, 0, 26, 0);
+    take_other();
+    context.set_field(0, 20 + current, 1, 0);
+    // (Again: the title may have filled it in between.)
+    // shortcut: with neither filled this one stays the current one, so if the
+    // title then fills both before the next look, this one goes first.
+    take_other();
 }
 
 /// `VICTORY_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
@@ -1305,23 +1341,7 @@ mod tests {
         context.set(3, first);
         context.set(4, second);
         context.set(5, input_apu);
-        let mut voice = Voice {
-            decoder: None,
-            pcm: VecDeque::new(),
-            skip: 0,
-            ended: false,
-            trace: Trace {
-                since: Instant::now(),
-                produced: 0,
-                taken: 0,
-                takes: 0,
-                partial_takes: 0,
-                frames: 0,
-                bad_frames: 0,
-                peak: 0,
-                ended_ms: None,
-            },
-        };
+        let mut voice = Voice::new(0);
         let mut step = |expect_next: u32| {
             let before = voice.pcm.len();
             assert!(decode(context, &mut voice));
@@ -1338,6 +1358,39 @@ mod tests {
         assert_eq!(step(second), 2 * subframe, "the loop's first frame");
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
+        ApuFree(input);
+    }
+
+    /// Two inputs in turn: the title fills the first again the moment it is
+    /// free, and the second, which waits, is still the next one read.
+    #[test]
+    fn an_input_refilled_early_waits_its_turn() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // A packet each, both valid, the first being read; 48 kHz mono.
+        context.set(0, 1 | 0b11 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27 | 1);
+        context.set(5, input_apu);
+        context.set(6, input_apu + xma::PACKET_BYTES as u32);
+        let mut voice = Voice::new(0);
+        let (valid, current) = (|| context.field(0, 20, 2), || context.field(4, 31, 1));
+        for _ in 0..3 {
+            assert_eq!((valid(), current()), (0b11, 0));
+            assert!(decode(context, &mut voice));
+        }
+        assert_eq!((valid(), current()), (0b10, 1), "the first is free, the second is next");
+        context.set_field(0, 20, 1, 1);
+        for _ in 0..3 {
+            assert_eq!((valid(), current()), (0b11, 1));
+            assert!(decode(context, &mut voice));
+        }
+        assert_eq!((valid(), current()), (0b01, 0), "the second is free, the first is next");
         ApuFree(input);
     }
 
