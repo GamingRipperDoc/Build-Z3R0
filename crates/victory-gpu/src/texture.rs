@@ -403,7 +403,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
         through
     };
-    let first = list.first_use(placed as usize);
+    // An upload from title memory earlier in the list is no copy of the
+    // source; the title's own copy into the view is newer than one.
+    // shortcut: known of its first copy of a region into the view, in this
+    // list, while the source stays as the last copy from it left it. What it
+    // copied whole, resolved, or wrote in earlier lists is written over. Order
+    // the writes of both when a title is seen to do that.
+    let unused = list.first_use(placed as usize);
+    let first = list.first_use(alias_key(placed)) && (unused || !host_wrote(placed as usize));
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -901,6 +908,12 @@ pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool
     list.used(upload_key(resource, first))
 }
 
+/// The key [`alias`] asks `HostList::first_use` with: its copy, until an
+/// upload writes over it.
+fn alias_key(placed: This) -> usize {
+    1 << 62 | placed as usize
+}
+
 /// The key [`upload_from`] asks `HostList::first_use` with.
 fn upload_key(resource: This, first: u32) -> usize {
     1 << 63 | (resource as usize) << 4 | first as usize & 15
@@ -955,6 +968,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     UPLOAD_STAGED.set(true);
+    list.forget_use(alias_key(resource));
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {

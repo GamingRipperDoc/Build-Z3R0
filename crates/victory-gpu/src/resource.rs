@@ -6749,4 +6749,115 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         resource_release(view);
     }
+
+    /// An upload of a view from title memory does not stand in for the copy
+    /// from the texture the host wrote there, later in the same list; the
+    /// title's own copy into the view does, and stays.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn an_alias_is_copied_after_an_upload_of_it_in_the_same_list() {
+        use crate::host::HostList;
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let (mut source, mut view) = (null, null);
+        let source_desc = ResourceDesc { flags: 4, ..texture(4, 4, 42, 1) };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
+            S_OK
+        );
+        assert_eq!(
+            create_at_address(null, resource(source).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
+            S_OK
+        );
+        resource(view).host.placed.store(true, Relaxed);
+        let held = alias_of(view).expect("an alias source");
+        assert_eq!(held.get(), source);
+        let fill = |list: &HostList, this: This, value: u32| {
+            let texture = host_resource(this).unwrap().clone();
+            let (upload, data) = host.upload_buffer(1024).unwrap();
+            crate::list::ensure_state(list, this, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            // SAFETY: four rows of four texels in the upload's 1024 mapped
+            // bytes; an open list, live resources and locations that borrow them.
+            unsafe {
+                for texel in (0..4).flat_map(|row| (0..4).map(move |x| row * 256 + x * 4)) {
+                    data.add(texel).cast::<u32>().write_unaligned(value);
+                }
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: texture.GetDesc().Format,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.keep(&upload);
+        };
+        // What the view shows after `earlier` and the alias copy in one list.
+        let shown = |earlier: &dyn Fn(&HostList)| {
+            let list = host.new_list().unwrap();
+            earlier(&list);
+            assert!(crate::texture::alias(&list, view, source));
+            crate::list::ensure_state(&list, view, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            let (back, rows) = crate::capture::read_back(&host.device, &list.list, host_resource(view).unwrap()).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the finished copy holds at least one 32-bit texel.
+            unsafe {
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let texel = mapped.cast::<u8>().add(rows.Offset as usize).cast::<u32>().read_unaligned();
+                back.Unmap(0, None);
+                texel
+            }
+        };
+        // The host writes the source: title memory still holds zeros.
+        const WRITTEN: u32 = 0x8c02_0100;
+        const COPIED: u32 = 0x8c03_0200;
+        let list = host.new_list().unwrap();
+        fill(&list, source, WRITTEN);
+        list.close();
+        host.execute(&[&list]);
+
+        let uploaded = shown(&|list| crate::texture::upload_from(list, view, 0));
+        // (The upload records itself anew: its staging buffer is let go.)
+        let between = shown(&|list| {
+            assert!(crate::texture::alias(list, view, source));
+            crate::texture::unstage(view);
+            crate::texture::upload_from(list, view, 0);
+        });
+        // (As `crate::list` records a first copy into a texture.)
+        let copied = shown(&|list| {
+            list.first_use(view as usize);
+            crate::texture::host_written(view);
+            fill(list, view, COPIED);
+        });
+        drop(held);
+        resource_release(view);
+        resource_release(source);
+        assert_eq!(
+            [uploaded, between, copied],
+            [WRITTEN, WRITTEN, COPIED],
+            "after an upload, after an alias copy and an upload, after the title's copy"
+        );
+    }
 }
