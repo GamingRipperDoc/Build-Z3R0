@@ -230,6 +230,31 @@ pub(crate) fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// How the F1 menu starts the title again: this start's options, but for `--set`.
+/// (What the menu saved goes over them, as at any start.)
+fn menu_args(o: &Play, exe: &Path) -> String {
+    let mut args = format!("play '{}'", exe.to_string_lossy().replace('\'', "''"));
+    let mut add = |on: bool, option: std::fmt::Arguments| {
+        if on {
+            args += &format!(" {option}");
+        }
+    };
+    add(o.res != "1440", format_args!("--res {}", o.res));
+    add(o.dlss != "quality", format_args!("--dlss {}", o.dlss));
+    add(o.fsr != "off", format_args!("--fsr {}", o.fsr));
+    if let Some(times) = o.framegen {
+        add(true, format_args!("--framegen {times}"));
+    }
+    add(o.fps != 1000, format_args!("--fps {}", o.fps));
+    match &o.profile {
+        Some(profile) => add(true, format_args!("--profile {profile}")),
+        None => add(o.series_s, format_args!("--series-s")),
+    }
+    add(o.no_framegen_ready, format_args!("--no-framegen-ready"));
+    add(o.no_warmup, format_args!("--no-warmup"));
+    args
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
@@ -523,23 +548,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("{}", no_fsr(&s, &home));
     }
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
-        format!(
-            "play {}{}{}{}{}",
-            quoted(&exe),
-            if o.fsr == "off" { String::new() } else { format!(" --fsr {}", o.fsr) },
-            match &o.profile {
-                Some(profile) => format!(" --profile {profile}"),
-                None if o.series_s => " --series-s".to_owned(),
-                None => String::new(),
-            },
-            if o.no_framegen_ready { " --no-framegen-ready" } else { "" },
-            if o.no_warmup { " --no-warmup" } else { "" }
-        ),
+        menu_args(o, &exe),
     );
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
@@ -607,6 +620,25 @@ mod tests {
             no_warmup: false,
             more: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_restart_from_the_menu_keeps_the_options() {
+        let exe = Path::new(r"C:\it's\game.exe");
+        assert_eq!(menu_args(&options(), exe), r"play 'C:\it''s\game.exe'");
+        let mut o = options();
+        o.res = "4k".to_owned();
+        o.dlss = "off".to_owned();
+        o.fsr = "native".to_owned();
+        o.framegen = Some(3);
+        o.fps = 60;
+        o.series_s = true;
+        o.no_framegen_ready = true;
+        o.no_warmup = true;
+        let all = "--res 4k --dlss off --fsr native --framegen 3 --fps 60 --series-s --no-framegen-ready --no-warmup";
+        assert_eq!(menu_args(&o, Path::new("g")), format!("play 'g' {all}"));
+        o.profile = Some("series-x".to_owned());
+        assert!(menu_args(&o, Path::new("g")).contains(" --profile series-x "));
     }
 
     #[test]
