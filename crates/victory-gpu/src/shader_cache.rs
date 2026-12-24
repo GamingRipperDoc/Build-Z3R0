@@ -24,6 +24,14 @@ use victory_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations of this run that could not be written into the cache.
+static NOT_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// How many translations of this run are not in the cache, as they could not
+/// be written there (`victory shaders`: not all is done then).
+pub fn not_kept() -> u64 {
+    NOT_KEPT.load(Ordering::Relaxed)
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -244,6 +252,7 @@ fn cached(
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| tracing::warn!(error = format!("{e:#}"), "translated shaders can't be kept on disk"));
                 MISSES.fetch_add(1, Ordering::Relaxed);
+                NOT_KEPT.fetch_add(1, Ordering::Relaxed);
                 return Ok(shader);
             }
         };
@@ -260,8 +269,11 @@ fn cached(
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
+    // The entry is unreadable, and stays.
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let shader = (converter.translate)(container)?;
+    NOT_KEPT.fetch_add(1, Ordering::Relaxed);
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -586,6 +598,18 @@ mod tests {
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
+        // One that can't be taken away either is translated each time, and
+        // counted as not kept.
+        for e in walk(dir.path()) {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&e, b"VSH1 broken").unwrap();
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&e).unwrap();
+            let before = not_kept();
+            assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+            assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+            assert!(not_kept() > before);
+        }
+
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
@@ -598,9 +622,11 @@ mod tests {
                 std::fs::write(folder, b"").unwrap();
             }
         }
+        let before = not_kept();
         for one in 0..8u8 {
             assert_eq!(cached(&cache, &build, &[one], translate), Ok(shader()));
         }
+        assert!(not_kept() >= before + 8);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

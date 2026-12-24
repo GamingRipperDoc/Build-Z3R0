@@ -394,7 +394,8 @@ pub fn run(
 }
 
 /// In the shader cache, so that it goes when the cache is cleared: the copy
-/// and the translation whose shaders are all in it.
+/// and the translation whose shaders are all in it (none is written when one
+/// could not be kept: the next first start then goes over them again).
 pub const DONE: &str = "translated.txt";
 
 /// What [`DONE`] holds once `game`'s shaders are translated.
@@ -426,7 +427,7 @@ pub fn precompile(
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
@@ -484,7 +485,10 @@ pub fn precompile(
         }
     }
     #[cfg(windows)]
-    if let [game] = paths.as_slice()
+    if victory_hle::modules::d3d12x::not_kept() > 0 {
+        // Nor does one of an earlier run stay.
+        let _ = std::fs::remove_file(cfg.cache_subdir("shaders")?.join(DONE));
+    } else if let [game] = paths.as_slice()
         && unread == 0
         && !stopped()
     {

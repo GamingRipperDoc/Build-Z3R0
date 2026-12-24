@@ -78,6 +78,12 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// How many translations of this run could not be written into the cache.
+#[cfg(windows)]
+pub fn not_kept() -> u64 {
+    victory_gpu::shader_cache::not_kept()
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",
