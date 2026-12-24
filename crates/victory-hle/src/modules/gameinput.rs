@@ -1210,6 +1210,15 @@ mod host {
 
     use super::*;
 
+    /// The key's scan code. Windows gives the arrows and the six keys above
+    /// them the number pad's: the mark of an extended key is missing.
+    pub(super) fn scan_code(vk: u8) -> u32 {
+        // SAFETY: plain query.
+        let code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        // Page Up and Down, End, Home, the arrows; Insert, Delete.
+        if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E) { code | 0xE000 } else { code }
+    }
+
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
@@ -1352,8 +1361,7 @@ mod host {
             }
             down.into_iter()
                 .map(|vk| KeyState {
-                    // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    scan_code: scan_code(vk),
                     virtual_key: vk,
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
@@ -1702,6 +1710,14 @@ mod tests {
 
     fn release(reading: *const Reading) {
         slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+    }
+
+    /// An arrow is not the number pad's key; that one has no mark.
+    #[cfg(windows)]
+    #[test]
+    fn arrows_have_scan_codes_of_their_own() {
+        // Left, the pad's 4, Delete, right Ctrl.
+        assert_eq!([0x25, 0x64, 0x2E, 0xA3].map(host::scan_code), [0xE04B, 0x4B, 0xE053, 0xE01D]);
     }
 
     #[test]
