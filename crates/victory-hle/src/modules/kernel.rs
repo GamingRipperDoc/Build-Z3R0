@@ -25,7 +25,7 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    find_module(&narrow_name(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
 /// A NUL-terminated string from the title.
@@ -34,6 +34,13 @@ fn narrow(text: *const u8) -> String {
     unsafe { CStr::from_ptr(text.cast()) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// A module's name or path from the title, in the code page the `...A`
+/// functions take.
+pub(super) fn narrow_name(text: *const u8) -> String {
+    // SAFETY: the title passes a NUL-terminated string.
+    host::from_ansi(unsafe { CStr::from_ptr(text.cast()) }.to_bytes())
 }
 
 /// See [`narrow`].
@@ -60,7 +67,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    copy_truncated(&host::to_ansi(&path), title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -112,7 +119,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = find_module(&narrow_name(name), runs_code(flags))
     {
         return handle;
     }
@@ -373,7 +380,8 @@ unsafe impl Sync for TitleArgv {}
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
     let list: Vec<*mut c_char> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
-        .filter_map(|a| std::ffi::CString::new(a).ok())
+        // (In the code page, as the C runtime gives them.)
+        .filter_map(|a| std::ffi::CString::new(host::to_ansi(a)).ok())
         .map(std::ffi::CString::into_raw)
         .collect();
     let count = list.len() as i32;
@@ -484,6 +492,7 @@ mod host {
     use std::ffi::c_void;
 
     use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
@@ -519,6 +528,31 @@ mod host {
     pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
         // SAFETY: see above.
         unsafe { GetModuleFileNameA(module, out, size) }
+    }
+
+    /// `text` in the process's code page, as the `...A` functions take it.
+    pub(super) fn to_ansi(text: &str) -> Vec<u8> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let (len, none) = (wide.len() as i32, std::ptr::null_mut());
+        // SAFETY: a sizing call, then one with room for the `n` bytes it said.
+        unsafe {
+            let n = WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, none, 0, std::ptr::null(), none.cast());
+            let mut out = vec![0; n.max(0) as usize];
+            WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, out.as_mut_ptr(), n, std::ptr::null(), none.cast());
+            out
+        }
+    }
+
+    /// See [`to_ansi`].
+    pub(super) fn from_ansi(text: &[u8]) -> String {
+        let len = text.len() as i32;
+        // SAFETY: as in [`to_ansi`].
+        unsafe {
+            let n = MultiByteToWideChar(CP_ACP, 0, text.as_ptr(), len, std::ptr::null_mut(), 0);
+            let mut out = vec![0u16; n.max(0) as usize];
+            MultiByteToWideChar(CP_ACP, 0, text.as_ptr(), len, out.as_mut_ptr(), n);
+            String::from_utf16_lossy(&out)
+        }
     }
 
     pub(super) fn set_last_error(code: u32) {
@@ -638,6 +672,14 @@ mod host {
         0
     }
 
+    pub(super) fn to_ansi(text: &str) -> Vec<u8> {
+        text.into()
+    }
+
+    pub(super) fn from_ansi(text: &[u8]) -> String {
+        String::from_utf8_lossy(text).into_owned()
+    }
+
     pub(super) fn set_last_error(_: u32) {}
 
     pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
@@ -718,6 +760,34 @@ mod tests {
         let mut small = [0u8; 4];
         assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
+    }
+
+    /// What `GetModuleFileNameA` gives out opens with a function that takes
+    /// such a path, finds the image again, and is read back when the title
+    /// asks to be started again; so is a path among its arguments.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_given_out_in_ansi_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // (Cut to what the code page of the PC the test runs on can write.)
+        let written = |text: &str| host::from_ansi(&host::to_ansi(text)) == text;
+        let name: String = "Vidéo-Ж-名".chars().filter(|c| written(&c.to_string())).collect();
+        let path = dir.path().join(format!("{name}.exe"));
+        if !written(&path.to_string_lossy()) {
+            return;
+        }
+        std::fs::write(&path, "").unwrap();
+        let base = 0x7000_1000_0000;
+        runtime::set_image_path(base, &path);
+        let mut buf = [0u8; 1024];
+        assert_ne!(GetModuleFileNameA(base as *mut c_void, buf.as_mut_ptr(), buf.len() as u32), 0);
+        assert_ne!(crate::modules::files::GetFileAttributesA(buf.as_ptr().cast()), u32::MAX, "{name}");
+        assert_eq!(GetModuleHandleA(buf.as_ptr()) as usize, base, "{name}");
+        assert_eq!(crate::modules::xgame::path(buf.as_ptr().cast()), path.to_string_lossy());
+        let given = title_argv(&path.to_string_lossy(), &[]);
+        // SAFETY: one argument was given.
+        let first = unsafe { **given.list.get() };
+        assert_ne!(crate::modules::files::GetFileAttributesA(first), u32::MAX, "{name}");
     }
 
     /// The title's arguments come right after the program, and the list ends

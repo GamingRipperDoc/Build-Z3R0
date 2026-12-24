@@ -6,7 +6,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, token,
 };
 use crate::runtime;
 
@@ -74,7 +74,7 @@ extern "system" fn launch_new_game(
     args: *const c_char,
     _user: *const c_void,
 ) {
-    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    let (exe, args) = (path(exe), path(args));
     tracing::info!(exe, args, "XLaunchNewGame");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
@@ -93,6 +93,20 @@ extern "system" fn launch_new_game(
     }
     #[cfg(not(windows))]
     let _ = command;
+}
+
+/// A path from the title, or arguments that may hold one (nothing for a null
+/// pointer): UTF-8, as this API takes it, or what the title was
+/// given by `GetModuleFileNameA`, in the code page.
+/// shortcut: a code page path whose bytes happen to be UTF-8 too is read as
+/// UTF-8; comparing it with the running image's would tell.
+pub(super) fn path(path: *const c_char) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated string.
+    let utf8 = unsafe { std::ffi::CStr::from_ptr(path) }.to_str();
+    utf8.map_or_else(|_| super::kernel::narrow_name(path.cast()), str::to_owned)
 }
 
 /// Our own arguments for the relaunch: the title's executable replaced by
