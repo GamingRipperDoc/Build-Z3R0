@@ -6860,4 +6860,42 @@ float4 lit() : SV_Target { return 1.0; }
             "after an upload, after an alias copy and an upload, after the title's copy"
         );
     }
+
+    /// A texture that is copied back, written, given other memory by the
+    /// title and written again in one list: the second write asks for the
+    /// copy again, the first one's being for memory it no longer has.
+    #[cfg(windows)]
+    #[test]
+    fn a_rewritten_back_texture_after_reuse_is_read_back() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let mut tex = null;
+        // (One of the kinds `VICTORY_TEXTURE_BACK` names when it is unset.)
+        let desc = ResourceDesc { flags: 4, ..texture(256, 256, 41, 1) };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut tex),
+            S_OK
+        );
+        if !crate::texback::wanted(tex) {
+            eprintln!("VICTORY_TEXTURE_BACK leaves this kind out; not run");
+            resource_release(tex);
+            return;
+        }
+        let (_, at, _) = title_texture(tex).expect("a console layout");
+        let backs = |reused: bool| {
+            let list = host.new_list().unwrap();
+            list.texture_written(tex);
+            if reused {
+                crate::texback::replaced(at);
+            }
+            list.texture_written(tex);
+            list.close();
+            list.texture_backs()
+        };
+        assert_eq!(backs(false), 1, "two writes, one copy");
+        assert_eq!(backs(true), 1, "the copy for the memory it has now");
+        resource_release(tex);
+    }
 }

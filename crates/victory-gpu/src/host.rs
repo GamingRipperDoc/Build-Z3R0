@@ -8343,7 +8343,9 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
+        // (One for memory the title has taken back since is dropped when the
+        // list closes: this write needs its own.)
+        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize && target.fresh())
             && let Some(target) = crate::texback::Target::new(resource)
         {
             deferred.back_wanted.push(target);
@@ -8811,6 +8813,12 @@ impl HostList {
     #[cfg(test)]
     pub(crate) fn defer_texture_back(&self, back: crate::texback::Back) {
         self.deferred().texture_backs.push(back);
+    }
+
+    /// How many textures the closed list copies back.
+    #[cfg(test)]
+    pub(crate) fn texture_backs(&self) -> usize {
+        self.deferred().texture_backs.len()
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

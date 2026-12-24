@@ -343,6 +343,11 @@ impl Target {
     pub(crate) fn owner(&self) -> usize {
         self.ticket.owner
     }
+
+    /// Whether the texture still has the memory it had when it was written.
+    pub(crate) fn fresh(&self) -> bool {
+        self.ticket.valid.load(Ordering::Acquire)
+    }
 }
 
 type FootprintKey = (u64, u32, u16, u16, i32);
