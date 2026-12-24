@@ -2738,7 +2738,8 @@ impl HostHeap {
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
+    /// left to their draws first ([`HostHeap::changed_due`]). Returns how many
+    /// slots it made due.
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
@@ -2755,10 +2756,9 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            textures.changed(slot, frame, self.changed_due(slot, frame, 1));
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -2780,10 +2780,9 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            textures.changed(slot, frame, self.changed_due(slot, frame, 1));
         }
         slots.len()
     }
@@ -2877,7 +2876,8 @@ impl HostHeap {
 
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
-    /// before a one-shot ped/decoration bake draw.
+    /// before a one-shot ped/decoration bake draw; those tables read, when
+    /// their draws have had their time ([`HostHeap::changed_due`]).
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
         let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
@@ -2897,7 +2897,7 @@ impl HostHeap {
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
         for &slot in &slots {
-            textures.changed(slot, frame, frame);
+            textures.changed(slot, frame, self.changed_due(slot, frame, 0));
         }
         slots.len()
     }
@@ -2913,7 +2913,6 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let held = slots.len();
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         // Uploaded before: out of the queue, or in it after an upload (in
@@ -2925,7 +2924,7 @@ impl HostHeap {
             return [held, slots.len(), 0];
         }
         for &slot in &slots {
-            textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            textures.changed(slot, frame, self.changed_due(slot, frame, PAGE_WRITE_AFTER));
         }
         [held, slots.len(), slots.len()]
     }
@@ -3678,6 +3677,16 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
+    /// The frame from which slot `index`, whose texture's memory changed in
+    /// `frame`, is due: `soon` frames on; one a table showed lately when a
+    /// draw that reads it (which brings it up to date, and takes it out of
+    /// the queue) has had its time, as after a write of the slot. Such a slot
+    /// was passed over, and kept the old texture if only shaders that pick it
+    /// by index read it from there on.
+    fn changed_due(&self, index: u32, frame: u64, soon: u64) -> u64 {
+        frame + if self.tabled_lately(index, frame) { TABLED_GRACE } else { soon }
+    }
+
     /// What `tabled` holds for title slot `index`; 0: never a table's.
     fn tabled_stamp(&self, index: u32) -> u32 {
         self.tabled
@@ -3787,6 +3796,10 @@ impl HostHeap {
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
+        // shortcut: a slot that tables read, written since, and that only
+        // shaders which pick it by index read from there on is not known by
+        // its memory, and what is written there without a descriptor is not
+        // seen in it.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
                 if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
@@ -7515,6 +7528,23 @@ mod tests {
         assert_eq!(heap.texture_slots_remapped(50), 1);
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
+        // One a draw read through a table: when such a draw has had its time.
+        heap.tabled_in(1, true, 51);
+        if tabled_out() {
+            assert_eq!(slots(u64::MAX), []);
+        }
+        remapped(at as usize, 0x1000);
+        assert_eq!(heap.texture_slots_remapped(52), 1);
+        assert_eq!(slots(52 + TABLED_GRACE - 1), if tabled_out() { vec![] } else { vec![1] });
+        assert_eq!(slots(52 + TABLED_GRACE), [1]);
+        // The same for a write the kernel told of, which the next bake takes.
+        heap.tabled_in(1, true, 70);
+        if tabled_out() {
+            BAKE_PAGE_WRITTEN.lock().unwrap().push((at, at + 0x1000));
+            assert_eq!(heap.texture_slots_bake_written(71), 1);
+            assert_eq!(slots(71 + TABLED_GRACE - 1), []);
+            assert_eq!(slots(71 + TABLED_GRACE), [1]);
+        }
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
