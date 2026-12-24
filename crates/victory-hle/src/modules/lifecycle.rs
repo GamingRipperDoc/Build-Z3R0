@@ -132,6 +132,8 @@ fn english_input() {
 struct MouseCapture {
     window: usize,
     center: (i32, i32),
+    /// How far from the centre the pointer may go before it is put back.
+    room: (i32, i32),
     reference: Option<(i32, i32)>,
     hidden: i32,
 }
@@ -170,6 +172,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
         if state.center != center { state.reference = None; }
         state.window = hwnd as usize;
         state.center = center;
+        state.room = ((area.right - area.left) / 16, (area.bottom - area.top) / 16);
     }
 }
 
@@ -182,11 +185,25 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
         let mut point = POINT::default();
         if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
         let point = (point.x, point.y);
-        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
-        let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
-            .then_some(state.center);
+        // Back to the middle: at the window's edge the pointer stops, and a
+        // turn of the view with it. Where it landed is asked for: on a scaled
+        // screen that can be a pixel beside what was set, which counted as
+        // motion would turn the view by itself.
+        // shortcut: a flick over nearly half the window between two looks
+        // (8 ms) is cut at the edge, and a tablet's pen, whose place is its
+        // own, reads as motion each time; raw input would tell them apart.
+        let warped = (strayed(point, state.center, state.room)
+            && wm::SetCursorPos(state.center.0, state.center.1) != 0)
+            .then(|| {
+                let mut landed = POINT::default();
+                if wm::GetCursorPos(&mut landed) != 0 { (landed.x, landed.y) } else { state.center }
+            });
         Some(mouse_motion(&mut state.reference, point, warped))
     }
+}
+
+fn strayed(point: (i32, i32), center: (i32, i32), room: (i32, i32)) -> bool {
+    (point.0 - center.0).abs() > room.0 || (point.1 - center.1).abs() > room.1
 }
 
 fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: Option<(i32, i32)>) -> (i64, i64) {
@@ -594,6 +611,23 @@ mod tests {
         assert_eq!(mouse_motion(&mut reference, (970, 535), Some((960, 540))), (10, -5));
         assert_eq!(mouse_motion(&mut reference, (960, 540), None), (0, 0));
         assert_eq!(reference, Some((960, 540))); // Failed/disabled warp uses the sample.
+    }
+
+    /// A turn wider than the window, the pointer held inside it and landing a
+    /// pixel beside the centre each time it is put back.
+    #[test]
+    fn a_long_turn_does_not_stop_at_the_edge() {
+        let (center, room, right) = ((960, 540), (120, 67), 1919);
+        let (mut at, mut reference, mut turned) = (center, None, 0);
+        for step in 0..=1000 {
+            at.0 = (at.0 + if step == 0 { 0 } else { 30 }).min(right);
+            let warped = strayed(at, center, room).then_some((center.0 - 1, center.1));
+            turned += mouse_motion(&mut reference, at, warped).0;
+            at = warped.unwrap_or(at);
+        }
+        assert_eq!(turned, 30 * 1000);
+        // The hand still: so is the view.
+        assert_eq!(mouse_motion(&mut reference, at, None), (0, 0));
     }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
