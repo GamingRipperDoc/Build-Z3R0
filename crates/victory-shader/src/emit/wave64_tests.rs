@@ -1222,3 +1222,84 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+/// As [`on_the_card`], and gives the first `dwords` dwords of the UAV. A device that has waves of
+/// `wave` lanes must take the program.
+fn whole_uav(shader: &HostShader, wave: u32, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return None;
+    };
+    let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: options is the correctly sized output for this feature query.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .expect("wave capabilities");
+    }
+    if !(options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&wave) {
+        eprintln!("the hardware device has no waves of {wave}; not run");
+        return None;
+    }
+    let (root, pso) = host.compute_pipeline(shader).expect("the pipeline");
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = constants[d as usize];
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(dwords)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    Some(out[0].clone())
+}
+
+/// `ds_bpermute_b32` in a console wave of 64 reads within the lane's own 32: lane t names lane
+/// t ^ 33, in the other half, and reads lane t ^ 1, on hosts of 64-lane and 32-lane waves. A lane
+/// that is not there (17 threads: that of the last one) gives 0. (The host leaves such a read
+/// undefined: a card may give 0 without the check for it too, as the one this was written on does.)
+#[test]
+fn a_backward_permute_reads_within_the_lanes_half() {
+    let body = [
+        0x3A08_00A1, // v_xor_b32 v4, 33, v0
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0xDACC_0000,
+        0x0200_0004, // ds_bpermute_b32 v2, v4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mut ran = Vec::new();
+    for threads in [17, 64, 128] {
+        let native = native_of(&body, true, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        for host_wave in [64, 32] {
+            let shader = lowered_on(&native, &p, &HashSet::new(), host_wave)
+                .unwrap_or_else(|e| panic!("{threads} threads, host waves of {host_wave}: {e:?}"));
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            }
+            let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(out) = whole_uav(&shader, host_wave, [0, 0], threads) {
+                let want: Vec<u32> = (0..threads).map(|t| if t ^ 1 < threads { t ^ 1 } else { 0 }).collect();
+                assert_eq!(out, want, "{threads} threads, host waves of {host_wave}");
+                ran.push((threads, host_wave));
+            }
+        }
+    }
+    eprintln!("ran on the hardware device (threads, host wave): {ran:?}");
+}
