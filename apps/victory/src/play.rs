@@ -233,7 +233,7 @@ pub(crate) fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// How the F1 menu starts the title again: this start's options, but for `--set`.
 /// (What the menu saved goes over them, as at any start.)
 fn menu_args(o: &Play, exe: &Path) -> String {
-    let mut args = format!("play '{}'", exe.to_string_lossy().replace('\'', "''"));
+    let mut args = format!("play {}", victory_gpu::quoted(&exe.to_string_lossy()));
     let mut add = |on: bool, option: std::fmt::Arguments| {
         if on {
             args += &format!(" {option}");

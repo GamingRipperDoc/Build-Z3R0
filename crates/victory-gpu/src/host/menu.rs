@@ -129,6 +129,19 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
 ];
 
+/// A text in quotes for the line the menu's restart has PowerShell run. It ends a quoted text at any of these
+/// five, so each is doubled.
+pub fn quoted(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out + "'"
+}
+
 /// The settings for the launcher's Settings page (`victory menu-items`): a line each, the variable, its name
 /// and its values with their names, split by tabs (an empty value: not set).
 pub fn listing() -> String {
@@ -703,9 +716,8 @@ impl Menu {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return false;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
         let args = get("VICTORY_MENU_ARGS");
-        let command = format!("Start-Sleep 3; & '{play}' {args}");
+        let command = format!("Start-Sleep 3; & {} {args}", quoted(&play.to_string_lossy()));
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         match std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
@@ -901,6 +913,12 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_text_ends_where_it_should() {
+        assert_eq!(quoted(r"C:\it's\$x;"), r"'C:\it''s\$x;'");
+        assert_eq!(quoted("a\u{2018}b\u{2019}c\u{201a}d\u{201b}"), "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201a}\u{201a}d\u{201b}\u{201b}'");
+    }
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {

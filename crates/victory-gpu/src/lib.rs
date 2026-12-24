@@ -126,7 +126,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::menu_items;
+pub use host::{menu_items, quoted};
 #[cfg(windows)]
 pub use host::on_failure;
 

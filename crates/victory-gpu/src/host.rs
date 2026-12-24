@@ -4863,7 +4863,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod menu;
-pub use menu::listing as menu_items;
+pub use menu::{listing as menu_items, quoted};
 mod panel;
 mod place;
 mod send;
