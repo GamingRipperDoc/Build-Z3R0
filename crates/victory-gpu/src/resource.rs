@@ -1459,6 +1459,12 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // One relocation took out with too few levels comes back, to be replaced
+    // below: it would stay so, no view asking again. (Any other stays out: the
+    // texture pass asks here too, just before it makes the new copy.)
+    if made.is_none() && out_from(this).is_some_and(|base| base > base_level(&r.desc, first)) {
+        relocation_back(this, r, &mut made);
+    }
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -3466,10 +3472,10 @@ fn take_out(this: This) -> Option<Made> {
     Some(made)
 }
 
-/// Whether [`relocate`] took `this`'s copy out and it was not made again yet.
+/// The first level of `this`'s copy, if [`relocate`] took that out and it was not made again yet.
 #[cfg(windows)]
-fn is_out(this: This) -> bool {
-    RELOCATED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.0 == this as usize)
+fn out_from(this: This) -> Option<u32> {
+    RELOCATED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == this as usize).map(|e| e.2.0.base)
 }
 
 /// In [`hosted`], under the texture's lock, with no copy there: one [`relocate`] took out
@@ -3555,7 +3561,7 @@ pub(crate) fn pass_host_resource<'a>(this: This) -> Option<&'a windows::Win32::G
         || this.is_null()
         || OUT[0].load(std::sync::atomic::Ordering::Relaxed) == 0
         || crate::texture::BAKING.get()
-        || !is_out(this)
+        || out_from(this).is_none()
     {
         return host_resource(this);
     }
@@ -6707,6 +6713,39 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A view from an earlier level that comes while relocation has the copy
+    /// out: the copy that comes back is not left with too few levels.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_is_out_grows_too() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        assert_eq!(host_copy(texture).unwrap().base, 2);
+        // As `relocate` takes one out.
+        let r = resource(texture);
+        let old = r.host.made.lock().unwrap().take().unwrap();
+        let bytes = old.0.bytes;
+        RELOCATED.lock().unwrap().push((texture as usize, crate::host::moment(), old));
+        OUT[0].fetch_add(1, Relaxed);
+        OUT[1].fetch_add(bytes, Relaxed);
+        // The texture pass asks just before it makes the new copy: that one stays out.
+        want_level(texture, 2);
+        assert!(r.host.made.lock().unwrap().is_none());
+        want_level(texture, 0);
+        // What `hosted` does first with relocation on.
+        relocation_back(texture, r, &mut r.host.made.lock().unwrap());
+        assert_eq!(host_copy(texture).unwrap().base, 0);
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases
