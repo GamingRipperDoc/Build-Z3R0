@@ -79,56 +79,8 @@ impl Drop for RawReadBack {
     }
 }
 
-/// Idle persistently mapped read-back buffers, bucketed by power-of-two
-/// capacity and ordered oldest-first so watermark trims evict untouched buffers.
-struct ReadBackPool {
-    kept: Vec<RawReadBack>,
-    bytes: u64,
-    low: u64,
-}
-
-impl ReadBackPool {
-    const fn new() -> Self {
-        Self { kept: Vec::new(), bytes: 0, low: 0 }
-    }
-
-    fn take(&mut self, capacity: u64) -> Option<RawReadBack> {
-        let at = self.kept.iter().rposition(|b| b.capacity == capacity)?;
-        self.bytes -= capacity;
-        self.low = self.low.min(self.bytes);
-        Some(self.kept.remove(at))
-    }
-
-    fn give(&mut self, raw: RawReadBack, most: u64) -> Option<RawReadBack> {
-        if self.bytes.saturating_add(raw.capacity) > most {
-            return Some(raw);
-        }
-        self.bytes += raw.capacity;
-        self.kept.push(raw);
-        None
-    }
-
-    fn trim_window(&mut self) -> Vec<RawReadBack> {
-        let mut out = Vec::new();
-        let mut left = self.low;
-        while let Some(at) = self.kept.iter().position(|b| b.capacity <= left) {
-            let raw = self.kept.remove(at);
-            left -= raw.capacity;
-            self.bytes -= raw.capacity;
-            out.push(raw);
-        }
-        self.low = self.bytes;
-        out
-    }
-
-    fn clear(&mut self) -> Vec<RawReadBack> {
-        self.bytes = 0;
-        self.low = 0;
-        std::mem::take(&mut self.kept)
-    }
-}
-
-static READBACK_POOL: Mutex<ReadBackPool> = Mutex::new(ReadBackPool::new());
+/// Idle persistently mapped read-back buffers, bucketed by power-of-two capacity.
+static READBACK_POOL: Mutex<crate::host::Spare<RawReadBack>> = Mutex::new(crate::host::Spare::new());
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -136,19 +88,11 @@ fn bucket_capacity(size: u64) -> Option<u64> {
     size.max(POOL_MIN).checked_next_power_of_two()
 }
 
-/// Whether the PC is short of memory, so that no buffer is kept or handed out
-/// again. (Not while a test has turned the pool on: it tests the pool, however
-/// little is free on the PC it runs on.)
-pub(crate) fn short_of_memory() -> bool {
-    #[cfg(test)]
-    if TEST_POOL_OVERRIDE.load(Ordering::Relaxed) == 2 {
-        return false;
-    }
-    crate::residency::pressured()
-}
-
-fn pool_cap(pooled: bool, pressured: bool, limited_ram: bool) -> u64 {
-    if !pooled || pressured {
+/// (Also while the PC is short of memory, which a world on a 32 GB PC is all along:
+/// the pool was off then, and each of 100 to 190 read backs a second made a buffer of
+/// its own, 0.4 ms each.)
+fn pool_cap(pooled: bool, limited_ram: bool) -> u64 {
+    if !pooled {
         0
     } else if limited_ram {
         POOL_CAP_LIMITED
@@ -210,7 +154,6 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !short_of_memory()
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -229,30 +172,22 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 }
 
 fn give_read_back(raw: RawReadBack) {
-    let most = pool_cap(
-        readback_pool(),
-        short_of_memory(),
-        crate::residency::limited_host_ram(),
-    );
-    let mut freed = Vec::new();
-    if let Some(rejected) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most) {
-        freed.push(rejected);
-    }
-    if crate::host::allocator_trim().is_some() {
-        static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let last = LAST.load(Ordering::Relaxed);
-        if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            freed.extend(READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window());
-        }
-    }
+    let most = pool_cap(readback_pool(), crate::residency::limited_host_ram());
+    let capacity = raw.capacity;
+    let over = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, capacity, most);
     // Dropped outside the pool lock (`D3DKMTDestroyAllocation2`).
-    drop(freed);
+    drop(over);
 }
 
-/// Frees all idle read-back buffers when host memory is pressured.
+/// Frees the read-back buffers nobody took for a while. False: there were none.
+pub(crate) fn trim_idle(now: u64) -> bool {
+    let idle = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(0, now);
+    !idle.is_empty()
+}
+
+/// Frees all idle read-back buffers (an allocation is about to fail).
 pub(crate) fn trim_read_backs() {
-    let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
     drop(freed);
 }
 
@@ -658,10 +593,9 @@ mod tests {
         assert_eq!(bucket_capacity(512 << 10), Some(512 << 10));
         assert_eq!(bucket_capacity((512 << 10) + 256), Some(1 << 20));
 
-        assert_eq!(pool_cap(true, false, false), 64 << 20);
-        assert_eq!(pool_cap(true, false, true), 32 << 20);
-        assert_eq!(pool_cap(true, true, false), 0);
-        assert_eq!(pool_cap(false, false, false), 0);
+        assert_eq!(pool_cap(true, false), 64 << 20);
+        assert_eq!(pool_cap(true, true), 32 << 20);
+        assert_eq!(pool_cap(false, false), 0);
 
         // Scratch <= 4 MiB stays retained across calls; > 4 MiB is released immediately after use.
         with_tiled_scratch(512 << 10, |s| assert_eq!(s.len(), 512 << 10));

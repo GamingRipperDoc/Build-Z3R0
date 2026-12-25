@@ -882,7 +882,11 @@ fn log_memory() {
     );
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [sends, spare] = crate::host::sends_alive().map(|b| b >> 20);
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
+             for what submissions send up: {sends} MB, {spare} MB of it spare"
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

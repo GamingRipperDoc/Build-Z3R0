@@ -115,8 +115,22 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+impl Drop for Memory {
+    fn drop(&mut self) {
+        ALIVE_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+/// Bytes of all of it there is.
+static ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What submissions that have run gave back. (What the busiest moment of a run
+/// took stayed for all of it, up to [`kept`]: what nobody takes for a while goes,
+/// [`trims`].)
+static SPARE: Mutex<Spare<Memory>> = Mutex::new(Spare::new());
+
+/// The least made. (8 MiB before: many submissions send some KB.)
+const LEAST: u64 = 1 << 20;
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
@@ -136,22 +150,20 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
+    let size = size.max(LEAST);
+    if let Some(memory) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fit(size, size.saturating_mul(4)) {
+        return Some(memory);
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size.next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    ALIVE_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
@@ -161,12 +173,43 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    let size = memory.size;
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let over = give_in_place_of_larger(&mut spare, memory, size, kept());
+    // (Freed without the lock.)
+    drop(spare);
+    drop(over);
+}
+
+/// [`Spare::give`], but where there is no room the larger ones make some: those a busy moment left would keep out
+/// what every submission takes. What has to go comes back.
+fn give_in_place_of_larger<T>(spare: &mut Spare<T>, thing: T, size: u64, most: u64) -> Vec<T> {
+    let mut over = Vec::new();
+    while spare.bytes + size > most
+        && let Some(larger) = spare.take_fit(size + 1, u64::MAX)
+    {
+        over.push(larger);
     }
+    over.extend(spare.give(thing, size, most));
+    over
+}
+
+/// What nobody took for a while goes. False: nothing did.
+pub(super) fn trim(now: u64) -> bool {
+    let idle = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim(0, now);
+    !idle.is_empty()
+}
+
+/// All that is kept goes.
+pub(super) fn let_go() {
+    let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
+    drop(gone);
+}
+
+/// For the memory line: the bytes of all there is, and of what is kept.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alive() -> [u64; 2] {
+    [ALIVE_BYTES.load(Ordering::Relaxed), SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes]
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -325,5 +368,24 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One big buffer that fills the pool does not keep the small ones out, which would be made anew each time.
+    #[test]
+    fn a_smaller_one_takes_the_place_of_a_larger() {
+        let mut spare: Spare<u32> = Spare::new();
+        for (thing, size) in [(1, 60), (2, 40)] {
+            assert!(give_in_place_of_larger(&mut spare, thing, size, 100).is_empty());
+        }
+        assert_eq!(give_in_place_of_larger(&mut spare, 3, 1, 100), [2]);
+        assert_eq!(spare.take(1), Some(3));
+        // A larger one than all that are kept finds no room and goes.
+        assert_eq!(give_in_place_of_larger(&mut spare, 4, 70, 100), [4]);
+        assert_eq!(spare.bytes, 60);
     }
 }

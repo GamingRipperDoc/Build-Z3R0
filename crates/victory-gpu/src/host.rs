@@ -455,13 +455,17 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+    // Only where an allocation is about to fail. A PC with 32 GB is short of memory
+    // (`residency::pressured`) from the moment a world is there to its end: all the spare
+    // chunks went once a second then, and the next frame made some 75 anew (27 ms), and
+    // each read back had a buffer of its own (100 to 190 a second, 0.4 ms each). What
+    // nobody takes goes by itself ([`trims`]).
+    if crate::residency::critical_commit() {
+        let_spares_go();
+    } else if trims() {
+        trim_spares(now);
     }
-    if crate::texback::short_of_memory() {
-        crate::texback::trim_read_backs();
-    }
-    uav_pool::sweep_uav_spare();
+    uav_pool::sweep_uav_spare(now);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1503,8 +1507,10 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// prelude is used only while its list's submission runs, so a list takes
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
-/// (Each with when its allocator was made, for [`allocator_trim`].)
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+/// (Each with when its allocator was made, for [`allocator_trim`]; each of
+/// size 1. The most ever in the air at once stayed for the run, some 200 of
+/// 1 MB each: those nobody took for a while go, [`trims`].)
+static PRELUDES: Mutex<Spare<(Prelude, u64)>> = Mutex::new(Spare::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
@@ -1525,7 +1531,7 @@ impl Drop for HostList {
 }
 
 /// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+const PRELUDES_KEPT: u64 = 256;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2317,6 +2323,8 @@ impl Drop for Counted {
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
+    /// Memory shaders can write too ([`Host::shared_buffer`]), not upload memory.
+    shared: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2366,52 +2374,82 @@ fn scratch_pool() -> bool {
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
-struct Spare<T> {
+pub(crate) struct Spare<T> {
     kept: Vec<(T, u64)>,
-    bytes: u64,
+    pub(crate) bytes: u64,
     /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
     /// while and never asked for (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
     low: u64,
+    /// When the next one is due ([`now_ms`]).
+    due: u64,
+}
+
+/// How often a [`Spare`] is trimmed, in milliseconds.
+const TRIM_EVERY: u64 = 10_000;
+
+/// The most things one trim takes out (freeing a buffer takes 0.13 ms), and
+/// how long after it the next one takes more of what it left, in milliseconds.
+const TRIM_MOST: usize = 8;
+const TRIM_AGAIN: u64 = 1_000;
+
+/// Whether what the pools keep goes once nobody has asked for it in
+/// [`TRIM_EVERY`] ([`Spare::trim`]): with [`allocator_trim`], and without it
+/// while the PC is short of memory.
+pub(crate) fn trims() -> bool {
+    allocator_trim().is_some() || crate::residency::pressured()
 }
 
 impl<T> Spare<T> {
-    const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0, low: 0 }
+    pub(crate) const fn new() -> Self {
+        Spare { kept: Vec::new(), bytes: 0, low: 0, due: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
-    fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+    pub(crate) fn take(&mut self, size: u64) -> Option<T> {
+        self.take_fit(size, size)
+    }
+
+    /// The smallest thing kept of `size` to `most` bytes; of several of that
+    /// size the one given last (the others grow old: [`Spare::trim`]).
+    fn take_fit(&mut self, size: u64, most: u64) -> Option<T> {
+        let fits = self.kept.iter().enumerate().rev().filter(|(_, (_, s))| (size..=most).contains(s));
+        let (at, &(_, size)) = fits.min_by_key(|(_, (_, s))| *s)?;
         self.bytes -= size;
         self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
     }
 
-    /// With [`allocator_trim`]: takes out the oldest things kept, up to the
+    /// Once in [`TRIM_EVERY`]: takes out the oldest things kept, up to the
     /// fewest bytes kept since the last trim (none of those was asked for in
-    /// all that time), to be freed. The first trim knows no window yet and
-    /// takes nothing.
-    fn trim(&mut self) -> Vec<(T, u64)> {
-        self.trim_above(0)
-    }
-
-    /// As [`Spare::trim`], keeping at least `floor` bytes warm.
-    fn trim_above(&mut self, floor: u64) -> Vec<(T, u64)> {
+    /// all that time), to be freed; `floor` bytes stay. Past [`TRIM_MOST`] the
+    /// rest goes at the next trims, [`TRIM_AGAIN`] apart. The first trim knows
+    /// no window yet and takes nothing.
+    pub(crate) fn trim(&mut self, floor: u64, now: u64) -> Vec<(T, u64)> {
         let mut out = Vec::new();
+        if now < self.due {
+            return out;
+        }
         let mut left = self.low.saturating_sub(floor);
         while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
+            if out.len() == TRIM_MOST {
+                // (What is left of `low` was not asked for either.)
+                self.due = now + TRIM_AGAIN;
+                return out;
+            }
             let (thing, size) = self.kept.remove(at);
             left -= size;
+            self.low -= size;
             self.bytes -= size;
             out.push((thing, size));
         }
+        self.due = now + TRIM_EVERY;
         self.low = self.bytes;
         out
     }
 
     /// Evicts oldest kept entries until `self.bytes <= max_bytes`.
-    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
+    pub(crate) fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
         let mut out = Vec::new();
         while self.bytes > max_bytes && !self.kept.is_empty() {
             let (thing, size) = self.kept.remove(0);
@@ -2424,7 +2462,7 @@ impl<T> Spare<T> {
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    pub(crate) fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
@@ -2434,26 +2472,27 @@ impl<T> Spare<T> {
     }
 }
 
-/// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Scratch chunks no list holds: of upload memory, and [shared](Chunk::shared) ones.
+static SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+fn take_chunk(host: &Host, size: u64, shared: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
+        shared,
     })
 }
 
@@ -2465,78 +2504,76 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
-                spare.give(chunk, size, limit)
+    for (chunk, size) in chunks {
+        let back = if scratch_pool() {
+            let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                SPARE_KEPT
             } else {
-                Some(chunk)
+                SPARE_MOST
             };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            let mut spare = SPARE[usize::from(chunk.shared)].lock().unwrap_or_else(|e| e.into_inner());
+            let back = spare.give(chunk, size, limit);
+            if back.is_none() {
+                // (Counted before another thread can take it and count it out.)
+                ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                ALIVE[4].fetch_add(size, Ordering::Relaxed);
             }
-        }
-    }
-    // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
-    if allocator_trim().is_some() {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let now = now_ms();
-        let last = LAST.load(Ordering::Relaxed);
-        if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim();
-            for (chunk, size) in trimmed {
-                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                SPARE_TRIMMED.fetch_add(size, Ordering::Relaxed);
-                freed.push(chunk);
-            }
+            back
+        } else {
+            Some(chunk)
+        };
+        if let Some(chunk) = back {
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            freed.push(chunk);
         }
     }
     // Freed outside the lock.
     drop(freed);
 }
 
-/// Bytes of spare scratch chunks freed by the trim ([`allocator_trim`])
-/// since the start.
+/// Bytes of spare scratch chunks freed by the trim ([`trims`]) since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
-    uav_pool::trim_uav_spare_pressure();
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
+/// Frees `chunks`, taken out of the spare ones.
+fn let_chunks_go(chunks: Vec<(Chunk, u64)>) {
+    let (count, bytes) = (chunks.len() as u64, chunks.iter().map(|(_, s)| *s).sum());
+    for (alive, less) in [(1, count), (2, bytes), (3, count), (4, bytes)] {
+        ALIVE[alive].fetch_sub(less, Ordering::Relaxed);
+    }
+    SPARE_TRIMMED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Everything the pools keep goes, used or not.
+fn let_spares_go() {
+    for spare in &SPARE {
+        let gone = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
+        let_chunks_go(gone);
+    }
+    let gone = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
+    PRELUDES_ALIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
+    send::let_go();
+    crate::texback::trim_read_backs();
+}
+
+/// What nobody asked the pools for in [`TRIM_EVERY`] goes ([`Spare::trim`]; scratch chunks by age
+/// are from the memory stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0). From
+/// the sweep, not where things are given back: a pool nobody uses any more is given nothing. One
+/// pool a second, so that no submission waits for more than [`TRIM_MOST`] to be freed.
+fn trim_spares(now: u64) {
+    let chunks = |spare: &Mutex<Spare<Chunk>>| {
+        let idle = spare.lock().unwrap_or_else(|e| e.into_inner()).trim(0, now);
+        let any = !idle.is_empty();
+        let_chunks_go(idle);
+        any
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    let preludes = || {
+        let idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).trim(0, now);
+        PRELUDES_ALIVE.fetch_sub(idle.len() as u64, Ordering::Relaxed);
+        !idle.is_empty()
+    };
+    let _ = SPARE.iter().any(chunks) || preludes() || send::trim(now) || crate::texback::trim_idle(now);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2813,8 +2850,9 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// Standalone upload footprints kept through this list's fence (movie planes).
-    plane_uploads: Vec<(Chunk, u64)>,
+    /// Chunks of its own the list keeps through its fence: movie planes, and what
+    /// [`HostList::upload`] gave.
+    chunks: Vec<(Chunk, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
@@ -2890,7 +2928,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_chunks(std::mem::take(&mut self.chunks));
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
@@ -4844,6 +4882,8 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+#[cfg(feature = "diagnostics")]
+pub(crate) use send::alive as sends_alive;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -7880,14 +7920,9 @@ impl HostList {
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
-        } else {
-            drop(kept);
-            drop(prelude);
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
-        }
+        // (Destroyed without the lock.)
+        let over = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).give(prelude, 1, PRELUDES_KEPT);
+        PRELUDES_ALIVE.fetch_sub(u64::from(over.is_some()), Ordering::Relaxed);
     }
 
     /// Returns this list's read-back buffers straight to the pool. Call only
@@ -8400,7 +8435,7 @@ impl HostList {
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).take(1) } else { None };
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
@@ -8544,6 +8579,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.chunks.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -8743,13 +8779,23 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
+    /// A mapped upload buffer of `size` bytes or more, the list's until it is
+    /// reset. What it holds is an earlier list's: the caller fills it whole.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// Each copy from a title buffer to a texture made and freed one (40 to
+    /// 109 a second in the world, 0.4 ms each): up to a chunk's size they are
+    /// scratch chunks, by doubles, used again.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let shared = card_steps::stage() > 1;
+        if scratch_pool() && size <= SCRATCH_CHUNK {
+            let size = size.max(crate::ahead::SIZE).next_power_of_two();
+            let chunk = take_chunk(host, size, shared)?;
+            let made = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().chunks.push((chunk, size));
+            return Some(made);
+        }
+        let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8795,7 +8841,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let chunk = take_chunk(host, size, false)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -9161,11 +9207,11 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let chunk = take_chunk(host()?, size, false)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
-        deferred.plane_uploads.push((chunk, size));
+        deferred.chunks.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
     }
@@ -12938,7 +12984,7 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{Spare, TRIM_EVERY, TRIM_MOST};
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
@@ -12972,16 +13018,59 @@ mod spare {
             assert_eq!(spare.give(thing, size, 100), None);
         }
         // The first trim knows no window yet: nothing goes.
-        assert!(spare.trim().is_empty());
+        assert!(spare.trim(0, TRIM_EVERY).is_empty());
         assert_eq!(spare.bytes, 12);
         // One taken and given back: 8 bytes stayed kept all the while.
         assert_eq!(spare.take(4), Some(3));
         assert_eq!(spare.give(3, 4, 100), None);
-        let gone = spare.trim();
+        // (Not before its time, however often it is asked.)
+        assert!(spare.trim(0, 2 * TRIM_EVERY - 1).is_empty());
+        let gone = spare.trim(0, 2 * TRIM_EVERY);
         assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 8);
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    /// What every frame takes and gives back is never made anew, and a
+    /// burst's surplus goes, a few at a time.
+    #[test]
+    fn a_frame_finds_its_things_after_any_number_of_trims() {
+        let (mut spare, mut made) = (Spare::<u32>::new(), 0);
+        let mut now = 0;
+        for frame in 0..4000u64 {
+            now += 25;
+            // (The first frame is the burst.)
+            let wanted = if frame == 0 { 200 } else { 20 };
+            let held: Vec<u32> = (0..wanted)
+                .map(|_| {
+                    spare.take(4).unwrap_or_else(|| {
+                        made += 1;
+                        made
+                    })
+                })
+                .collect();
+            for thing in held {
+                assert_eq!(spare.give(thing, 4, 4000), None);
+            }
+            assert!(spare.trim(0, now).len() <= TRIM_MOST);
+        }
+        assert_eq!(made, 200, "nothing is made after the first frame");
+        assert_eq!(spare.bytes, 20 * 4);
+    }
+
+    /// The smallest that fits, none many times as big, the one given last.
+    #[test]
+    fn the_smallest_thing_that_fits_is_taken() {
+        let mut spare: Spare<u32> = Spare::new();
+        for (thing, size) in [(1, 8), (2, 2), (3, 64), (4, 2), (5, 1)] {
+            assert_eq!(spare.give(thing, size, 100), None);
+        }
+        assert_eq!(spare.take_fit(2, 8), Some(4));
+        assert_eq!(spare.take_fit(2, 8), Some(2));
+        assert_eq!(spare.take_fit(2, 8), Some(1));
+        assert_eq!(spare.take_fit(2, 8), None, "64 is too big for it");
+        assert_eq!(spare.bytes, 65);
     }
 }
 

@@ -130,7 +130,6 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
             }
         }
     }
-    maybe_window_trim();
     drop(freed);
 }
 
@@ -175,41 +174,10 @@ pub(super) fn drain_retired_uavs(finished: u64) {
     }
 }
 
-fn high_vram_usage() -> (bool, bool) {
-    let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) else {
-        return (false, false);
-    };
-    if budget == 0 {
-        return (false, false);
-    }
-    let pct = u128::from(used) * 100 / u128::from(budget);
-    (pct >= 88, pct >= 95)
-}
-
-fn maybe_window_trim() {
-    if allocator_trim().is_none() {
-        return;
-    }
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now >= last + 10_000
-        && LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        let (vram_high, _) = high_vram_usage();
-        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
-        window_trim_uav_spare(floor);
-    }
-}
-
-fn window_trim_uav_spare(floor: u64) {
-    let trimmed = UAV_SPARE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trim_above(floor);
-    account_trimmed(trimmed);
+fn high_vram_usage() -> bool {
+    host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88)
 }
 
 /// Trims [`UAV_SPARE`] down to `max_bytes` immediately.
@@ -221,26 +189,20 @@ pub(super) fn trim_uav_spare_to(max_bytes: u64) {
     account_trimmed(trimmed);
 }
 
-/// Called when host memory is pressured (`trim_spare_chunks`).
-pub(super) fn trim_uav_spare_pressure() {
-    let floor = if crate::residency::critical_commit() {
-        0
-    } else {
-        UAV_SPARE_WARM_FLOOR
-    };
-    trim_uav_spare_to(floor);
-}
-
-/// Once-per-second sweep hook (`Host::sweep`): trims on VRAM or host pressure
-/// and advances the 10-second idle-watermark window when `allocator_trim` is on.
-pub(super) fn sweep_uav_spare() {
-    let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit() || vram_critical {
-        trim_uav_spare_to(0);
-    } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
-    } else {
-        maybe_window_trim();
+/// Once-per-second sweep hook (`Host::sweep`): what nobody took for a while goes
+/// ([`Spare::trim`]), down to nothing while the card is nearly full. (All of it
+/// went every second then, and in a world a 16 GB card stays that full: what the
+/// next frame needed was made anew.) Everything goes where an allocation is about
+/// to fail.
+pub(super) fn sweep_uav_spare(now: u64) {
+    if crate::residency::critical_commit() {
+        return trim_uav_spare_to(0);
+    }
+    let vram_high = high_vram_usage();
+    if vram_high || trims() {
+        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
+        let trimmed = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim(floor, now);
+        account_trimmed(trimmed);
     }
 }
 
@@ -299,18 +261,18 @@ mod tests {
     }
 
     #[test]
-    fn trim_above_and_trim_to_preserve_warm_floor_and_evict_oldest() {
+    fn trim_and_trim_to_preserve_warm_floor_and_evict_oldest() {
         let mut spare: Spare<u32> = Spare::new();
         for id in 1..=6 {
             assert_eq!(spare.give(id, 8 << 20, 256 << 20), None);
         }
         assert_eq!(spare.bytes, 48 << 20);
         // First window primes `low` without evicting.
-        assert!(spare.trim_above(16 << 20).is_empty());
+        assert!(spare.trim(16 << 20, TRIM_EVERY).is_empty());
         assert_eq!(spare.low, 48 << 20);
 
         // Second idle window trims down to the 16 MiB warm floor, oldest first.
-        let evicted = spare.trim_above(16 << 20);
+        let evicted = spare.trim(16 << 20, 2 * TRIM_EVERY);
         assert_eq!(
             evicted.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
