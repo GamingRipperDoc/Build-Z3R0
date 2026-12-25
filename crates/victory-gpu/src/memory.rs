@@ -698,13 +698,12 @@ impl Memory {
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
-            if !self.packed.contains_key(&address) {
+            if !self.there(address) {
+                self.gone(address);
                 self.packed_order.swap_remove(self.packed_sweep);
                 if self.packed_order.is_empty() {
                     break;
                 }
-            } else if !self.there(address) {
-                self.gone(address);
             }
         }
     }
@@ -822,6 +821,8 @@ impl Memory {
             }
             return;
         };
+        // (Its place in the order stays when another is there now.)
+        let listed = self.packed.contains_key(&address);
         if let Some(known) = self.packed.get_mut(&address) {
             let soon = known.frame + AGAIN >= self.frame;
             known.frame = self.frame;
@@ -835,7 +836,9 @@ impl Memory {
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
-            self.packed_order.push(address);
+            if !listed {
+                self.packed_order.push(address);
+            }
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
