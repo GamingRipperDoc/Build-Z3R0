@@ -249,12 +249,22 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota. One that is there and cannot be read now (another
+    // program has it) must not: the title would begin in an empty save folder. (One that is not UTF-8 text gives
+    // id 0 at every start: the save is there.)
+    let manifest = title_dir.join("MicrosoftGame.config");
+    let manifest = match std::fs::read_to_string(&manifest) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
+            return Err(e).with_context(|| format!("reading {}", manifest.display()));
+        }
+        text => text.unwrap_or_default(),
+    };
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     crate::save_backup::not_while_restoring(&cfg.data_dir, title.id)?;
     if execute {
+        let folder = cfg.data_subdir(&format!("{:08X}", title.id))?;
+        // (Held to the end of the process, however it ends.)
+        std::mem::forget(crate::save_backup::alone(&folder, std::time::Duration::from_secs(30))?);
         crate::save_backup::at_start(&cfg.data_dir, title.id);
     }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;

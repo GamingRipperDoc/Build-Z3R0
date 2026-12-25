@@ -1,12 +1,12 @@
 //! The save copied before the title starts: `saves` and `storage` of the title's folder in the data
 //! directory, into `<data directory>\..\save-backups\<its name>\<title id>\auto-<number>-<time>`.
-//! The newest `VICTORY_SAVE_BACKUPS` (5; 0: off) are kept, and the newest with a file in `saves` if
-//! none of those has one. Nothing is restored from here:
+//! The newest `VICTORY_SAVE_BACKUPS` (5; 0: off) are kept, and the newest of each of the last that many
+//! different `saves`. Nothing is restored from here:
 //! `scripts\restore-save.ps1` does that, run by hand.
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::os::windows::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -32,14 +32,56 @@ enum Outcome {
 
 /// Refuses a start while `scripts\restore-save.ps1` holds its lock: it is moving the save's folders. (The script
 /// looks for a running game once it has the lock, so one of the two always sees the other. A lock that nobody holds
-/// was left by a PC that lost its power, and is the script's to explain.)
+/// was left by a PC that lost its power, and is the script's to explain.) And after one that was cut off with the save
+/// moved aside and the copy not yet in its place: the title would see no save, and begin a new one.
 pub(crate) fn not_while_restoring(data_dir: &Path, title: u32) -> Result<()> {
-    let lock = data_dir.join(format!("{title:08X}")).join("restore-save.lock");
+    let folder = data_dir.join(format!("{title:08X}"));
+    let lock = folder.join("restore-save.lock");
     match std::fs::File::open(&lock) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("the save is being restored: start the game again when that is done ({})", lock.display()))
+            return Err(e).with_context(|| format!("the save is being restored: start the game again when that is done ({})", lock.display()));
         }
-        _ => Ok(()),
+        _ => {}
+    }
+    if !present(&folder)? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&folder).with_context(|| format!("listing {}", folder.display()))? {
+        let staged = entry?.path();
+        // The script's name for the copy while it moves folders, and what is still in it is not in its place.
+        let moving = staged.file_name().is_some_and(|n| n.to_string_lossy().starts_with("restore-")) && staged.extension().is_some_and(|e| e == "moving") && staged.is_dir();
+        anyhow::ensure!(
+            !moving || std::fs::read_dir(&staged).with_context(|| format!("listing {}", staged.display()))?.next().is_none(),
+            "restoring the save was cut off, and the save may not be whole now. Run {} again (the save from before is in the newest \
+             before-restore folder beside the copies), or move {} away to start with what is there",
+            restore_script().display(),
+            staged.display()
+        );
+    }
+    Ok(())
+}
+
+/// One game at a time on a save: two would each write their own progress over the other's. The file is held (shared
+/// with nobody) until this process ends. One that is still closing, with gigabytes to give back, is waited for.
+pub(crate) fn alone(folder: &Path, wait: std::time::Duration) -> Result<std::fs::File> {
+    const SHARING_VIOLATION: i32 = 32;
+    let path = folder.join("in-use.lock");
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::File::options().create(true).truncate(false).write(true).share_mode(0).open(&path) {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {
+                anyhow::ensure!(
+                    started.elapsed() < wait,
+                    "the game is already running with this save: close it first. Is there no window of it? Then end \
+                     victory.exe in the Task Manager ({})",
+                    path.display()
+                );
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("another game has this save still: waiting up to {} s for it to close", wait.as_secs()));
+            }
+            opened => return opened.with_context(|| format!("opening {}", path.display())),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -147,8 +189,12 @@ fn read_capped(reader: impl Read, left: &mut u64) -> Result<Vec<u8>> {
 }
 
 fn read_tree(folder: &Path, cap: u64) -> Result<Tree> {
+    read_roots(folder, &ROOTS, cap)
+}
+
+fn read_roots(folder: &Path, roots: &[&str], cap: u64) -> Result<Tree> {
     let (mut tree, mut left) = (Tree::new(), cap);
-    for root in ROOTS {
+    for root in roots {
         let path = folder.join(root);
         if present(&path)? {
             anyhow::ensure!(not_a_link(&path)?.is_dir(), "{} is not a folder", path.display());
@@ -189,37 +235,34 @@ fn copies(set: &Path) -> Result<(Vec<PathBuf>, u64)> {
     Ok((found.into_iter().map(|(_, p)| p).collect(), next))
 }
 
-/// Whether there is a file in `dir` or below (links are not followed).
-fn has_file(dir: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
-        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        let kind = entry.file_type()?;
-        if kind.is_file() || kind.is_dir() && has_file(&entry.path())? {
-            return Ok(true);
+/// Those of `found` (oldest first) that are the newest with their `saves`, for the last `keep` different ones that
+/// hold a file. `storage` changes at nearly every start: by number alone, a few starts with a save that went bad
+/// push the last good one out. And those among them that cannot be read: not known is not "the same as another".
+fn different(found: &[PathBuf], keep: usize) -> Vec<&PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // (By their hash: up to `keep` whole saves would be held.)
+    let mut seen: Vec<(u64, &PathBuf)> = Vec::new();
+    let mut unread = Vec::new();
+    for copy in found.iter().rev() {
+        if seen.len() == keep {
+            break;
+        }
+        let saves = match read_roots(copy, &ROOTS[..1], CAP) {
+            Ok(saves) => saves,
+            Err(e) => {
+                loud(&format!("save backup: an old copy cannot be read, it stays: {e:#}"));
+                unread.push(copy);
+                continue;
+            }
+        };
+        let mut hash = DefaultHasher::new();
+        saves.hash(&mut hash);
+        let hash = hash.finish();
+        if saves.values().any(Option::is_some) && seen.iter().all(|(h, _)| *h != hash) {
+            seen.push((hash, copy));
         }
     }
-    Ok(false)
-}
-
-/// Whether `copy` has a file in `saves`.
-fn has_save(copy: &Path) -> Result<bool> {
-    let saves = copy.join(ROOTS[0]);
-    Ok(present(&saves)? && not_a_link(&saves).is_ok() && has_file(&saves)?)
-}
-
-/// The newest of `old` with a save, if none of `kept` has one.
-fn spared<'a>(old: &'a [PathBuf], kept: &[PathBuf]) -> Result<Option<&'a PathBuf>> {
-    for copy in kept {
-        if has_save(copy)? {
-            return Ok(None);
-        }
-    }
-    for copy in old.iter().rev() {
-        if has_save(copy)? {
-            return Ok(Some(copy));
-        }
-    }
-    Ok(None)
+    seen.into_iter().map(|(_, copy)| copy).chain(unread).collect()
 }
 
 fn prune(set: &Path, keep: usize) {
@@ -227,16 +270,12 @@ fn prune(set: &Path, keep: usize) {
         Ok((found, _)) => found,
         Err(e) => return loud(&format!("save backup: old copies not removed: {e:#}")),
     };
-    let (old, kept) = found.split_at(found.len().saturating_sub(keep));
+    let old = &found[..found.len().saturating_sub(keep)];
     if old.is_empty() {
         return;
     }
-    // Not known is not "none has one": nothing goes then.
-    let spared = match spared(old, kept) {
-        Ok(spared) => spared,
-        Err(e) => return loud(&format!("save backup: old copies not removed: {e:#}")),
-    };
-    for old in old.iter().rev().filter(|c| Some(*c) != spared) {
+    let spared = different(&found, keep);
+    for old in old.iter().rev().filter(|c| !spared.contains(c)) {
         // Renamed first, which fails while a file in it is held: a copy that is partly gone must not
         // be taken for a finished one.
         let gone = old.with_extension("partial");
@@ -251,7 +290,8 @@ fn write(staging: &Path, tree: &Tree) -> Result<()> {
         let to = staging.join(rel);
         match bytes {
             None => std::fs::create_dir_all(&to),
-            Some(bytes) => std::fs::write(&to, bytes),
+            // (On the disk before an older copy goes.)
+            Some(bytes) => std::fs::File::create(&to).and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all())),
         }
         .with_context(|| format!("writing {}", to.display()))?;
     }
@@ -343,6 +383,35 @@ mod tests {
         assert!(start().unwrap_err().to_string().contains("being restored"));
         drop(held);
         assert!(start().is_ok(), "a lock that nobody holds");
+        // Cut off while it copied: nothing was moved yet.
+        let staged = data.join(ID).join("restore-20260101-120000-000.partial");
+        std::fs::create_dir_all(staged.join("storage")).unwrap();
+        assert!(start().is_ok(), "the save is as it was");
+        // Cut off between its moves: a part of the copy is not in its place, whichever is.
+        let moving = staged.with_extension("moving");
+        std::fs::rename(&staged, &moving).unwrap();
+        assert!(start().unwrap_err().to_string().contains("cut off"));
+        std::fs::remove_dir_all(data.join(ID).join("saves")).unwrap();
+        assert!(start().unwrap_err().to_string().contains("cut off"));
+        // Cut off after the last one.
+        std::fs::remove_dir(moving.join("storage")).unwrap();
+        assert!(start().is_ok(), "all of it is in its place");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_game_at_a_time_on_a_save() {
+        use std::time::Duration;
+        let dir = scratch("alone");
+        let first = alone(&dir, Duration::ZERO).unwrap();
+        assert!(alone(&dir, Duration::ZERO).unwrap_err().to_string().contains("already running"));
+        // One that is closing is waited for.
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(first);
+        });
+        alone(&dir, Duration::from_secs(20)).unwrap();
+        closing.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -519,24 +588,32 @@ mod tests {
             std::fs::write(storage.join("s"), [n]).unwrap();
             copied(backup(&data, ID, 2, CAP, NOW).unwrap());
         }
-        assert!(good.join("saves").join("c").join("s").is_file() && !older.exists());
-        assert_eq!(entries(&set).len(), 3);
-        // A save again: the count holds as before.
-        for n in 0..2u8 {
-            std::fs::write(data.join(ID).join("saves").join("c").join("s"), [n]).unwrap();
+        assert!(older.is_dir() && good.join("saves").join("c").join("s").is_file(), "the last two different saves");
+        assert_eq!(entries(&set).len(), 4);
+        // One save, bad or not, start after start: it counts once.
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"bad").unwrap();
+        for n in 4..8u8 {
+            std::fs::write(storage.join("s"), [n]).unwrap();
             copied(backup(&data, ID, 2, CAP, NOW).unwrap());
         }
+        assert!(good.is_dir() && !older.exists());
+        assert_eq!(entries(&set).len(), 3);
+        // Another one: two that differ.
+        std::fs::write(data.join(ID).join("saves").join("c").join("s"), b"new").unwrap();
+        copied(backup(&data, ID, 2, CAP, NOW).unwrap());
         assert!(!good.exists());
         assert_eq!(entries(&set).len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Nor does a copy whose save cannot be looked at count as one without.
+    /// Nor does a copy whose save cannot be looked at count as one without; the others go as always.
     #[test]
-    fn nothing_is_removed_while_a_copy_cannot_be_read() {
+    fn a_copy_that_cannot_be_read_stays() {
         let dir = scratch("unread");
         let (data, set) = (dir.join("data"), set_of(&dir));
-        let old = finished(&set, "auto-000001-20200101-000000", b"old");
+        let twice = finished(&set, "auto-000001-20200101-000000", b"same");
+        let newer = finished(&set, "auto-000002-20200101-000000", b"same");
+        let old = finished(&set, "auto-000003-20200101-000000", b"old");
         // (A file here: a folder that cannot be listed.)
         std::fs::remove_dir_all(old.join("saves")).unwrap();
         std::fs::write(old.join("saves"), b"x").unwrap();
@@ -544,8 +621,8 @@ mod tests {
         std::fs::create_dir_all(&storage).unwrap();
         std::fs::write(storage.join("s"), b"s").unwrap();
         copied(backup(&data, ID, 1, CAP, NOW).unwrap());
-        assert!(old.join(MARKER).is_file());
-        assert_eq!(entries(&set).len(), 2);
+        assert!(old.join(MARKER).is_file() && newer.exists() && !twice.exists());
+        assert_eq!(entries(&set).len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

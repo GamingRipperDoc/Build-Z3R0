@@ -446,8 +446,9 @@ Before each start the save is copied: the `saves` and `storage` folders of
 the title's data folder (about 1 MB here), not its crash dumps. The copies go
 to `%LOCALAPPDATA%\victory\save-backups\data\<title>\auto-<number>-<time>`,
 with the time in UTC. A start with a save that has not changed makes no new
-copy, and the newest 5 are kept (and the last one with a file in `saves`,
-if none of those has one). `VICTORY_SAVE_BACKUPS=<number>` keeps more;
+copy. The newest 5 are kept, and the newest copy of each of the last 5
+different saves, so that a save gone bad can't push the good one out by
+being started again and again. `VICTORY_SAVE_BACKUPS=<number>` keeps more;
 `0` turns it off. Copies you made yourself are never touched.
 
 To put one back, close the game and run, in the repository's folder:

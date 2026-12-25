@@ -164,6 +164,10 @@ try {
         if (Test-Path -LiteralPath $To) { throw "$To is already there." }
         Move-Item -LiteralPath $Source -Destination $To
     }
+    # From here on the save may be in pieces. The folder's name says so to a start of the game (save_backup.rs), also
+    # when this restore is cut off.
+    $moving = [IO.Path]::ChangeExtension($staging, 'moving')
+    Move-Folder $staging $moving
     $moved = @(); $installed = @()
     try {
         # (Both, also one the copy lacks, so that the result is exactly what was copied.)
@@ -174,21 +178,26 @@ try {
             }
         }
         foreach ($r in $have) {
-            Move-Folder (Join-Path $staging $r) (Join-Path $live $r)
+            Move-Folder (Join-Path $moving $r) (Join-Path $live $r)
             $installed += $r
         }
     } catch {
         $why = $_
         # Each step on its own: one that fails must not keep the others from being undone.
         $left = @()
-        foreach ($r in $installed) { try { Move-Folder (Join-Path $live $r) (Join-Path $staging $r) } catch { $left += "$r : $_" } }
+        foreach ($r in $installed) { try { Move-Folder (Join-Path $live $r) (Join-Path $moving $r) } catch { $left += "$r : $_" } }
         foreach ($r in $moved) { try { Move-Folder (Join-Path $aside $r) (Join-Path $live $r) } catch { $left += "$r : $_" } }
-        if ($left) { Write-Host "Restore failed and could not be fully undone. Your save is in $aside"; $left | ForEach-Object { Write-Host "  $_" } }
-        else { Write-Host "Restore failed; the save is as it was. (The copy made for it is in $staging.)" }
+        if ($left) { Write-Host "Restore failed and could not be fully undone. Your save is in $aside"; $left | ForEach-Object { Write-Host "  $_" }; throw $why }
+        try { Move-Folder $moving $staging; Write-Host "Restore failed; the save is as it was. (The copy made for it is in $staging.)" }
+        catch { Write-Host "Restore failed; the save is as it was. Move $moving away before you start the game: $_" }
         throw $why
     }
-    Remove-Item -LiteralPath $staging
     Write-Host "Restored $($have -join ' and ') from $source"
+    # The save is whole: neither this folder, empty now, nor those of restores that were cut off before may say otherwise.
+    try {
+        Remove-Item -LiteralPath $moving -ErrorAction Stop
+        Get-ChildItem -LiteralPath $live -Directory -Force -Filter 'restore-*.moving' | Rename-Item -NewName { [IO.Path]::ChangeExtension($_.Name, 'partial') } -ErrorAction Stop
+    } catch { Write-Host "If the game does not start, move the restore-*.moving folders in $live away: $_" }
     if (-not $moved) { Write-Host 'There was no save before it.'; return }
     Write-Host "The save that was there is in $aside"
     Write-Host "To undo: .\scripts\restore-save.ps1 -DataDir `"$DataDir`" -Title $Title -From `"$(Split-Path $aside -Parent)`""

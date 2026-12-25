@@ -41,10 +41,21 @@ Check 'listing changes nothing' ((Is "$live\saves\s" 'new') -and (Is "$live\stor
 
 # the second installation fails: both originals come back
 function Move-Item { param($LiteralPath, $Destination)
-    if ($Destination -like '*\0000ABCD\storage' -and $LiteralPath -like '*.partial*') { throw 'injected' }
+    if ($Destination -like '*\0000ABCD\storage' -and $LiteralPath -like '*.moving*') { throw 'injected' }
     Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination }
 Refuses 'failure at the second installation' '*injected*' { & $Script -DataDir $data -From auto-000001-20260101-120000 }
 Remove-Item function:Move-Item
+Check 'undone: a start is not refused' (-not (Get-ChildItem $live -Filter 'restore-*.moving'))
+# the same, and its folder cannot be named back either: the save is as it was, and that is what is said
+function Move-Item { param($LiteralPath, $Destination)
+    if (($Destination -like '*\0000ABCD\storage' -and $LiteralPath -like '*.moving*') -or $Destination -like '*.partial') { throw 'injected' }
+    Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination }
+$said = & { try { & $Script -DataDir $data -From auto-000001-20260101-120000 } catch { "$_" } } 6>&1 | Out-String
+Remove-Item function:Move-Item
+Check 'undone, its folder left: says what is so' ($said -like '*the save is as it was. Move *.moving away*' -and $said -notlike '*could not be fully undone*' -and (Is "$live\saves\s" 'new') -and (Is "$live\storage\t" 'new2'))
+Get-ChildItem $live -Filter 'restore-*.moving' | Remove-Item -Recurse
+# one that was cut off while it moved: the next restore makes the save whole, so a start may go on (save_backup.rs)
+Put "$live\restore-20260101-000000-000.moving\storage\t" 'cut'
 
 Put "$data\0000FFFF\saves\s" 'x'
 Refuses 'copy of another title' '*is a copy of title*' { & $Script -DataDir $data -Title 0000FFFF -From $copy }
@@ -58,6 +69,7 @@ cmd /c rmdir "$Root\save-backups\data"; Rename-Item "$Root\save-backups\real" 'd
 
 & $Script -DataDir $data -Title 0000ABCD -From auto-000001-20260101-120000
 Check 'restored' ((Is "$live\saves\s" 'old') -and (Is "$live\storage\t" 'old2'))
+Check 'nothing says that folders are being moved' (-not (Get-ChildItem $live -Filter 'restore-*.moving') -and (Is "$live\restore-20260101-000000-000.partial\storage\t" 'cut'))
 $aside = Get-ChildItem $set -Filter 'before-restore-*' | Sort-Object Name | Select-Object -Last 1
 Check 'old save kept' (Is "$($aside.FullName)\0000ABCD\saves\s" 'new')
 
@@ -94,7 +106,7 @@ Check 'and no lock file is left' (-not (Test-Path -LiteralPath $lockPath))
 $before = State $live
 $T = @{ Script = $Script; Data = $data; Out = "$Root\b-out.txt"; Err = "$Root\b-err.txt"; Done = $false; Code = $null }
 function Move-Item { param($LiteralPath, $Destination)
-    if (-not $T.Done -and $Destination -like '*\0000ABCD\saves' -and $LiteralPath -like '*.partial*') {
+    if (-not $T.Done -and $Destination -like '*\0000ABCD\saves' -and $LiteralPath -like '*.moving*') {
         $T.Done = $true
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$($T.Script)`" -DataDir `"$($T.Data)`" -Title 0000ABCD -From auto-000003-20260101-120002"
         $p = Start-Process powershell -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $T.Out -RedirectStandardError $T.Err
