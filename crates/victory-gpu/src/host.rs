@@ -4391,11 +4391,12 @@ fn dynamic_wait_line(frames: f64) {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
-fn land() {
+/// a queue does for the lists it ran (`crate::list::recycle`), but for the
+/// newest `kept` flights'.
+fn land(kept: u64) {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(kept as usize);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -4435,7 +4436,7 @@ fn late_helper() {
         };
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
+            land(bury_lag());
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -4459,7 +4460,7 @@ fn late_helper() {
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
-        land();
+        land(bury_lag());
         crate::queue::release_held(false);
     }
 }
@@ -6532,11 +6533,12 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // Published: the helper thread does it, poked by every landing
-        // ([`late_helper`]), and this one goes on to the next submission.
+        // The helper thread does it, poked by every landing
+        // ([`late_helper`]), and this one goes on to the next submission; it
+        // helps only when that thread is far behind.
         if !apart {
             let _landing = crate::timeline::span("landed lists reset and given back");
-            land();
+            land(bury_lag().saturating_mul(2));
         }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
