@@ -18,9 +18,9 @@ The first release is
 
 This page describes `main`, which is ahead of that release. Not in the release
 yet: [mods](#mods), the launcher's note when little memory is free, shaders
-translated in less than half the time, less memory kept for nothing
-([Memory](#memory-what-takes-it-and-what-was-cut)), safer save copies, and
-some sixty fixes. To have them now, [build it](#how-to-run-it) from the source.
+translated in less than half the time, less memory kept for nothing and less
+work per draw ([Memory](#memory-what-takes-it-and-what-was-cut)), safer save
+copies, and more than sixty fixes. To have them now, [build it](#how-to-run-it) from the source.
 
 Forks, tests on other PCs and pull requests are welcome: see
 [Contributing](#contributing) for the rules and for where help is wanted
@@ -833,6 +833,13 @@ builder off).
   1.3 GB over its budget. **So the switch stays off** until the rest of the
   card's memory is held to a line as well, and until it has run longer than
   seven and a half minutes.
+- **25 December 2026: a scene of nothing but missing meshes.** A mesh that
+  was let go of and is not built again yet was left out of the scene. In a
+  test here the card stopped responding when a ray was traced through a
+  scene whose only mesh was missing, and the title builds many scenes of one
+  mesh. A missing mesh now gets a tiny stand-in, and the same scene is traced
+  without trouble. Whether this is behind the two sessions that ended with
+  the card not responding (6 and 7 December) is not known.
 - **3 December 2026: the card is still lost now and then.** Of 22 runs
   with hardware ray tracing that reached the world, 4 lost the card, at 212
   to 416 seconds, once still in the opening. It is not the card's memory:
@@ -928,6 +935,13 @@ What was kept or made for nothing, and is not any more:
 | Command lists | Each one ever opened keeps 1 MB. Some 650 were open and idle, because a list the title had sent got a new one at once | A title list has one only while it is recorded |
 | Spare buffers while memory is short, which on 32 GB is the whole time in a world | All thrown away once a second, and some 75 made again for the next frame (70 take 27 ms in a test here). 100 to 190 read-back buffers and up to 109 upload buffers made and freed a second, 0.4 ms each | Kept while they are used; what nobody asked for in ten seconds goes, eight at a time |
 | Memory for what goes up to the card | Up to 768 MB kept from the busiest moment on, in blocks of 8 MB or more | Goes by the same rule, in blocks from 1 MB |
+| Staging blocks for textures | 320 to 512 MB of empty ones kept beside some 60 MB in use | Eight at most stay, as before, and all but one go when nobody asked for them in ten seconds (the last one too while Windows is nearly out of memory to give) |
+| Copies of title memory made for a read across a 4 MB line | A second copy of both sides, 250 to 500 MB in a world | A draw's vertices, indices and arguments take only what lies around the line (256 KB to 2 MB on each side; what reaches further takes both sides whole), as long as the two sides have no whole copy. `VICTORY_WINDOW_LINES=0` gives the old behaviour |
+
+Less work per draw: finding a draw's textures took three locks that all eight
+threads recording the game's lists share. Each thread now remembers the
+textures it found last. In a test of the locks alone, with eight threads, that
+is about 40 ns a texture where it was 1.2 microseconds.
 
 A pipeline is cheap: 54 KB on the card. Compiling a thousand of them leaves
 650 to 750 MB in the driver until the game ends, so a start with the
