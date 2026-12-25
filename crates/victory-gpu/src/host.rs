@@ -9322,8 +9322,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
+                        batch.fill();
                         batch.title_written();
                     }
                     if let Some(bytes) = p.prepare(free) {
@@ -9341,10 +9341,12 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
-                    batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
+                    // (Work on host memory leaves the fills' sources as they are, and
+                    // touches no fill's destination: they go on gathering.)
                     if matches!(step, Step::Run(_)) {
+                        batch.fill();
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
@@ -9996,8 +9998,8 @@ mod written_spans_tests {
 /// They are 7,000 to 12,000 a frame, some 500 bytes each, 5 ms of the
 /// submitting thread. Each reads title memory and writes memory of its own
 /// that the card alone reads, when the lists run; they are done before the
-/// next step that writes title memory or runs code of ours, and before the
-/// submission goes on from its steps.
+/// next step that may write title memory, and before the submission goes on
+/// from its steps.
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
@@ -13763,6 +13765,41 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    /// Fills go on gathering past a step that works on host memory only, and
+    /// are done before one that may write title memory.
+    #[test]
+    fn fills_wait_for_no_step_that_writes_only_host_memory() {
+        let Some(host) = super::host() else { return };
+        if !super::wide_fills() {
+            return;
+        }
+        let list = host.new_list().unwrap();
+        list.close();
+        list.reset();
+        let from: &'static mut [u8; 8] = Box::leak(Box::new([1; 8]));
+        let to: &'static mut [u8; 24] = Box::leak(Box::new([0; 24]));
+        let (from, to) = (from.as_mut_ptr(), to.as_mut_ptr());
+        let (source, seen) = (from as usize, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let fill = |k: usize| {
+            let step = super::Step::Fill(to as usize + 8 * k, from as usize, 8, None);
+            list.deferred().copies.push(step);
+        };
+        fill(0);
+        let ran = seen.clone();
+        list.defer_host(move || ran.store(true, super::Ordering::Relaxed));
+        fill(1);
+        let mut batch = Batch::default();
+        list.run_deferred(&mut batch, &[], |_| false);
+        assert_eq!((batch.fills.len(), seen.load(super::Ordering::Relaxed)), (2, true));
+        // SAFETY (both): memory of our own that stays.
+        list.defer(move || unsafe { (source as *mut u8).write_bytes(2, 8) });
+        fill(2);
+        list.run_deferred(&mut batch, &[], |_| false);
+        batch.fill();
+        assert_eq!(unsafe { [*to, *to.add(8), *to.add(16)] }, [1, 1, 2], "each has the bytes of its place");
+        list.close();
     }
 
     /// A texture picked by index, read a single time, behind a copy into its
