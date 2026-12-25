@@ -5796,7 +5796,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
-/// range ([`holder`]), and makes one of its own only if none does.
+/// range ([`holder`]), and makes one of its own only if none does. On whole
+/// windows (the default) that is one across a 4 MiB line: the two cells whole
+/// if they have a copy, else what lies around the line ([`over_line`]).
 ///
 /// [`find`] names a window by the ask alone, which a descriptor slot needs
 /// (the slot shows the window its view found when it was made, and the
@@ -5810,11 +5812,6 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
 /// windows (4.5 GB) let go in two minutes against 393 in a whole run.
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    // With whole windows (the default) there is one window to a cell and
-    // nothing to choose: exactly `find`.
-    if !fine() {
-        return find(address, len);
-    }
     lookup(address, len, true, crate::port::pool())
 }
 
@@ -5824,10 +5821,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// copy (`crate::port`, `VICTORY_PORT_POOL=1`; without it exactly
 /// [`find_any`]). A cell that has a copy already gives the copy.
 pub(crate) fn find_drawn(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    if !crate::port::pool() {
-        return find_any(address, len);
-    }
-    lookup(address, len, fine(), true)
+    find_any(address, len)
 }
 
 /// [`find`] for a draw's root view: an ask without a length, which the draw
@@ -6065,6 +6059,42 @@ fn grid(kb: Option<u64>) -> u64 {
 fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     let start = address & !(grid - 1);
     (start, end.next_multiple_of(grid) - start)
+}
+
+/// The window (start, bytes) of a draw's own ask that lies across one
+/// 4 MiB line: as far to both sides of the line as the ask reaches to one,
+/// in powers of two from [`LINE_STEP`]. `None`: the ask lies across no
+/// line, or reaches so far that it takes both cells whole.
+///
+/// Both cells whole was what every such ask took: 8 MiB, of which each half
+/// is the memory of a cell that nearly always has its own window. In the
+/// world 250 to 500 MB of the windows were such second copies, each brought
+/// up to date beside the first. Asks across the same line share these: there
+/// are four sizes, and all four together are less than the 8 MiB.
+///
+/// Only for what the card reads through it ([`find_any`]), and only while the
+/// two cells have no copy: a descriptor's view takes the cells whole, shaders
+/// write through those, and what they wrote is nowhere else yet when a draw of
+/// the same list asks for a part of it.
+///
+/// shortcut: a draw recorded before another list makes the whole copy keeps its
+/// small window, and does not see what that list writes if it is sent first.
+/// Once for each line, as the next draw takes the whole copy.
+fn over_line(address: u64, end: u64) -> Option<(u64, u64)> {
+    let line = (address & !(WINDOW - 1)) + WINDOW;
+    let above = end.checked_sub(line).filter(|&above| above > 0)?;
+    let reach = (line - address).max(above).max(LINE_STEP).checked_next_power_of_two()?;
+    (reach < WINDOW).then(|| (line - reach, 2 * reach))
+}
+
+/// The least a window reaches to each side of the line it lies across.
+const LINE_STEP: u64 = 256 << 10;
+
+/// `VICTORY_WINDOW_LINES=0`: an ask across a 4 MiB line takes both cells
+/// whole, as before [`over_line`].
+fn over_lines() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_LINES").is_none_or(|v| v != "0"))
 }
 
 /// Whether the window of an ask without a length begins at the ask instead
@@ -6397,7 +6427,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, place: bool) -> O
     // whole grid alone, where the cell's copy is the one copy to give way
     // to.)
     let place = place && !fine() && cells == WINDOW;
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let whole = (cell, cells);
+    let line = any && !fine() && cells > WINDOW && over_lines();
+    let named = if line {
+        over_line(address, end).unwrap_or(whole)
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -6418,7 +6454,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, place: bool) -> O
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = line.then(|| map.get(&whole)).flatten().or_else(|| map.get(&named)) {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6461,6 +6497,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, place: bool) -> O
         // the ask then makes its own).
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         holder(there, address, end).unwrap_or(named)
+    } else if line && map.contains_key(&whole) {
+        whole
     } else {
         named
     };
@@ -6665,8 +6703,8 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        LINE_STEP, WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, over_line,
+        resolve_card_limits, tail_of, window_of,
     };
 
     #[test]
@@ -6778,6 +6816,55 @@ mod window_tests {
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
         assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+    }
+
+    /// An ask across a cell's line takes what lies around the line, not both
+    /// cells; one that reaches far, or over two lines, takes the cells.
+    #[test]
+    fn an_ask_across_a_line_takes_what_lies_around_it() {
+        let line = 0xd_1200_0000u64;
+        let around = |reach: u64| Some((line - reach, 2 * reach));
+        assert_eq!(over_line(line - 1, line + 1), around(LINE_STEP));
+        assert_eq!(over_line(line - LINE_STEP, line + LINE_STEP), around(LINE_STEP));
+        // The side that reaches further says how far.
+        assert_eq!(over_line(line - LINE_STEP - 1, line + 1), around(2 * LINE_STEP));
+        assert_eq!(over_line(line - 1, line + (1 << 20)), around(1 << 20));
+        assert_eq!(over_line(line - 1, line + (2 << 20)), around(2 << 20));
+        // Across no line: beside it, up to it, from it on.
+        assert_eq!(over_line(line + 1, line + 2), None);
+        assert_eq!(over_line(line - 0x1000, line), None);
+        assert_eq!(over_line(line, line + 0x1000), None);
+        // Too far for less than both cells, and across two lines.
+        assert_eq!(over_line(line - 1, line + (2 << 20) + 1), None);
+        assert_eq!(over_line(line - 1, line + WINDOW + 1), None);
+        // Whatever it gives holds the ask, and all sizes for one line are
+        // less than the two cells.
+        for (below, above) in [(1u64, 1u64), (0x4_0001, 3), (7, 0x12_3456), (0x1f_ffff, 0x10_0000)] {
+            let (start, len) = over_line(line - below, line + above).unwrap();
+            assert!(start <= line - below && start + len >= line + above, "{below:#x} {above:#x}");
+        }
+        let all: u64 = std::iter::successors(Some(LINE_STEP), |r| Some(r * 2)).take_while(|&r| r < WINDOW).map(|r| 2 * r).sum();
+        assert!(all < 2 * WINDOW);
+    }
+
+    /// A draw's read across a line has a small window of its own until a view takes the
+    /// two cells whole: shaders write through that one, so the draw takes it from then on.
+    #[test]
+    fn a_draws_read_across_a_line_takes_the_whole_copy_once_there_is_one() {
+        if crate::host::host().is_none() || super::fine() || !super::over_lines() {
+            return;
+        }
+        // (Nothing is read there: a window is only made.)
+        let line = 0x7d_1200_0000u64;
+        let is = |s: &super::Shadow| (s.start, s.len);
+        let drawn = super::find_any(line - 2, 4).expect("a window");
+        assert_eq!(is(&drawn), (line - LINE_STEP, 2 * LINE_STEP));
+        let view = super::find(line - 0x1000, 0x2000).expect("a window");
+        assert_eq!(is(&view), (line - WINDOW, 2 * WINDOW));
+        for ask in [super::find_any(line - 2, 4), super::find_drawn(line - 0x10_0000, 0x10_0100)] {
+            assert_eq!(is(&ask.expect("a window")), is(&view));
+        }
+        super::LOOSE.write().unwrap_or_else(|e| e.into_inner()).retain(|&(start, _), _| start < line - WINDOW || start > line);
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else

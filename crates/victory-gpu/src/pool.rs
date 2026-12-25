@@ -32,9 +32,13 @@ const BLOCK: u64 = 64 << 20;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
+/// The most of blocks of staging buffers, which are the PC's memory: run
+/// crash-1 held 5.2 GB of them. Of those no texture asked for in
+/// [`UNUSED_AFTER`] all but one go ([`Pool::wanted`]): in the world 320 to
+/// 512 MB of empty ones stood beside 60 MB in use.
 const STAGING_KEPT: usize = 8;
+/// How often [`Pool::wanted`] looks at what was not asked for, in ms.
+const UNUSED_AFTER: u64 = 10_000;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -48,24 +52,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    let changed = match TEXTURES.try_lock() {
-        Ok(mut pool) => {
-            pool.reclaim(tick, limit, true);
-            prioritize(&mut pool)
-        }
-        Err(_) => Vec::new(),
+    // (What goes is freed once the lock is let go.)
+    let (gone, changed) = match TEXTURES.try_lock() {
+        Ok(mut pool) => (pool.reclaim(tick, limit, true), prioritize(&mut pool)),
+        Err(_) => Default::default(),
     };
+    drop(gone);
     set_priorities(changed);
-    if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
-    }
+    // (By what is used, not by how much memory there is: at 32 GB a world is
+    // short of it all the time, and all but one went every second then, to
+    // be made anew for the next textures.)
+    let gone = STAGING.try_lock().ok().map(|mut pool| {
+        let wanted = if crate::residency::critical_commit() { 0 } else { pool.wanted(tick) };
+        pool.reclaim(tick, wanted, true)
+    });
+    drop(gone);
 }
 
 /// Whether blocks of textures are given a residency priority ([`prioritize`];
@@ -467,15 +468,19 @@ struct Ripe {
     /// block with room is taken first ([`fullest`]).
     grow: Grow,
     fullest: bool,
+    /// How many empty blocks stay ([`SPARES`]; of [`Pool::most`] at most).
+    spare: usize,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: Grow::Yes, fullest: false };
+    /// (The empty blocks stay too: [`Pool::wanted`] says which go.)
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: Grow::Yes, fullest: false, spare: usize::MAX };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
-        // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)), grow: Grow::Yes, fullest: fullest() }
+        // Not more ahead than are kept ([`room`]): they would go and be made again.
+        let spare = SPARES.load(Ordering::Relaxed);
+        Ripe { started, finished, ahead: ahead().min(spare), grow: Grow::Yes, fullest: fullest(), spare }
     }
 
     /// Whether a piece of `len` bytes is cut from a block at all.
@@ -614,6 +619,10 @@ struct Pool<B> {
     no_fit: Option<(u64, u64)>,
     /// Blocks given back since the start.
     given: u64,
+    /// The fewest empty blocks there were since [`Pool::wanted`] last
+    /// looked: kept all that while and not asked for. And when it looks next.
+    unused: usize,
+    due: u64,
     /// The last [`Block::version`] given: one counter for every block, so a version is
     /// never seen twice, not even on a new block at a freed index.
     stamp: u64,
@@ -630,6 +639,8 @@ impl<B: Clone> Pool<B> {
             retry_growth_at: 0,
             no_fit: None,
             given: 0,
+            unused: 0,
+            due: 0,
             stamp: 0,
         }
     }
@@ -661,7 +672,7 @@ impl<B: Clone> Pool<B> {
         if !ripe.pooled(len) {
             return None;
         }
-        self.rested(now);
+        self.reclaim(now, ripe.spare, false);
         // Known to fit no block there is ([`Pool::no_fit`]).
         let known = self.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
         let mut found = None;
@@ -721,7 +732,11 @@ impl<B: Clone> Pool<B> {
             }
         };
         if let Some(block) = self.blocks[i].as_mut() {
+            let was_empty = block.room == BLOCK;
             block.room -= len;
+            if was_empty {
+                self.unused = self.unused.min(self.empty());
+            }
         }
         self.touch(i);
         if ripe.ahead > 0 {
@@ -793,7 +808,34 @@ impl<B: Clone> Pool<B> {
         self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    /// How many blocks hold nothing.
+    fn empty(&self) -> usize {
+        self.blocks.iter().flatten().filter(|b| b.room == BLOCK).count()
+    }
+
+    /// How many empty blocks are to stay, by what was asked for: every
+    /// [`UNUSED_AFTER`] the ones go that lay empty all that while, but one
+    /// stays (the rule of `crate::host::Spare::trim`; the first look knows of
+    /// none yet). Between two looks what comes free stays.
+    fn wanted(&mut self, now: u64) -> usize {
+        if now < self.due {
+            return self.most;
+        }
+        self.due = now + UNUSED_AFTER;
+        // (What has rested is empty too.)
+        drop(self.reclaim(now, self.most, false));
+        let empty = self.empty();
+        let stay = empty.saturating_sub(self.unused).max(1);
+        self.unused = empty.min(stay);
+        stay
+    }
+
+    /// Frees the pieces that have rested, and takes out the empty blocks past
+    /// `limit` (and [`Pool::most`]), which go when the caller drops them:
+    /// looked for if a block came free, if fewer are to stay than before, or
+    /// with `sweep`.
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
+        let mut gone = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -818,12 +860,13 @@ impl<B: Clone> Pool<B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        gone.extend(block.take().map(|b| b.memory));
                         self.given += 1;
                     }
                 }
             }
         }
+        gone
     }
 
     fn blocks(&self) -> usize {
@@ -1511,6 +1554,36 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// Blocks nobody asked for between two looks go, but one; the ones that
+    /// were asked for in that time stay, also when they are empty at the look.
+    #[test]
+    fn empty_blocks_go_once_nobody_asked_for_them() {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let look = |pool: &mut Pool<u32>, now| {
+            let wanted = pool.wanted(now);
+            pool.reclaim(now, wanted, true).len()
+        };
+        let use_blocks = |pool: &mut Pool<u32>, n: usize, now| {
+            let taken: Vec<_> = (0..n).map(|_| pool.take(BLOCK / 2, 1, now, || Some(0)).unwrap().0).collect();
+            taken.into_iter().for_each(|p| pool.give(p, now));
+        };
+        // Twelve halves: six blocks, all of them empty again at the look.
+        use_blocks(&mut pool, 12, 0);
+        assert_eq!((look(&mut pool, REST), pool.empty()), (0, 6));
+        // Every ten seconds four of them are used: the other two go.
+        let mut at = REST;
+        for gone in [2, 0, 0] {
+            use_blocks(&mut pool, 8, at + 1);
+            assert_eq!(look(&mut pool, at + 1 + REST), 0, "between two looks nothing goes");
+            at += UNUSED_AFTER;
+            assert_eq!((look(&mut pool, at), pool.empty()), (gone, 4));
+        }
+        // Used no more: one stays, and is not made anew.
+        assert_eq!((look(&mut pool, at + UNUSED_AFTER), pool.empty()), (3, 1));
+        assert_eq!((look(&mut pool, at + 2 * UNUSED_AFTER), pool.empty()), (0, 1));
+        assert!(pool.take(BLOCK / 2, 1, at + 3 * UNUSED_AFTER, || None).is_some());
     }
 
     #[test]
