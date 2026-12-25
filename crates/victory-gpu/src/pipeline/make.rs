@@ -44,6 +44,8 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Microseconds frames stood still for it ([`wait`]).
+    waited: AtomicU64,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -195,6 +197,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited: AtomicU64::new(0),
         }
     }
 
@@ -551,7 +554,9 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64, before: u8) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    // (One that took a whole frame's budget already takes long: its draws are left out
+    // until it is made, instead of the next frames standing still for it as well.)
+    if budget.is_zero() || !screen && p.waited.load(Ordering::Relaxed) >= budget.as_micros() as u64 {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -579,6 +584,9 @@ fn wait(p: &Pending, frame: u64, before: u8) {
     if left.is_zero() {
         return;
     }
+    if !screen {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).first(p);
+    }
     let started = Instant::now();
     // Which pipeline a frame's wait went on, in every build, and whether
     // starting the early list at the title's start could have saved it (the
@@ -588,6 +596,7 @@ fn wait(p: &Pending, frame: u64, before: u8) {
         let (waited, slow) = after_wait(&SLOW_WAITS, elapsed, left, || super::known::eligible(&p.key));
         (ended, elapsed, waited, slow)
     });
+    p.waited.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     if let Some((n, eligible, all)) = slow
         && logged(n)
     {
@@ -652,7 +661,7 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_total() / 4).max(1)
         }
     })
 }
@@ -662,7 +671,7 @@ fn slow_limit() -> usize {
 fn resolve_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let workers = worker_total();
         (workers - workers / 4).max(1)
     })
 }
@@ -724,6 +733,15 @@ impl Queue {
             self.early.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Puts requested `p`, which a frame stands still for, before the others.
+    fn first(&mut self, p: &Pending) {
+        if let Some(at) = self.requested.iter().position(|q| std::ptr::eq(&**q, p))
+            && let Some(p) = self.requested.remove(at)
+        {
+            self.requested.push_front(p);
+        }
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
@@ -800,11 +818,8 @@ fn next(screens_only: bool) -> Arc<Pending> {
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
-}
-
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+/// With little RAM, at most 8.
+fn worker_count(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
@@ -812,18 +827,24 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// [`worker_count`] here.
+fn worker_total() -> usize {
+    static TOTAL: OnceLock<usize> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        worker_count(
+            std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::residency::limited_host_ram(),
+        )
+    })
+}
+
+/// Starts the workers ([`worker_total`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
+        let workers = worker_total();
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -895,15 +916,15 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count(None, 1, false), 2);
+        assert_eq!(worker_count(None, 24, false), 16);
+        assert_eq!(worker_count(None, 64, false), 16);
+        assert_eq!(worker_count(Some(0), 24, false), 1);
+        assert_eq!(worker_count(Some(20), 24, false), 20);
+        assert_eq!(worker_count(None, 8, true), 6);
+        assert_eq!(worker_count(None, 16, true), 8);
+        assert_eq!(worker_count(None, 24, true), 8);
+        assert_eq!(worker_count(Some(12), 8, true), 12);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
@@ -987,6 +1008,27 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// One a frame stands still for is made next, and once it took a whole budget no
+    /// other frame stands still for it.
+    #[test]
+    fn a_pipeline_waited_for_goes_first_and_is_waited_for_once() {
+        let (one, asked) = (Arc::new(Pending::new(Vec::new(), None)), Arc::new(Pending::new(Vec::new(), None)));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&one, REQUESTED), Some(true));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        queue.first(&asked);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        // Taken by a worker already: nothing to move.
+        queue.first(&asked);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &one));
+        assert!(queue.pop(false, 1).is_none());
+
+        asked.waited.store(wait_budget().as_micros() as u64, Ordering::Relaxed);
+        wait(&asked, u64::MAX - 1, MAKING);
+        // (A wait adds its time.)
+        assert_eq!(asked.waited.load(Ordering::Relaxed), wait_budget().as_micros() as u64);
     }
 
     #[test]
