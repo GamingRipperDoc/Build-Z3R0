@@ -1969,6 +1969,22 @@ impl State {
         self.fresh_longest.clear();
     }
 
+    /// The list copies over `[at, at + len)` of title memory: tables whose
+    /// constants were read from there are made again for the next draw. (It
+    /// drew with the constants of before the copy.)
+    pub(crate) fn title_written(&mut self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        let read = |table: &FreshTable| table.constants.iter().any(|&(from, to)| from < end && at < to);
+        if self.fresh_tables.values().any(read) {
+            self.fresh_tables.retain(|_, table| !read(table));
+            let left = &self.fresh_tables;
+            self.fresh_longest.retain(|&table, &mut (n, _, hash)| left.contains_key(&(table, n, hash)));
+        }
+    }
+
     /// `list` has nothing set any more (it is a new host list, [`State::cut`],
     /// or work of ours ran on it): what the title set so far is set again.
     /// The pipeline, the root signatures and the heaps are set by the next
@@ -5315,8 +5331,9 @@ impl State {
                 && let Some(&(longest, first, hashed)) = self.fresh_longest.get(&table)
                 && longest > n
                 && records_hash(table, longest) == hashed
+                && let Some(constants) = self.fresh_tables.get(&(table, longest, hashed)).map(|t| t.constants.clone())
             {
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [0; 3] });
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [0; 3], constants });
                 if let Some(title) = title_first {
                     for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
                         host.slot_tabled(title + k);
@@ -5398,7 +5415,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [reader.0, 0, 0] });
+            let mut constants = Few::default();
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, n);
@@ -5477,6 +5494,7 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        constants.push((address, address + u64::from(size)));
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -5515,6 +5533,8 @@ impl State {
                     }
                 }
             }
+            let told = [reader.0, 0, 0];
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told, constants });
             made.push((slot, first * 32));
         }
         made
@@ -6390,6 +6410,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
+#[derive(Clone)]
 pub(crate) struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
@@ -6442,6 +6463,9 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// The title memory its constants were read from, each from its first byte
+    /// to its end ([`State::title_written`]).
+    constants: Few<(u64, u64), 2>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -6860,7 +6884,8 @@ mod tests {
         };
         let list = host.new_list().unwrap();
         let mut state = super::State::default();
-        let table = super::FreshTable { first: 7, epoch: 0, ready: Vec::new(), told: [0; 3] };
+        let constants = super::Few::default();
+        let table = super::FreshTable { first: 7, epoch: 0, ready: Vec::new(), told: [0; 3], constants };
         state.fresh_tables.insert((0x1000, 4, 1), table);
         state.fresh_longest.insert(0x1000, (4, 7, 1));
         state.dynamic.push((usize::MAX, u64::MAX, 7, 4));
@@ -6870,6 +6895,43 @@ mod tests {
         assert_eq!((state.fresh_tables.len(), state.fresh_longest.len()), (0, 0));
         assert_eq!(state.dynamic.len(), 1);
         list.close();
+    }
+
+    /// A title copy between two draws of a list takes away the tables whose
+    /// constants it wrote, of every length, and no other.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_copy_forgets_the_tables_whose_constants_it_writes() {
+        let mut state = super::State::default();
+        // (One has constants on both sides of the others'.)
+        for (table, n, of) in [
+            (0x1000, 4, &[(0x8000, 0x8100)][..]),
+            (0x1000, 2, &[(0x8000, 0x8100)]),
+            (0x2000, 3, &[(0x100, 0x200), (0x9000, 0x9400), (0xf000, 0xf100)]),
+            (0x3000, 1, &[]),
+        ] {
+            let mut constants = super::Few::default();
+            of.iter().for_each(|&c| constants.push(c));
+            let made = super::FreshTable { first: n, epoch: 0, ready: Vec::new(), told: [0; 3], constants };
+            state.fresh_tables.insert((table, n, 1), made);
+        }
+        state.fresh_longest.extend([(0x1000, (4, 4, 1)), (0x2000, (3, 3, 1)), (0x3000, (1, 1, 1))]);
+        let left = |state: &super::State| {
+            let mut tables: Vec<_> = state.fresh_tables.keys().map(|k| (k.0, k.1)).collect();
+            tables.sort_unstable();
+            tables
+        };
+        // Beside them, up to the first byte and from the end on.
+        state.title_written(0x7000, 0x1000);
+        state.title_written(0x8100, 0xf00);
+        state.title_written(0x8080, 0);
+        assert_eq!(left(&state).len(), 4);
+        state.title_written(0x80ff, 1);
+        assert_eq!(left(&state), [(0x2000, 3), (0x3000, 1)]);
+        assert!(!state.fresh_longest.contains_key(&0x1000));
+        state.title_written(0, u64::MAX);
+        assert_eq!(left(&state), [(0x3000, 1)]);
+        assert_eq!(state.fresh_longest.len(), 1);
     }
 
     #[test]
