@@ -2297,6 +2297,22 @@ impl HwRtManager {
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return 0;
         };
+        // In the place of a mesh left out: shaders look a hit's mesh up by its number.
+        let no_mesh = |of: D3D12_RAYTRACING_GEOMETRY_TYPE| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: of,
+            Anonymous: if of == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0, StrideInBytes: 12 },
+                        ..Default::default()
+                    },
+                }
+            } else {
+                D3D12_RAYTRACING_GEOMETRY_DESC_0 { AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC::default() }
+            },
+            ..Default::default()
+        };
         let mut left_out = 0;
         let started = std::time::Instant::now();
         let mut stage: Vec<u8> = Vec::new();
@@ -2318,9 +2334,9 @@ impl HwRtManager {
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
-            let mut empty = 0;
+            let (mut empty, mut meshes) = (0, 0);
 
-            for g in &b.geometries {
+            for (number, g) in b.geometries.iter().enumerate() {
                 match *g {
                     OwnedGeometry::Triangles {
                         flags: gflags,
@@ -2628,7 +2644,9 @@ impl HwRtManager {
                             (0, false)
                         };
 
-                        let gi = host_geoms.len();
+                        host_geoms.resize_with(number, || no_mesh(D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES));
+                        meshes += 1;
+                        let gi = number;
                         if vb_staged {
                             patches.push((gi, 1));
                         }
@@ -2677,8 +2695,11 @@ impl HwRtManager {
                         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
                             continue;
                         }
+                        let boxes = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+                        host_geoms.resize_with(number, || no_mesh(boxes));
+                        meshes += 1;
                         host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                            Type: boxes,
                             Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
                             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                                 AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
@@ -2694,7 +2715,7 @@ impl HwRtManager {
                 }
             }
 
-            left_out += (b.geometries.len() - empty - host_geoms.len()) as u64;
+            left_out += (b.geometries.len() - empty - meshes) as u64;
             if !host_geoms.is_empty() {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
@@ -4100,7 +4121,7 @@ void main() {
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(g_tlas, 0, 0xFF, ray);
     while (q.Proceed()) {}
-    g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.CommittedInstanceID(), q.CommittedInstanceIndex()));
+    g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.CommittedInstanceID(), q.CommittedGeometryIndex()));
 }
 "#;
         // DXC first: without it the test is skipped, whatever the card.
@@ -4376,7 +4397,41 @@ void main() {
             f32::from_bits(hit2[1])
         );
         assert_eq!(hit2[2], 0xBBB, "refitted tri B must now be closest hit");
-        let _ = (&verts_a, &verts_b, &insts);
+
+        // A mesh behind an empty one keeps its number: shaders look its data up by it.
+        let empty = OwnedGeometry::Triangles {
+            flags: 0,
+            transform3x4: 0,
+            index_format: 0,
+            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+            index_count: 0,
+            vertex_count: 0,
+            index_buffer: 0,
+            vertex_buffer: 0,
+            vertex_stride: 12,
+        };
+        let one: Box<D3D12_RAYTRACING_INSTANCE_DESC> =
+            Box::new(D3D12_RAYTRACING_INSTANCE_DESC { AccelerationStructure: 0x4600_0000, ..insts[0] });
+        {
+            let list = host.new_list().expect("new_list");
+            let meshes = vec![make_tri(vb_a), empty, make_tri(vb_b)];
+            mgr.execute_blas_batch(&list, &[OwnedBuild { num_descs: 3, geometries: meshes, ..anew(0x4600_0000) }]);
+            let scene = OwnedBuild {
+                is_tlas: true,
+                flags: 0,
+                num_descs: 1,
+                instance_descs_va: std::ptr::from_ref(&*one) as u64,
+                geometries: Vec::new(),
+                ..anew(0x4700_0000)
+            };
+            mgr.execute_build(&list, &mut false, &scene);
+            // SAFETY: an open list.
+            unsafe { list.list.Close().expect("Close") };
+            host.execute(&[&list]);
+        }
+        let hit3 = trace_once(0x4700_0000);
+        assert_eq!((hit3[0], hit3[3]), (1, 2), "the third mesh");
+        let _ = (&verts_a, &verts_b, &insts, &one);
 
         // A kept build whose mesh is no longer in memory is told as left out; one with no mesh is not.
         let mesh = |vertex_buffer: u64, index_count: u32| OwnedGeometry::Triangles {
