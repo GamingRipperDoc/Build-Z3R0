@@ -717,13 +717,22 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // until the next asking copy the pages again.
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
+        j.note(page, touched(page, at, len), now);
     }
-    for (_, others) in elsewhere(at, len) {
+    for (page, others) in elsewhere(at, len) {
         for other in others {
-            j.note(other / PAGE, WHOLE, now);
+            j.note(other / PAGE, touched(page / PAGE, at, len), now);
         }
     }
+}
+
+/// The parts of page `page` that `[at, at + len)` lies in. (Not the page: a refresh would
+/// copy and send up all of it for a few bytes, and where shader writes are left on the
+/// card take back what they wrote in the rest.)
+fn touched(page: usize, at: usize, len: usize) -> u16 {
+    let start = page * PAGE;
+    let (from, to) = (at.max(start) - start, at.saturating_add(len).min(start + PAGE) - start);
+    (from / KERNEL_PAGE..to.div_ceil(KERNEL_PAGE)).fold(0, |parts, k| parts | 1 << k)
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -3448,6 +3457,17 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn a_write_of_ours_touches_the_parts_it_lies_in() {
+        let page = 9 * PAGE;
+        assert_eq!(touched(9, page + 0x1000, 16), 0b10);
+        assert_eq!(touched(9, page + 0x1ff8, 16), 0b110, "over a line");
+        assert_eq!(touched(9, page, PAGE), WHOLE);
+        // Of a longer one, each page's own.
+        let (at, len) = (page + PAGE - 8, PAGE + 0x1000);
+        assert_eq!([touched(9, at, len), touched(10, at, len), touched(11, at, len)], [1 << 15, WHOLE, 1]);
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
