@@ -32,7 +32,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_MENU, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_MENU, VK_ESCAPE, VK_F1, VK_F3, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -240,7 +240,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 8] = [VK_F1, VK_F3, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
             let mut script = scripted(&get("VICTORY_MENU_KEYS"));
             let started = std::time::Instant::now();
@@ -284,6 +284,7 @@ fn scripted(list: &str) -> Vec<(Duration, u16)> {
             let at = Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?;
             let vk = match key.trim().to_ascii_lowercase().as_str() {
                 "f1" => VK_F1,
+                "f3" => VK_F3,
                 "up" => VK_UP,
                 "down" => VK_DOWN,
                 "left" => VK_LEFT,
@@ -792,6 +793,10 @@ impl Menu {
         let mut restart = false;
         for vk in pressed {
             let open = Self::open();
+            if vk == VK_F3 {
+                super::panel::shown().fetch_xor(true, Ordering::Relaxed);
+                continue;
+            }
             if vk == ALT_ENTER {
                 use crate::display::{BORDERLESS, WINDOWED, wanted, want};
                 want(if wanted() == WINDOWED { BORDERLESS } else { WINDOWED }, self.window);
@@ -1061,8 +1066,8 @@ mod tests {
 
     #[test]
     fn the_scripted_keys_are_read_in_time_order() {
-        let keys = scripted("5:enter, 2:F1,x:up,3:nothing,4:altenter");
-        assert_eq!(keys.iter().map(|k| k.1).collect::<Vec<_>>(), [VK_F1, ALT_ENTER, VK_RETURN]);
+        let keys = scripted("5:enter, 2:F1,x:up,3:nothing,4:altenter,4.5:f3");
+        assert_eq!(keys.iter().map(|k| k.1).collect::<Vec<_>>(), [VK_F1, ALT_ENTER, VK_F3, VK_RETURN]);
     }
 
     #[test]

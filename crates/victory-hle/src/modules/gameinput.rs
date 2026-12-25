@@ -163,6 +163,27 @@ fn keys_beside_entry(open: bool, held: Vec<u8>, blocked: &mut bool) -> Vec<u8> {
     if *blocked { Vec::new() } else { held }
 }
 
+/// The F1 menu takes the keyboard while it is `open`: what is down then is not the title's,
+/// nor after it until that key is up (the one that closed it).
+fn keys_beside_menu(open: bool, held: &mut Vec<u8>, menu: &mut Vec<u8>) {
+    if open {
+        menu.clone_from(held);
+    } else {
+        menu.retain(|vk| held.contains(vk));
+    }
+    held.retain(|vk| !menu.contains(vk));
+}
+
+/// Alt+Enter changes the display mode: its Enter is not the title's, nor
+/// after Alt is up until Enter is too.
+fn enter_beside_alt(alt: bool, held: &mut Vec<u8>, blocked: &mut bool) {
+    const ENTER: u8 = 0x0D;
+    *blocked = held.contains(&ENTER) && (alt || *blocked);
+    if *blocked {
+        held.retain(|&vk| vk != ENTER);
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> { None }
@@ -1266,6 +1287,10 @@ mod host {
         mouse_seen: bool,
         /// See [`super::keys_beside_entry`].
         keys_blocked: bool,
+        /// See [`super::keys_beside_menu`].
+        menu_keys: Vec<u8>,
+        /// See [`super::enter_beside_alt`].
+        enter_blocked: bool,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1338,22 +1363,19 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-                return Vec::new();
-            }
-            let mut down = scripted();
+            let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let mut down = if menu { Vec::new() } else { scripted() };
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
+                let mut held: Vec<u8> = (0x08..=0xFE_u8)
                     .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    // Alt+Enter changes the display mode: its Enter is not the title's.
-                    // SAFETY: a plain query.
-                    .filter(|&vk| vk != 0x0D || unsafe { GetAsyncKeyState(0x12) } >= 0)
                     .collect();
+                // SAFETY: a plain query.
+                super::enter_beside_alt(unsafe { GetAsyncKeyState(0x12) } < 0, &mut held, &mut self.enter_blocked);
+                super::keys_beside_menu(menu, &mut held, &mut self.menu_keys);
                 let open = crate::modules::xgameui::entry_open();
                 for vk in super::keys_beside_entry(open, held, &mut self.keys_blocked) {
                     if !down.contains(&vk) {
@@ -1766,6 +1788,30 @@ mod tests {
         assert_eq!(keys(false, b"\r"), b"", "the Enter that closed it");
         assert_eq!(keys(false, b""), b"");
         assert_eq!(keys(false, b"\r"), b"\r");
+
+        // The F1 menu keeps the key that closed it, and no other.
+        let mut menu = Vec::new();
+        let mut keys = |open, held: &[u8]| {
+            let mut held = held.to_vec();
+            keys_beside_menu(open, &mut held, &mut menu);
+            held
+        };
+        assert_eq!(keys(true, b"\x1b"), b"");
+        assert_eq!(keys(false, b"\x1bW"), b"W", "the Esc that closed it");
+        assert_eq!(keys(false, b"W"), b"W");
+        assert_eq!(keys(false, b"\x1bW"), b"\x1bW");
+
+        // Alt+Enter, Alt let go first: no Enter for the title until the next.
+        let mut blocked = false;
+        let mut keys = |alt, held: &[u8]| {
+            let mut held = held.to_vec();
+            enter_beside_alt(alt, &mut held, &mut blocked);
+            held
+        };
+        assert_eq!(keys(true, b"W\r"), b"W");
+        assert_eq!(keys(false, b"W\r"), b"W", "the Enter of Alt+Enter");
+        assert_eq!(keys(false, b"W"), b"W");
+        assert_eq!(keys(false, b"W\r"), b"W\r");
 
         let mut mouse = MouseState::default();
         let active = apply_mouse_sample(&mut mouse, (12, -5), 0b11, false);

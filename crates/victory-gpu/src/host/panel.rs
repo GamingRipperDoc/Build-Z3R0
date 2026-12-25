@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 #[cfg(test)]
 use super::font::{colours, glyph};
@@ -51,20 +49,6 @@ fn on_unless_0(value: Option<&std::ffi::OsStr>) -> bool {
 pub(super) fn shown() -> &'static AtomicBool {
     static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
-}
-
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
 }
 
 /// The box's size in pixels, a dot being `scale` of them each way. (The plain box of
@@ -769,11 +753,8 @@ impl Panel {
         }
     }
 
-    /// A frame was presented. (Not shown it asks for the key's state, and no more.)
+    /// A frame was presented. (F3 is the menu's key thread's: `super::menu`.)
     pub(super) fn frame(&mut self) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
         let shown = shown().load(Ordering::Relaxed);
         let now = Instant::now();
         if self.seen(shown, now) {
