@@ -4103,6 +4103,13 @@ impl State {
                 if try_holes {
                     hold_full!(0);
                 }
+                // There was no memory for it: asked for again, after those behind it. The
+                // slot shows what it showed until then.
+                if texture.is_none() && crate::resource::host_waits(resource) {
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
                 at_once(true);
                 // a render target, a depth or unordered access texture: the host's own
                 outcome(slot_outcome::NOTHING);

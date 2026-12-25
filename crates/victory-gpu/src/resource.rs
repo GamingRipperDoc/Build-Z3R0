@@ -1316,8 +1316,9 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
-    /// The host refused to make it: not tried again.
-    refused: std::sync::atomic::AtomicBool,
+    /// The host did not make it: not tried again before this moment
+    /// (`crate::residency::refused_until`).
+    refused: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1336,6 +1337,13 @@ struct Hosted {
     /// [`slot_evict`] let it go while no shader read any of its slots; 0:
     /// not, or made again since. Always 0 without the switch.
     fb_evicted: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl Hosted {
+    fn refused(&self) -> bool {
+        crate::host::coarse_ms() < self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1782,8 +1790,15 @@ pub(crate) fn host_waits(this: This) -> bool {
     }
     let r = resource(this);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        // (Refused for now it is asked for again: the slot waits for that.)
+        && r.host.refused.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+}
+
+/// [`Hosted::refused`] of `this` (tests).
+#[cfg(all(test, windows))]
+pub(crate) fn refuse_until(this: This, until: u64) {
+    resource(this).host.refused.store(until, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1803,7 +1818,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         relocation_back(this, r, &mut made);
     }
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make || r.host.refused() {
             return None;
         }
         let clear = r
@@ -1875,7 +1890,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // (Not one that only waits for a place in a block,
             // `crate::pool::waiting`: it is asked for again.)
             if !crate::pool::waits() {
-                r.host.refused.store(true, Relaxed);
+                r.host.refused.store(crate::residency::refused_until(), Relaxed);
             }
             return None;
         };
@@ -3522,7 +3537,7 @@ fn put_back(this: This, why: usize) {
         *made = Some(old);
         r.host.grown.store(false, Relaxed);
         // (A refusal of the new one, if that was it, was no refusal of the texture.)
-        r.host.refused.store(false, Relaxed);
+        r.host.refused.store(0, Relaxed);
         RELOCATE[why].fetch_add(1, Relaxed);
     } else {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
@@ -4310,6 +4325,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
@@ -4465,7 +4481,7 @@ fn hand_out_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
-            refused: std::sync::atomic::AtomicBool::new(false),
+            refused: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),

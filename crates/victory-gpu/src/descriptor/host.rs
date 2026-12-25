@@ -4865,6 +4865,15 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // Its texture has no copy only for now (no memory for one): made when it is
+            // asked for again, not taken for shown.
+            let later = later || kept.is_none() && {
+                let placed = placed_texture(&view);
+                placed.as_ref().unwrap_or(&view).waiting_texture().is_some()
+            };
+            if later {
+                self.made.set(index, 0);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -8137,6 +8146,34 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1, Released::Attached);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// A slot whose texture there was no memory for is made when there is; one whose texture
+    /// the card will not have stays null and is not asked for again.
+    #[test]
+    fn a_slot_is_made_once_there_is_memory_for_its_texture() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let resource = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        for (index, until) in [(0, u64::MAX - 1), (1, u64::MAX)] {
+            // SAFETY: memory of our own that stays.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[98, 4, 5768, 0, 0, 1, 0, 0, 0, 0]);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let slot = Box::leak(Box::new([0u32; 8])).as_mut_ptr() as u64;
+            crate::descriptor::record(slot, View::Placed(false, resource, desc));
+            let texture = crate::resource::texture_at(at, &resource).unwrap();
+            crate::resource::refuse_until(texture, until);
+            assert!(heap.mirror(index, slot, true).is_some());
+            assert_eq!(heap.shows_none(index), until != u64::MAX);
+            crate::resource::refuse_until(texture, 0);
+            assert!(heap.mirror(index, slot, true).is_some());
+            assert!(!heap.shows_none(index));
+            assert_eq!(crate::resource::host_waits(texture), until == u64::MAX, "made, or not asked for");
+        }
     }
 
     #[test]

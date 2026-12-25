@@ -42,6 +42,24 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
+/// Until when (`crate::host::coarse_ms`) a texture the host just did not make
+/// is not asked for again: a few seconds if memory ran out a moment ago (longer
+/// than [`upload_refused`], so that those behind it have their turn), else for good.
+pub(crate) fn refused_until() -> u64 {
+    until(crate::host::coarse_ms(), RETRY_UPLOAD_AT.load(Ordering::Relaxed))
+}
+
+fn until(now: u64, retry: u64) -> u64 {
+    if now < retry { now + 4000 } else { u64::MAX }
+}
+
+#[test]
+fn a_texture_there_was_no_memory_for_is_tried_again() {
+    assert_eq!(until(1000, 1500), 5000);
+    // Nothing ran out: the card will not have it.
+    assert_eq!((until(1500, 1500), until(1500, 0)), (u64::MAX, u64::MAX));
+}
+
 fn sample_commit(now: u64) -> u64 {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
