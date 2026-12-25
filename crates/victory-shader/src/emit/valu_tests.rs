@@ -416,6 +416,21 @@ fn normalized_buffer_formats_load_their_ends_exactly() {
     }
 }
 
+/// Every code of every width, whether the host rounds the second product or fuses it with the
+/// sum. (A quotient of two floats this small is the float nearest to it.)
+#[test]
+fn a_code_times_both_parts_is_its_nearest_quotient() {
+    for w in 1..=16 {
+        let (first, rest) = lower::norm_parts(w);
+        for a in 0..1u32 << w {
+            let a = a as f32;
+            let want = a / ((1u32 << w) - 1) as f32;
+            assert_eq!(a * first + a * rest, want, "{a} of {w} bits");
+            assert_eq!(a.mul_add(rest, a * first), want, "{a} of {w} bits, fused");
+        }
+    }
+}
+
 /// Codes of the normalized formats sampled below: every 8-bit code; for
 /// 16 bits a stride, the RX 6700 XT's division misses (257, 261, ...) and
 /// the ends.
@@ -1686,6 +1701,52 @@ fn ds_min_max_f32_are_atomic_across_waves() {
                 );
             },
         );
+    }
+}
+
+/// The class of a float by its bits, and what `v_cmp_class_f32` answers for a mask: by a mask
+/// the program computes, and by the constant ones that one comparison answers.
+#[test]
+fn v_cmp_class_f32_matches_rdna2() {
+    let classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // sNaN
+        (0xFFBF_FFFF, 0),
+        (0x7FC0_0000, 1), // qNaN
+        (0xFFFF_FFFF, 1),
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -normal
+        (0xFF7F_FFFF, 3),
+        (0x8000_0001, 4), // -denormal
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x007F_FFFF, 7), // +denormal
+        (0x0080_0000, 8), // +normal
+        (0x7F7F_FFFF, 8),
+        (0x7F80_0000, 9), // +inf
+    ];
+    // v_cmp_class_f32_e64 s6, v1, <mask> (VOP3 opcode 0x088); v_cndmask_b32_e64 v0, 0, 1, s6
+    let test = |mask: u16, literal: Option<u32>| {
+        let mut body = vop3(0x088, 6, vgpr(1), mask, 0).to_vec();
+        body.extend(literal);
+        body.extend(vop3(0x101, 0, 0x80, 0x81, sgpr(6)));
+        build_valu_cs(&body)
+    };
+    let mut cases = Vec::new();
+    for &(bits, class) in classes {
+        cases.extend([[bits, 1 << class, 0, 0], [bits, 0x3FF & !(1 << class), 0, 0]]);
+    }
+    run_cases(&test(vgpr(2), None), &cases, |backend, _, [x, mask, ..], got| {
+        let class = classes.iter().find(|c| c.0 == x).expect("a case").1;
+        assert_eq!(got, mask >> class & 1, "{backend}: class {class} ({x:#010x}) by {mask:#x}");
+    });
+    let cases: Vec<[u32; 4]> = classes.iter().map(|&(bits, _)| [bits, 0, 0, 0]).collect();
+    // an infinity, a finite number, a NaN (an inline constant), and masks that take the long way
+    for (mask, literal) in [(0x204, true), (0x1F8, true), (3, false), (0x200, true), (0x207, true), (0x3FF, true)] {
+        let shader = if literal { test(0xFF, Some(mask)) } else { test(0x80 + mask as u16, None) };
+        run_cases(&shader, &cases, |backend, i, [x, ..], got| {
+            let class = classes[i].1;
+            assert_eq!(got, mask >> class & 1, "{backend}: class {class} ({x:#010x}) by the constant {mask:#x}");
+        });
     }
 }
 
