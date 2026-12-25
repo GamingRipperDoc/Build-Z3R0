@@ -562,10 +562,14 @@ fn decode_title_quant24_vb(
 
 /// Remaps `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` (+0x38)
 /// from console BLAS GPU VA to host DXR BLAS GPU VA via a power-of-2 linear
-/// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
-/// so hardware traversal cleanly skips them without page faulting.
+/// probing hash table. An instance without a BLAS stays so (VA and mask 0); one
+/// whose BLAS we do not have gets a stand-in no ray hits
+/// ([`HwRtManager::build_stand_in`]). It had none either until 2026-12-25: in a
+/// test, a ray traced through a scene of nothing but such an instance had the
+/// card stop responding (seen once, RX 9070 XT), and the title builds many scenes
+/// of one instance.
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -573,6 +577,8 @@ cbuffer Params : register(b0) {
     uint src_bias;
     // Non-zero: each instance's console BLAS address goes to g_seen (liveness sampling).
     uint seen_on;
+    // The stand-in for a BLAS that is not in the table.
+    uint2 stand_in;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
@@ -642,18 +648,18 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             d3.w = h_hi;
             uint dummy;
             InterlockedAdd(gs_matched, 1, dummy);
+        } else if ((c_lo | c_hi) != 0) {
+            d3.zw = stand_in;
+            uint prev;
+            g_stats.InterlockedAdd(4, 1, prev);
+            if (prev == 0) {
+                g_stats.Store2(8, uint2(c_lo, c_hi));
+            }
         } else {
             // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if ((c_lo | c_hi) != 0) {
-                uint prev;
-                g_stats.InterlockedAdd(4, 1, prev);
-                if (prev == 0) {
-                    g_stats.Store2(8, uint2(c_lo, c_hi));
-                }
-            }
         }
 
         g_dst.Store4(dst_off + 0, d0);
@@ -1016,6 +1022,10 @@ struct HwRtManager {
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
     empty_tlas: Arc<HostAs>,
+    /// What instances name whose BLAS we do not have ([`REMAP_HLSL`]), and the corners
+    /// it is built of ([`stand_in_mesh`]).
+    stand_in: Arc<HostAs>,
+    stand_in_corners: ID3D12Resource,
     as_map: RwLock<BTreeMap<u64, Arc<HostAs>>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
@@ -1111,6 +1121,64 @@ fn create_default_buffer(
     res.ok_or_else(windows::core::Error::empty)
 }
 
+/// One triangle a billionth of a unit wide at its instance's origin (its corners in
+/// `corners`): valid in every way, and as good as never hit by a ray. From more than
+/// a hundredth of a unit away its three corners are one point to a ray's numbers.
+/// (The instance keeps its mask: without one it may be as if it were not there.)
+fn stand_in_mesh(corners: &ID3D12Resource) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexCount: 3,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    // SAFETY: a live buffer.
+                    StartAddress: unsafe { corners.GetGPUVirtualAddress() },
+                    StrideInBytes: 12,
+                },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// An upload buffer holding `bytes`. (Not the host's own: the host is still being
+/// made when the manager is.)
+fn create_upload(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12Resource> {
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (bytes.len() as u64).max(256).next_multiple_of(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut res,
+        )?;
+        let buffer = res.ok_or_else(windows::core::Error::empty)?;
+        let mut ptr = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut ptr))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        buffer.Unmap(0, None);
+        Ok(buffer)
+    }
+}
+
 /// A persistently mapped readback buffer of `bytes`, created in the copy-dest state.
 fn create_readback(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Resource, *mut std::ffi::c_void)> {
     let mut res: Option<ID3D12Resource> = None;
@@ -1189,6 +1257,7 @@ impl HwRtManager {
         // Build one valid 0-instance empty TLAS so unbound/missing TLAS slots
         // cleanly miss every ray without page faulting.
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
+        let (stand_in, stand_in_corners) = Self::build_stand_in(device, &device5)?;
         let postbuild = create_default_buffer(
             device,
             4096,
@@ -1252,6 +1321,8 @@ impl HwRtManager {
             remap_root,
             remap_pso,
             empty_tlas,
+            stand_in,
+            stand_in_corners,
             as_map: RwLock::new(BTreeMap::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -1283,6 +1354,33 @@ impl HwRtManager {
                 InstanceDescs: 0,
             },
         };
+        Self::build_at_once(device, device5, AsKind::Tlas, inputs)
+    }
+
+    /// A structure of nothing but [`stand_in_mesh`], and its corners.
+    fn build_stand_in(device: &ID3D12Device, device5: &ID3D12Device5) -> windows::core::Result<(Arc<HostAs>, ID3D12Resource)> {
+        const WIDE: f32 = 1.0 / (1u32 << 30) as f32;
+        let corners: [f32; 9] = [0.0, 0.0, 0.0, WIDE, 0.0, 0.0, 0.0, WIDE, 0.0];
+        let corners = create_upload(device, &corners.map(f32::to_le_bytes).concat())?;
+        let geometry = stand_in_mesh(&corners);
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+        };
+        Ok((Self::build_at_once(device, device5, AsKind::Blas, inputs)?, corners))
+    }
+
+    /// Builds a structure of `inputs` on a queue of its own and waits for it (what
+    /// the inputs name may go then).
+    fn build_at_once(
+        device: &ID3D12Device,
+        device5: &ID3D12Device5,
+        kind: AsKind,
+        inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    ) -> windows::core::Result<Arc<HostAs>> {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid inputs and out pointer.
         unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -1299,7 +1397,7 @@ impl HwRtManager {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
-        // SAFETY: one-shot build of empty TLAS on a temporary direct queue.
+        // SAFETY: one-shot build on a temporary direct queue, waited for.
         let gpu_va = unsafe {
             let gpu_va = buffer.GetGPUVirtualAddress();
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1330,7 +1428,7 @@ impl HwRtManager {
             gpu_va
         };
         Ok(Arc::new(HostAs {
-            kind: AsKind::Tlas,
+            kind,
             va: 0,
             ready: AtomicBool::new(true),
             before: Mutex::new(None),
@@ -1554,7 +1652,8 @@ impl HwRtManager {
         }
         let mut recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
         for b in builds {
-            if b.dest_va == 0 || b.is_tlas || b.geometries.is_empty() {
+            // (Descriptions we could not read are no build to repeat; one of nothing is.)
+            if b.dest_va == 0 || b.is_tlas || (b.geometries.is_empty() && b.num_descs != 0) {
                 continue;
             }
             // Xbox build flags carry the PC bits; 0x20 is PERFORM_UPDATE.
@@ -1898,45 +1997,14 @@ impl HwRtManager {
         let mut bytes = Vec::new();
         let (_, decoded_icount) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
-        let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-        let mut res: Option<ID3D12Resource> = None;
-        // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
-        let entry = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_UPLOAD,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: width,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        ..Default::default()
-                    },
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut res,
-                )
-                .ok()?;
-            let buffer = res?;
-            let mut ptr = std::ptr::null_mut();
-            buffer.Map(0, None, Some(&mut ptr)).ok()?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            buffer.Unmap(0, None);
-            let gpu_va = buffer.GetGPUVirtualAddress();
-            Arc::new(DecodedIb {
-                buffer,
-                gpu_va,
-                icount: decoded_icount,
-                used_ms: AtomicU64::new(now_ms()),
-            })
-        };
+        let buffer = create_upload(&self.device, &bytes).ok()?;
+        let entry = Arc::new(DecodedIb {
+            // SAFETY: a live buffer.
+            gpu_va: unsafe { buffer.GetGPUVirtualAddress() },
+            buffer,
+            icount: decoded_icount,
+            used_ms: AtomicU64::new(now_ms()),
+        });
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount);
         let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
@@ -2709,6 +2777,12 @@ impl HwRtManager {
             }
 
             left_out += (b.geometries.len() - empty - meshes) as u64;
+            // Built of not a single triangle or box (a mesh the title hides): built as the
+            // stand-in, which no ray hits. What was there before stayed, in shadows and
+            // reflections.
+            if empty == b.num_descs as usize {
+                host_geoms.push(stand_in_mesh(&self.stand_in_corners));
+            }
             if !host_geoms.is_empty() {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
@@ -2867,7 +2941,9 @@ impl HwRtManager {
                 // Every instance's BLAS address goes to `seen`; a sampled build copies them back.
                 let target = if sampling { self.sample_target(list, b.dest_va, n, now) } else { None };
                 let sample_rb = target.as_ref().and_then(|(_, rb)| rb.clone());
-                let params: [u32; 4] = [n, cap - 1, src_bias, u32::from(sample_rb.is_some())];
+                let stand_in = self.stand_in.gpu_va;
+                let params: [u32; 6] =
+                    [n, cap - 1, src_bias, u32::from(sample_rb.is_some()), stand_in as u32, (stand_in >> 32) as u32];
                 // SAFETY: live buffers.
                 let seen_va = unsafe {
                     match &target {
@@ -2894,7 +2970,7 @@ impl HwRtManager {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
-                    list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                    list4.SetComputeRoot32BitConstants(0, params.len() as u32, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
@@ -3240,6 +3316,11 @@ impl HwRtManager {
             self.as_map_version.fetch_add(1, Ordering::Release);
         }
         if is_tlas {
+            // shortcut: a scene copied before its build is sent has no names yet, and a
+            // descriptor made for `dest` before the copy goes on showing what it showed. The
+            // title was not seen to copy one; done right once this line is in a log.
+            static SEEN: std::sync::Once = std::sync::Once::new();
+            SEEN.call_once(|| tracing::warn!("hwrt: the title copies a scene (TLAS)"));
             // The copy names what its source's last build named. What the address named
             // before stays with it too: a list recorded earlier may still trace that one
             // (until a build there swaps both out at its submission, `tlas_named`).
@@ -4508,7 +4589,7 @@ void main() {
             Box::new(D3D12_RAYTRACING_INSTANCE_DESC { AccelerationStructure: 0x4600_0000, ..insts[0] });
         {
             let list = host.new_list().expect("new_list");
-            let meshes = vec![make_tri(vb_a), empty, make_tri(vb_b)];
+            let meshes = vec![make_tri(vb_a), empty.clone(), make_tri(vb_b)];
             mgr.execute_blas_batch(&list, &[OwnedBuild { num_descs: 3, geometries: meshes, ..anew(0x4600_0000) }]);
             let scene = OwnedBuild {
                 is_tlas: true,
@@ -4525,7 +4606,70 @@ void main() {
         }
         let hit3 = trace_once(0x4700_0000);
         assert_eq!((hit3[0], hit3[3]), (1, 2), "the third mesh");
-        let _ = (&verts_a, &verts_b, &insts, &one);
+
+        let mesh_at = |at: u64| D3D12_RAYTRACING_INSTANCE_DESC { AccelerationStructure: at, ..insts[0] };
+        let scene_of = |dest_va: u64, instances: &[D3D12_RAYTRACING_INSTANCE_DESC]| OwnedBuild {
+            is_tlas: true,
+            flags: 0,
+            num_descs: instances.len() as u32,
+            instance_descs_va: instances.as_ptr() as u64,
+            geometries: Vec::new(),
+            ..anew(dest_va)
+        };
+        let mesh_of = |meshes: Vec<OwnedGeometry>| OwnedBuild {
+            num_descs: meshes.len() as u32,
+            geometries: meshes,
+            ..anew(0x4600_0000)
+        };
+        // What the title records in one list, sent or not.
+        let run = |ops: Vec<HwRtOp>, send: bool| {
+            let list = host.new_list().expect("new_list");
+            for op in ops {
+                execute_op(&list, op);
+            }
+            // SAFETY: an open list.
+            unsafe { list.list.Close().expect("Close") };
+            if send {
+                host.execute(&[&list]);
+            }
+        };
+
+        // A mesh we do not have beside one we have: only that one is hit.
+        let both: Box<[D3D12_RAYTRACING_INSTANCE_DESC; 2]> = Box::new([mesh_at(0x4800_0000), insts[1]]);
+        run(vec![HwRtOp::Build(vec![scene_of(0x4700_0000, &*both)])], true);
+        let hit4 = trace_once(0x4700_0000);
+        assert_eq!((hit4[0], hit4[2]), (1, 0xBBB), "the mesh we have");
+
+        // Nothing but one we do not have, where the ray goes through its origin.
+        let mut aimed = Box::new([mesh_at(0x4800_0000)]);
+        (aimed[0].Transform[3], aimed[0].Transform[7]) = (0.25, 0.25);
+        run(vec![HwRtOp::Build(vec![scene_of(0x4700_0000, &*aimed)])], true);
+        assert_eq!(trace_once(0x4700_0000)[0], 0, "a ray at the stand-in");
+
+        // Built of nothing by a list that is never sent: what is there stays.
+        let there = named(0x4600_0000);
+        run(vec![HwRtOp::Build(vec![mesh_of(vec![empty.clone()])])], false);
+        assert_eq!((there.is_some(), named(0x4600_0000)), (true, there), "not sent");
+
+        // Built anew of nothing but empty meshes: no ray hits what was there before. Built of
+        // a mesh once more, in the same list too, it is hit; the last build is the one kept.
+        let tri = make_tri(vb_b);
+        let builds: [(Vec<OwnedBuild>, u32); 4] = [
+            (vec![mesh_of(vec![empty.clone(), empty.clone()])], 0),
+            (vec![mesh_of(vec![tri.clone()])], 1),
+            (vec![mesh_of(vec![])], 0),
+            (vec![mesh_of(vec![empty.clone()]), mesh_of(vec![tri.clone()])], 1),
+        ];
+        for (meshes, hit) in builds {
+            let last = meshes.last().map(|b| b.geometries.len());
+            run(vec![HwRtOp::Build(meshes), HwRtOp::Build(vec![scene_of(0x4700_0000, std::slice::from_ref(&*one))])], true);
+            assert_eq!(trace_once(0x4700_0000)[0], hit);
+            if idle_ms() > 0 {
+                let kept = mgr.recipes.lock().unwrap_or_else(|e| e.into_inner()).get(&0x4600_0000).map(|b| b.geometries.len());
+                assert_eq!(kept, last);
+            }
+        }
+        let _ = (&verts_a, &verts_b, &insts, &one, &both, &aimed);
 
         // A kept build whose mesh is no longer in memory is told as left out; one with no mesh is not.
         let mesh = |vertex_buffer: u64, index_count: u32| OwnedGeometry::Triangles {
