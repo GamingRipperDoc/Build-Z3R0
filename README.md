@@ -14,7 +14,13 @@ The first release is
 (9 December 2026); newer ones are on the
 [releases page](https://github.com/GamingRipperDoc/Build-Z3R0/releases). Download
 `Install-BuildZ3R0.cmd` from the newest and double-click it. See
-[Install](#install), also for what it needs while the repository is private.
+[Install](#install).
+
+This page describes `main`, which is ahead of that release. Not in the release
+yet: [mods](#mods), the launcher's note when little memory is free, shaders
+translated in less than half the time, less memory kept for nothing
+([Memory](#memory-what-takes-it-and-what-was-cut)), safer save copies, and
+some sixty fixes. To have them now, [build it](#how-to-run-it) from the source.
 
 Forks, tests on other PCs and pull requests are welcome: see
 [Contributing](#contributing) for the rules and for where help is wanted
@@ -87,7 +93,9 @@ listed under [Credits](#credits). On top of them are our own changes:
 | Texture blocks that hold little (`54d14ef`, `6c8555f`, `1d1b2d3`) | Such blocks get Windows' lowest residency priority, and with hardware ray tracing their textures are moved into fuller blocks so they empty and go back to the card (0.2 to 0.5 GB). See [Frame times and the 1% and 0.1% lows](#frame-times-and-the-1-and-01-lows) |
 | Shaders prepared before the game starts | A start that is missing 100 or more of the pipelines you have drawn with makes them first, with progress; Esc skips. See [Filling the shader caches before you play](#filling-the-shader-caches-before-you-play) |
 | Display modes and more live lines in the F1 menu | Window, borderless or exclusive full screen, VSync, the frame rate cap and mouse capture change while you play; Alt+Enter switches between window and borderless. See [The F1 menu](#the-f1-menu) |
-| Save copied before each start | The newest 5 copies are kept; `scripts\restore-save.ps1` puts one back. See [Your save](#your-save) |
+| Save copied before each start | The newest 5 copies are kept, and the newest of each of the last 5 different saves; `scripts\restore-save.ps1` puts one back. Two games cannot run on one save. See [Your save](#your-save) |
+| Mods | Folders of files that stand in for the title's own; your copy stays as it is. See [Mods](#mods) |
+| Shaders translated faster, and leaner | All 19,166 shaders known here take 326 s of processor time instead of 737, and what the Radeon's driver makes of 300 of them is 4 % fewer instructions. See [Memory](#memory-what-takes-it-and-what-was-cut) for the other half of that work |
 | Recovery after a lost graphics card or a layer failure | A short report, and the game starts again; after a second loss with ray tracing, a start without it is offered. See [When the graphics card is lost or the layer fails](#when-the-graphics-card-is-lost-or-the-layer-fails) |
 | Textures on a full card (`VICTORY_HOLES_WHEN_FULL`) | While the card has no room for new textures, a texture a shader picks by index waited for room and drew black, or kept showing another texture (walls and signs in wrong colours), with free room inside the texture blocks already made. Now such a texture may take a free piece of an existing block (never a new block; 64 MiB kept free). On by default; `VICTORY_HOLES_WHEN_FULL=0` turns that placement off. Built, measured on a capped card (`VICTORY_VRAM_BUDGET_MB=11500`, hardware ray tracing): black or wrong-colour walls in both runs without it, none in four runs with it. Performance not cleared: at the normal budget no loss was found, but the lows, frames of 50 ms or more and memory were not shown to be the same. Six older faults it can now reach more often while the card is full stay open: a texture in an XOR layout is never uploaded; a list's upload is matched by texture and level, not by copy; a failed movie-plane upload is not asked again on the same list; a texture the host writes, placed at the same address at the same moment, can lose its copy back; a slot the title writes again between an upload and its showing can show the newer texture before that one's own upload (a frame or two of old texels); a copy list of the uploads ahead that fails is taken as run (seen in none of 766 logs) |
 | Auto settings (`victory optimize`, the **Auto settings** button on the launcher's Settings page) | Looks at the PC, names the few settings there is a reason for, and writes quality presets for the F1 menu. Runs only when asked. See [docs/optimize.md](docs/optimize.md) |
@@ -171,12 +179,11 @@ double-click it.
 - **Uninstall** from Apps & features. It removes the program, its shortcuts
   and the entry, and asks whether to remove your settings too. Your saves,
   shader caches and logs stay.
-- **While the repository is private**, GitHub shows its releases only to
-  someone signed in. The installer then uses the
-  [GitHub CLI](https://cli.github.com) when it is installed and signed in
-  (`gh auth login`). Otherwise, download the zip from the release page and run
-  `Install-BuildZ3R0.cmd -Zip <the zip>`. It never asks for a token or keeps
-  one.
+- **When GitHub does not answer the installer**, it asks through the
+  [GitHub CLI](https://cli.github.com) if that is installed and signed in.
+  Otherwise, download the zip from the release page and run
+  `Install-BuildZ3R0.cmd -Zip <the zip>`. It needs no account, and never asks
+  for a token or keeps one.
 - **Windows may warn** that the file comes from the internet (SmartScreen:
   **More info**, then **Run anyway**). It is a text file: Notepad shows what it
   does.
@@ -461,6 +468,10 @@ That lists the copies and changes nothing. Add `-From <name from the list>`
 to restore one. The save that was there is moved aside, not deleted, and the
 script prints how to undo the restore. The copies are on the same drive as the
 save, so they do not help if that drive fails.
+
+A start is refused, and says why, while the game already runs with that save
+(each would write over the other's progress) and after a restore that was cut
+off before the copy was in its place.
 
 ### When the graphics card is lost or the layer fails
 
@@ -747,7 +758,7 @@ other numbers are not ours.
 | What | How it is switched | State here |
 |---|---|---|
 | Hardware ray tracing: the title's ray-traced light through DXR 1.1 in place of its own loops over its structures | `VICTORY_HW_RT=1`, with `VICTORY_AMBIENT=0` | Off. Needs DXR 1.1, which the RX 9070 XT has; asked for on a card without it, it changes nothing and says so once |
-| Long sessions: command allocators trimmed, list budgets packed, list preludes pooled, a cap on view entries nobody releases | `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK` (the launcher sets these to 1), `VICTORY_PRELUDE_POOL`, `VICTORY_OWNERLESS_VIEWS` | On |
+| Long sessions: command allocators and spare buffers trimmed, list budgets packed, list preludes pooled, a cap on view entries nobody releases | `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK` (the launcher sets these to 1), `VICTORY_PRELUDE_POOL`, `VICTORY_OWNERLESS_VIEWS` | On |
 | Texture copies let go under video-memory pressure | `VICTORY_SLOT_EVICT=1` | Off here: it lets go at 85 % of the card's budget, and this tree's own sweep keeps to about 95 %, so the two have to be measured together first |
 | Compute and mesh programs: every access to their shared memory bounds-checked, its first set-up always on thread 0 | `VICTORY_LDS_BOUNDS`, `VICTORY_LDS_FIRST_INIT` (`=0` turns each off) | On. These change translated shaders |
 | Ray tracing with the title's builder: its low memory reserved at the start | `VICTORY_LOW_EARLY_MB` | On with the builder |
@@ -889,6 +900,49 @@ the title yet.**
 | A 32-bit wait of the card compares its value under the title's mask | `VICTORY_WAIT_MASK=1` | Off |
 | The title's ray-tracing structure memory watched through detours of two of its functions, which stay callable. Only recorded, nothing changed | `VICTORY_HW_RT_TITLE_MEMORY=observe` | Off. The detour table holds a hash of the bytes it displaces, never the bytes |
 | Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH=1` | Off |
+
+### Memory: what takes it, and what was cut
+
+From the logs of earlier sessions on the PC above and small tests of the
+card's driver, 25 December 2026. **The changes below are tested, but no
+session in the game has measured them yet.**
+
+In the world without ray tracing (4 December) the process held 29.2 GB, the
+card 12.6 GB of the 13.0 GB Windows gives it, and 2.3 GB of the PC's memory
+was free:
+
+- **12.6 GB of the 29 are the card's.** This driver counts every byte on the
+  card against the process as well. Only using less of the card's memory
+  lowers it: textures and what the title draws into are 7.0 GB of it, buffers
+  2.9 GB.
+- **4.9 GB are copies** of title memory that the card reads (7.4 GB with the
+  title's ray tracing). See
+  [Unified memory](#unified-memory-what-a-pc-can-do-of-it).
+- **The title's own memory** is most of the rest. About 0.5 GB is not
+  accounted for, nor are 1 to 1.5 GB of the card's at the title's menu.
+
+What was kept or made for nothing, and is not any more:
+
+| What | Before | Now |
+|---|---|---|
+| Command lists | Each one ever opened keeps 1 MB. Some 650 were open and idle, because a list the title had sent got a new one at once | A title list has one only while it is recorded |
+| Spare buffers while memory is short, which on 32 GB is the whole time in a world | All thrown away once a second, and some 75 made again for the next frame (70 take 27 ms in a test here). 100 to 190 read-back buffers and up to 109 upload buffers made and freed a second, 0.4 ms each | Kept while they are used; what nobody asked for in ten seconds goes, eight at a time |
+| Memory for what goes up to the card | Up to 768 MB kept from the busiest moment on, in blocks of 8 MB or more | Goes by the same rule, in blocks from 1 MB |
+
+A pipeline is cheap: 54 KB on the card. Compiling a thousand of them leaves
+650 to 750 MB in the driver until the game ends, so a start with the
+[caches filled](#filling-the-shader-caches-before-you-play) also takes less
+memory.
+
+If memory runs short: close browsers and other programs with windows (they
+held up to 2.3 GB of the card here), and let Windows manage the page file on a
+drive with room.
+
+**Shaders do not go through HLSL or SPIR-V,** and would not gain by it.
+Direct3D 12 takes DXIL, which the translator writes itself. HLSL has to be
+compiled into DXIL first: one more step, and less say in what comes out.
+SPIR-V is Vulkan's: Direct3D 12 does not take it. Microsoft's optimizer, run over the translated shaders, changed
+nothing in what the Radeon's driver makes of them.
 
 ### Unified memory: what a PC can do of it
 
@@ -1072,6 +1126,8 @@ What the runs showed (ray tracing off, the same opening):
   falls below 2 GB. With ray tracing it starts at about 31 GB and keeps
   growing; see
   [Ray tracing: a long session and what it costs](#ray-tracing-a-long-session-and-what-it-costs).
+  What takes it, and what was cut since those runs, is under
+  [Memory](#memory-what-takes-it-and-what-was-cut).
 - **Ray tracing runs the opening now, and is slow outdoors.** It is off
   unless the launcher is started with `-RayTracing`; indoor light then comes
   from the layer's ambient estimate, and faces indoors are nearly black.
@@ -1164,8 +1220,7 @@ The rules:
   what you measured.
 - **Changes reach `main` through pull requests.** A pull request needs one
   approval and a passing check run, and `main` is never force-pushed or
-  deleted. While the repository is private this is a rule, not a lock:
-  GitHub's free plan enforces branch protection only on public repositories.
+  deleted. This is a rule, not a lock.
 - **Check before you send.** Every pull request is built and tested
   automatically; the first one from a new contributor starts once the owner
   allows it. Run the same checks yourself first:
