@@ -826,6 +826,14 @@ struct ReadyBlas<'a> {
 
 struct HostAs {
     kind: AsKind,
+    /// The title address it was made for.
+    va: u64,
+    /// The list that builds it is being submitted. A table or a slot names it only from then
+    /// on: lists are translated ahead, and one submitted before that one would name memory
+    /// nothing is built in yet.
+    ready: AtomicBool,
+    /// BLAS only: what `va` named before, until then.
+    before: Mutex<Option<Arc<HostAs>>>,
     buffer: ID3D12Resource,
     gpu_va: u64,
     size: u64,
@@ -849,6 +857,27 @@ struct HostAs {
 }
 
 impl HostAs {
+    /// What a list submitted now may name at `va`: this one if it is [`HostAs::ready`], else
+    /// what was there before it.
+    fn on_card(self: &Arc<Self>, va: u64) -> Option<Arc<HostAs>> {
+        if self.ready.load(Ordering::Acquire) {
+            return Some(self.clone());
+        }
+        // (A copy of one not built yet: at the copy's address nothing is known.)
+        if self.va != va {
+            return None;
+        }
+        let before = self.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        before?.on_card(va)
+    }
+
+    /// The list that builds it is being submitted.
+    fn submitted(&self) {
+        self.ready.store(true, Ordering::Release);
+        let before = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(before);
+    }
+
     fn stamp(&self) {
         self.seen_ms.fetch_max(now_ms(), Ordering::Relaxed);
     }
@@ -1358,6 +1387,9 @@ impl HwRtManager {
         };
         Ok(Arc::new(HostAs {
             kind: AsKind::Tlas,
+            va: 0,
+            ready: AtomicBool::new(true),
+            before: Mutex::new(None),
             buffer,
             gpu_va,
             size,
@@ -1472,6 +1504,9 @@ impl HwRtManager {
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         let entry = Arc::new(HostAs {
             kind,
+            va: console_va,
+            ready: AtomicBool::new(false),
+            before: Mutex::new(None),
             buffer,
             gpu_va,
             size: alloc_size,
@@ -1486,7 +1521,12 @@ impl HwRtManager {
         });
         let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            map.insert(console_va, entry.clone())
+            let replaced = map.insert(console_va, entry.clone());
+            if kind == AsKind::Blas {
+                let before = replaced.clone().filter(|old| old.kind == AsKind::Blas);
+                *entry.before.lock().unwrap_or_else(|e| e.into_inner()) = before;
+            }
+            replaced
         };
         if let Some(old) = &replaced {
             old.unmapped();
@@ -1498,10 +1538,20 @@ impl HwRtManager {
             let held = std::mem::take(&mut *old.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
             entry.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
         }
-        if kind == AsKind::Blas {
-            self.as_map_version.fetch_add(1, Ordering::Release);
-        } else {
-            crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
+        // (Lists thrown away build none of theirs: only the last two not built yet are kept.)
+        let pending = |of: &Arc<HostAs>| {
+            of.before.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|old| !old.ready.load(Ordering::Acquire))
+        };
+        if let Some(last) = pending(&entry) {
+            while let Some(older) = pending(&last) {
+                let mut before = older.before.lock().unwrap_or_else(|e| e.into_inner());
+                // (Sent meanwhile: it is the one to name until `last` is.)
+                if older.ready.load(Ordering::Acquire) {
+                    break;
+                }
+                let before = before.take();
+                *last.before.lock().unwrap_or_else(|e| e.into_inner()) = before;
+            }
         }
         Some(entry)
     }
@@ -1529,12 +1579,13 @@ impl HwRtManager {
                 if inserted >= limit {
                     break;
                 }
+                let Some(entry) = entry.on_card(c_va) else { continue };
                 let mut slot = (hash_u64(c_va) as usize) & mask;
                 for _ in 0..64 {
                     if cached.entries[slot][0] == 0 {
                         cached.entries[slot] = [c_va, entry.gpu_va];
                         inserted += 1;
-                        named.push(entry.clone());
+                        named.push(entry);
                         break;
                     }
                     slot = (slot + 1) & mask;
@@ -1961,7 +2012,19 @@ impl HwRtManager {
             return;
         }
         let Some(scratch) = self.ensure_scratch(list, wave_scratch) else {
-            wave.clear();
+            // Never built: not to be refitted from either.
+            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            for r in wave.drain(..).filter(|r| !r.dest_as.ready.load(Ordering::Acquire)) {
+                if map.get(&r.dest_as.va).is_some_and(|e| Arc::ptr_eq(e, &r.dest_as)) {
+                    map.remove(&r.dest_as.va);
+                    if let Some(before) = r.dest_as.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        before.aliases.fetch_add(1, Ordering::Relaxed);
+                        map.insert(r.dest_as.va, before);
+                    }
+                }
+            }
+            drop(map);
+            self.as_map_version.fetch_add(1, Ordering::Release);
             return;
         };
         // SAFETY: live scratch buffer kept on `list`.
@@ -2021,6 +2084,15 @@ impl HwRtManager {
                     None,
                 );
             }
+        }
+        let new: Vec<_> = wave.iter().map(|r| &r.dest_as).filter(|a| !a.ready.load(Ordering::Acquire)).cloned().collect();
+        if !new.is_empty() {
+            list.defer_host(move || {
+                new.iter().for_each(|a| a.submitted());
+                if let Some(mgr) = manager() {
+                    mgr.as_map_version.fetch_add(1, Ordering::Release);
+                }
+            });
         }
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
@@ -2960,6 +3032,16 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            if !dest_as.ready.load(Ordering::Acquire) {
+                // The heaps' slots show it from this list on.
+                // shortcut: a list on the card now that picks the TLAS by index finds the new
+                // one before it is built; slots of their own for each submission would end that.
+                let new = dest_as.clone();
+                list.defer_host(move || {
+                    new.submitted();
+                    crate::descriptor::refresh_tlas_views(new.va, new.gpu_va, &new.buffer);
+                });
+            }
 
             #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb(
@@ -4389,6 +4471,54 @@ void main() {
             ver_before,
             "in-place refits must not bump as_map_version"
         );
+        // Built anew with another mesh count by a list not submitted yet: a table filled for
+        // one submitted before it still names the old structure, and the new one after it.
+        let named = |va: u64| {
+            // (As when any other structure came or went.)
+            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            let mut table = vec![[0u64; 2]; 4096];
+            mgr.fill_blas_table(4096, table.as_mut_ptr());
+            table.iter().find(|e| e[0] == va).map(|e| e[1])
+        };
+        let (old, other) = (named(0x4100_0000).expect("built"), named(0x4200_0000));
+        let anew = |dest_va: u64| OwnedBuild {
+            dest_va,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: build_flags,
+            num_descs: 2,
+            instance_descs_va: 0,
+            geometries: vec![make_tri(vb_a), make_tri(vb_a)],
+            postbuild: Vec::new(),
+        };
+        {
+            let list = host.new_list().expect("new_list");
+            mgr.execute_blas_batch(&list, &[anew(0x4100_0000), anew(0x4500_0000)]);
+            assert_eq!((named(0x4100_0000), named(0x4200_0000)), (Some(old), other), "not submitted yet");
+            assert_eq!(named(0x4500_0000), None, "nothing is built there yet");
+            // SAFETY: an open list.
+            unsafe { list.list.Close().expect("Close") };
+            host.execute(&[&list]);
+            let now = named(0x4100_0000);
+            assert!(now.is_some() && now != Some(old) && named(0x4500_0000).is_some(), "submitted");
+        }
+        // Recorded again and again on lists that are never sent: the last two are kept, and
+        // the one that is built stays the one named.
+        {
+            let built = named(0x4500_0000);
+            let list = host.new_list().expect("new_list");
+            for meshes in 3..8 {
+                let geometries = (0..meshes).map(|_| make_tri(vb_a)).collect();
+                mgr.execute_blas_batch(&list, &[OwnedBuild { geometries, ..anew(0x4500_0000) }]);
+            }
+            let head = mgr.as_map.read().unwrap_or_else(|e| e.into_inner())[&0x4500_0000].clone();
+            let before = |of: &Arc<HostAs>| of.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let kept = std::iter::successors(Some(head), before).count();
+            assert_eq!((kept, named(0x4500_0000)), (3, built));
+            // SAFETY: an open list, not sent.
+            unsafe { list.list.Close().expect("Close") };
+        }
         let hit2 = trace_once(0x4300_0000);
         assert_eq!(hit2[0], 1, "post-refit hit");
         assert!(
