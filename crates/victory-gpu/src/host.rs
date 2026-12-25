@@ -4216,7 +4216,7 @@ pub(crate) mod slot_stats {
     /// Draws that found no slot, and [`HELD`] summed over those moments.
     static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-    pub(crate) const HAD: usize = 0;
+    const HAD: usize = 0;
     pub(crate) const LONGER: usize = 1;
     pub(crate) const SHORTER: usize = 3;
     pub(crate) const ELSEWHERE: usize = 5;
@@ -4246,12 +4246,18 @@ pub(crate) mod slot_stats {
         KINDS[2].fetch_add(1, Relaxed);
     }
 
-    /// One of [`HAD`], [`LONGER`], [`SHORTER`], [`ELSEWHERE`], of `n` slots.
+    /// `n` tables a list had already (told once a list: most draws find
+    /// theirs so, and a count for all threads had them wait for each other).
+    pub(crate) fn had(n: u64) {
+        if n > 0 {
+            CACHE[HAD].fetch_add(n, Relaxed);
+        }
+    }
+
+    /// One of [`LONGER`], [`SHORTER`], [`ELSEWHERE`], of `n` slots.
     pub(crate) fn cache(what: usize, n: u32) {
         CACHE[what].fetch_add(1, Relaxed);
-        if what != HAD {
-            CACHE[what + 1].fetch_add(u64::from(n), Relaxed);
-        }
+        CACHE[what + 1].fetch_add(u64::from(n), Relaxed);
     }
 
     /// `by` slots more or fewer are held by lists at `stage` (0: not

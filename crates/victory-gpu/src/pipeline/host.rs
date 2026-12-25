@@ -436,6 +436,8 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Its shader is one of the title's bake (`crate::draw::is_bake_shader`).
+    pub(crate) bakes: bool,
 }
 
 impl Stage {
@@ -564,6 +566,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                bakes: crate::draw::is_bake_shader(&shader.hash),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {

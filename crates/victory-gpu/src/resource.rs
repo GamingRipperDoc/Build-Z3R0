@@ -409,11 +409,17 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
-    if this.is_null() {
+    // Only a depth texture with unordered access has one ([`twin_texture`]):
+    // every texture a draw reads asks here.
+    if this.is_null() || resource(this).desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
         return None;
     }
     hosted(this, true).and_then(|made| made.1)
 }
+
+/// The flags of a depth texture shaders write too.
+#[cfg(windows)]
+const DEPTH_AND_UNORDERED: u32 = 6;
 
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
@@ -464,7 +470,6 @@ fn twin_texture(
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
-    const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
     // R32 and R16 typeless: the families of the depth formats of one plane.
@@ -1323,6 +1328,9 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// [`TARGETS_MADE`] when no texture of [`TARGETS_AT`] started where this
+    /// one does (0: not known): none does as long as that stands.
+    unaliased: std::sync::atomic::AtomicU64,
     /// The lowest level a view asked for since it had no host copy
     /// ([`want_level`]; `u32::MAX`: none said).
     wanted: std::sync::atomic::AtomicU32,
@@ -1561,6 +1569,15 @@ impl Drop for Held {
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Counts the textures put into [`TARGETS_AT`], under its lock (from 1). In a
+/// line of the processor's memory of its own: every draw's textures ask.
+#[cfg(windows)]
+static TARGETS_MADE: Alone = Alone(std::sync::atomic::AtomicU64::new(1));
+
+#[cfg(windows)]
+#[repr(align(64))]
+struct Alone(std::sync::atomic::AtomicU64);
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1626,9 +1643,18 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    // Every texture of every draw asks, from every recording thread at once,
+    // and nearly always there is none.
+    if r.host.unaliased.load(Relaxed) == TARGETS_MADE.0.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let Some(&other) = targets.get(&(r.data() as u64)) else {
+        r.host.unaliased.store(TARGETS_MADE.0.load(Relaxed), Relaxed);
+        return None;
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -4484,6 +4510,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            unaliased: std::sync::atomic::AtomicU64::new(0),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
@@ -4499,6 +4526,7 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            TARGETS_MADE.0.fetch_add(1, std::sync::atomic::Ordering::Release);
             // Still under the lock: the texture there before is alive (a
             // texture leaves the table before it is freed).
             if let Some(other) = targets.insert(resource.data() as u64, at)
@@ -4835,9 +4863,36 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// Every texture of every draw asks, from every recording thread at once: a
+/// thread keeps the ones it asked for last, and only the others take the
+/// table's lock. (One once made is that address and description's for the
+/// run: nothing leaves [`PLACED_TEXTURES`].)
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    texture_at_made_now(address, desc)
+    /// 72 KB a thread. A frame's draws read some thousand textures.
+    const KEPT: usize = 1024;
+    type Known = (u64, [u32; 14], usize);
+    thread_local!(static KNOWN: std::cell::RefCell<Vec<Known>> = const { std::cell::RefCell::new(Vec::new()) });
+    let key = placed_key(desc);
+    // (Diagnostics builds count the descriptions with filler, all of them.)
+    if cfg!(feature = "diagnostics") && *desc != key {
+        return texture_at_made_now(address, desc);
+    }
+    // The address, the width and the format: textures of other shapes the
+    // title placed at one address do not take turns in one place.
+    let mixed = address ^ u64::from(key[4]).rotate_left(40) ^ u64::from(key[8]).rotate_left(56);
+    let at = (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize % KEPT;
+    let known = KNOWN.with_borrow(|k| k.get(at).filter(|k| k.0 == address && k.1 == key).map(|k| k.2));
+    if let Some(texture) = known.filter(|&t| t != 0) {
+        return Some(texture as This);
+    }
+    let texture = texture_at_made_now(address, desc)?;
+    KNOWN.with_borrow_mut(|k| {
+        k.resize(KEPT, (0, [0; 14], 0));
+        k[at] = (address, key, texture as usize);
+    });
+    Some(texture)
 }
 
 /// The key [`texture_at`] files a placed texture under. Words 1 and 13 of
@@ -6762,6 +6817,61 @@ float4 lit() : SV_Target { return 1.0; }
         // What `hosted` does first with relocation on.
         relocation_back(texture, r, &mut r.host.made.lock().unwrap());
         assert_eq!(host_copy(texture).unwrap().base, 0);
+    }
+
+    /// A thread that asked for a placed texture before gets the same one
+    /// without the table, as another thread does; one at another address or
+    /// of another shape is another.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_texture_asked_for_again_is_the_same_one() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let small = [3u32, 0, 0, 0, 128, 0, 128, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 * whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let first = texture_at(at, &desc).unwrap() as usize;
+        assert_eq!(texture_at(at, &desc).unwrap() as usize, first);
+        assert_eq!(std::thread::spawn(move || texture_at(at, &desc).unwrap() as usize).join().unwrap(), first);
+        let other = texture_at(at, &small).unwrap() as usize;
+        let next = texture_at(at + whole, &desc).unwrap() as usize;
+        assert!(first != other && first != next && other != next);
+        for _ in 0..2 {
+            assert_eq!(texture_at(at, &desc).unwrap() as usize, first);
+            assert_eq!(texture_at(at, &small).unwrap() as usize, other);
+            assert_eq!(texture_at(at + whole, &desc).unwrap() as usize, next);
+        }
+        // A buffer is none, however often it is asked for.
+        let buffer = [1u32, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        assert!(texture_at(at, &buffer).is_none() && texture_at(at, &buffer).is_none());
+    }
+
+    /// "No texture the host writes starts there" stands until one is made.
+    #[cfg(windows)]
+    #[test]
+    fn a_target_made_later_is_found_by_a_view_that_had_none() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let null = std::ptr::null();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let make = |desc: &ResourceDesc| {
+            let mut out = null;
+            assert_eq!(create_at_address(null, at, desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let view = make(&texture(4, 4, 67, 1));
+        resource(view).host.placed.store(true, Relaxed);
+        let target = ResourceDesc { flags: 4, ..texture(4, 4, 42, 1) };
+        for _ in 0..2 {
+            assert!(!is_aliased(view) && !is_aliased(view));
+            let source = make(&target);
+            assert!(is_aliased(view) && is_aliased(view));
+            resource_release(source);
+        }
+        assert!(!is_aliased(view));
+        resource_release(view);
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases

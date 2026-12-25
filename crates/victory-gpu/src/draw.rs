@@ -356,6 +356,11 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
+/// Whether the shader `hash` is one of the title's decoration bake.
+pub(crate) fn is_bake_shader(hash: &str) -> bool {
+    BAKE_PIXEL_SHADERS.contains(&hash) || BAKE_GEOMETRY_SHADERS.contains(&hash)
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -593,6 +598,9 @@ pub(crate) struct State {
     /// The longest copy this list made of each table: its address in the
     /// title's heap -> slots, first dynamic slot, the hash of its records.
     fresh_longest: std::collections::HashMap<u64, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// For `crate::host::slot_stats`: the tables found in `fresh_tables`
+    /// since they were last forgotten.
+    tables_had: u64,
     /// For `crate::host::slot_stats`: the dynamic slots held, where the list
     /// is (0: not submitted yet, 1: submitted, 2: sent to the card), and
     /// when it took its first.
@@ -603,6 +611,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        crate::host::slot_stats::had(std::mem::take(&mut self.tables_had));
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n, crate::descriptor::host::Released::OwnerGone);
         }
@@ -1967,6 +1976,7 @@ impl State {
     fn forget_tables(&mut self) {
         self.fresh_tables.clear();
         self.fresh_longest.clear();
+        crate::host::slot_stats::had(std::mem::take(&mut self.tables_had));
     }
 
     /// The list copies over `[at, at + len)` of title memory: tables whose
@@ -3052,10 +3062,7 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
-            let h = s.shader.hash.as_str();
-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
+        if p.stages.iter().any(|s| s.bakes) {
             return true;
         }
         self.depth == 0
@@ -3305,7 +3312,9 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // (Looked at first: every draw of every thread comes by, and a swap
+        // takes the line from the others.)
+        let first = FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -5102,7 +5111,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     self.snap_after(list);
-                    self.drew(self.host_now());
+                    self.drew_now();
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5341,7 +5350,7 @@ impl State {
                 }
             }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
-                crate::host::slot_stats::cache(crate::host::slot_stats::HAD, n);
+                self.tables_had += 1;
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5685,7 +5694,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            self.drew(self.host_now());
+            self.drew_now();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5874,7 +5883,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             self.snap_after(list);
-            self.drew(self.host_now());
+            self.drew_now();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5898,8 +5907,15 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if self.batch.is_some() && p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+        }
+    }
+
+    /// [`State::drew`] with the pipeline set, looked up only if it matters.
+    fn drew_now(&mut self) {
+        if self.batch.is_some() {
+            self.drew(self.host_now());
         }
     }
 

@@ -928,6 +928,12 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
+    // Asked before on this list, as by most draws: nothing below would do
+    // anything, and what the host wrote is one table for all threads.
+    let key = upload_key(resource, first);
+    if list.used(key) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -940,7 +946,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    let key = upload_key(resource, first);
     if !list.first_use(key) {
         return;
     }
