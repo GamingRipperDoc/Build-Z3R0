@@ -16,11 +16,11 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
+use crate::hash::{Fx, HashMap, HashSet};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
@@ -57,48 +57,35 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Every node by its contents: open addressing, 0 is a free place (constants are never
+    /// looked up), at most half full.
+    unique: Vec<Bool>,
+    /// What [`Self::ite`] found last at each place, `(f, g, h, result)`; as many places as
+    /// `unique` has, up to [`MAX_MEMO`]. A lost answer is worked out anew, and gives the same node.
+    memo: Vec<(Bool, Bool, Bool, Bool)>,
+    /// Pairs whose first implies their second ([`Self::implies`]).
+    implied: HashSet<(Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
-    ids: Map<Atom, u32>,
+    ids: HashMap<Atom, u32>,
     overflow: bool,
 }
 
-/// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-struct Fx(u64);
-
-impl Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
+/// A place in a table of `len` places (a power of two) for three numbers.
+fn place(len: usize, a: u32, b: u32, c: u32) -> usize {
+    let mut h = Fx::default();
+    for n in [a, b, c] {
+        h.write_u32(n);
     }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
+    // the product's high bits hold what all three gave
+    (h.finish() >> 32) as usize & (len - 1)
 }
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// Places [`Bools::ite`] keeps answers in (16 bytes each).
+const MAX_MEMO: usize = 1 << 18;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -109,7 +96,7 @@ const MAX_MEETS: usize = 1 << 18;
 /// that out of each.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Map<Box<[u32]>, usize>,
+    none: HashMap<Box<[u32]>, usize>,
 }
 
 impl Bools {
@@ -119,11 +106,12 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: vec![Bool::FALSE; 1 << 10],
+            memo: vec![(Bool::FALSE, Bool::FALSE, Bool::FALSE, Bool::FALSE); 1 << 10],
+            implied: HashSet::default(),
             atoms: Vec::new(),
             born: Vec::new(),
-            ids: Map::default(),
+            ids: HashMap::default(),
             overflow: false,
         }
     }
@@ -143,13 +131,12 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut seen, mut vars, mut stack) = (HashSet::default(), Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
             if !vars.contains(&v) {
                 vars.push(v);
             }
@@ -171,9 +158,10 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
-        }
+        let at = match self.find(v, lo, hi) {
+            Ok(b) => return b,
+            Err(at) => at,
+        };
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
@@ -181,8 +169,39 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        self.unique[at] = b;
+        if self.nodes.len() * 2 > self.unique.len() {
+            self.grow();
+        }
         b
+    }
+
+    /// The node of these contents, or the free place it belongs in.
+    fn find(&self, v: u32, lo: Bool, hi: Bool) -> Result<Bool, usize> {
+        let len = self.unique.len();
+        let mut at = place(len, v, lo.0, hi.0);
+        loop {
+            match self.unique[at] {
+                Bool::FALSE => return Err(at),
+                b if self.nodes[b.0 as usize] == (v, lo, hi) => return Ok(b),
+                _ => at = (at + 1) & (len - 1),
+            }
+        }
+    }
+
+    fn grow(&mut self) {
+        let len = self.unique.len() * 4;
+        self.unique = vec![Bool::FALSE; len];
+        for n in 2..self.nodes.len() {
+            let (v, lo, hi) = self.nodes[n];
+            if let Err(at) = self.find(v, lo, hi) {
+                self.unique[at] = Bool(n as u32);
+            }
+        }
+        if self.memo.len() < MAX_MEMO {
+            let none = (Bool::FALSE, Bool::FALSE, Bool::FALSE, Bool::FALSE);
+            self.memo = vec![none; len.min(MAX_MEMO)];
+        }
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -203,7 +222,9 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        // (`f` is no constant here, so a place never written holds no answer)
+        let (mf, mg, mh, r) = self.memo[place(self.memo.len(), f.0, g.0, h.0)];
+        if (mf, mg, mh) == (f, g, h) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -212,7 +233,8 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        let at = place(self.memo.len(), f.0, g.0, h.0);
+        self.memo[at] = (f, g, h, r);
         r
     }
 
@@ -260,9 +282,9 @@ impl Bools {
             bools: &Bools,
             b: Bool,
             want: bool,
-            fixed_vars: &Map<u32, bool>,
+            fixed_vars: &HashMap<u32, bool>,
             max_v: u32,
-            memo: &mut Map<Bool, bool>,
+            memo: &mut HashMap<Bool, bool>,
         ) -> bool {
             if b == Bool::FALSE {
                 return !want;
@@ -293,7 +315,7 @@ impl Bools {
         if root == Bool::TRUE {
             return want;
         }
-        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut fixed_vars: HashMap<u32, bool> = HashMap::default();
         let mut max_v = 0u32;
         for (&atom, &val) in fixed {
             if let Some(&v) = self.ids.get(&atom) {
@@ -305,7 +327,7 @@ impl Bools {
             // Canonical ROBDD: every non-terminal node is both satisfiable and falsifiable.
             return true;
         }
-        let mut memo = Map::default();
+        let mut memo = HashMap::default();
         go(self, root, want, &fixed_vars, max_v, &mut memo)
     }
 
@@ -394,14 +416,58 @@ impl Bools {
         found
     }
 
+    /// Whether `b` holds wherever `a` does. (Not by way of `a` and not `b`: that would make
+    /// nodes nobody needs, most of all there were.)
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if self.implied.contains(&(a, b)) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        // (a no ends the whole search, so only a yes is worth keeping)
+        let yes = self.implies(a0, b0) && self.implies(a1, b1);
+        if yes {
+            self.implied.insert((a, b));
+        }
+        yes
+    }
+
+    /// The value `known`, which some lane satisfies, gives the variable `v` in every lane that
+    /// does; `None` if it leaves both open.
+    fn decided(&self, known: Bool, v: u32) -> Option<bool> {
+        let (mut seen, mut stack, mut value) = (HashSet::default(), vec![known], None);
+        while let Some(b) = stack.pop() {
+            if b == Bool::FALSE || !seen.insert(b) {
+                continue;
+            }
+            let (top, lo, hi) = self.nodes[b.0 as usize];
+            if top < v {
+                stack.extend([lo, hi]);
+                continue;
+            }
+            // Nothing above says anything about `v`, nor does a node below it.
+            let here = match (lo, hi) {
+                _ if top != v => return None,
+                (Bool::FALSE, _) => true,
+                (_, Bool::FALSE) => false,
+                _ => return None,
+            };
+            if *value.get_or_insert(here) != here {
+                return None;
+            }
+        }
+        value
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn forget(&mut self, b: Bool, from: usize, memo: &mut HashMap<Bool, Bool>) -> Bool {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -420,7 +486,7 @@ impl Bools {
         r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut HashMap<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -440,13 +506,16 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        if known == Bool::FALSE {
+            // It decides everything, either way: by the first asked, a yes.
+            for v in self.vars(b) {
+                b = self.restrict(b, v, true, &mut HashMap::default());
+            }
+            return b;
+        }
         for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
-            } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+            if let Some(value) = self.decided(known, v) {
+                b = self.restrict(b, v, value, &mut HashMap::default());
             }
         }
         b
@@ -485,7 +554,7 @@ pub struct Structured {
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
-    paired_masks: Map<Key, Bool>,
+    paired_masks: HashMap<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -524,7 +593,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_wide(program, &HashSet::default())
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -536,7 +605,7 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    structure_wide_host(program, wide, &HashSet::new())
+    structure_wide_host(program, wide, &HashSet::default())
 }
 
 /// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
@@ -580,9 +649,9 @@ struct Lanes<'a> {
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
+    defs: HashMap<Value, (usize, usize)>,
     /// Block and index of each phi value.
-    phis: Map<Value, (usize, usize)>,
+    phis: HashMap<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
@@ -590,15 +659,15 @@ struct Lanes<'a> {
     derived_phis: HashSet<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
-    masks: Map<Key, Bool>,
+    masks: HashMap<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
-    other: Map<Key, Bool>,
+    other: HashMap<Key, Bool>,
     /// Pairs read as masks that `mask` does not see: carry-ins, and pairs
     /// joins take over back edges.
     seen: Vec<Key>,
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
-    scc_lane: Map<Value, Bool>,
+    scc_lane: HashMap<Value, Bool>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// [`Atom::Phi`] joins created in the current pass, resolved in
@@ -663,7 +732,7 @@ impl<'a> Lanes<'a> {
         }
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
+        let (mut defs, mut phis) = (HashMap::default(), HashMap::default());
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
@@ -684,22 +753,22 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: HashSet::default(),
+            derived_phis: HashSet::default(),
             b: Bools::new(),
-            masks: Map::default(),
-            other: Map::default(),
+            masks: HashMap::default(),
+            other: HashMap::default(),
             seen: Vec::new(),
-            scc_lane: Map::default(),
+            scc_lane: HashMap::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: HashSet::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
-            host: HashSet::new(),
-            scc_every: HashSet::new(),
+            active: HashSet::default(),
+            wide: HashSet::default(),
+            host: HashSet::default(),
+            scc_every: HashSet::default(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -797,7 +866,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = HashSet::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -855,7 +924,7 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks = HashMap::with_capacity_and_hasher(phi_joins.len(), Default::default());
         for pj in phi_joins {
             let incoming: Vec<Bool> = pj
                 .args
@@ -923,7 +992,7 @@ impl<'a> Lanes<'a> {
         // (one rewritten alone) names no one mask: it is left out, so
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (HashMap::default(), HashSet::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -940,7 +1009,7 @@ impl<'a> Lanes<'a> {
                 .filter(|(lo, hi)| lo != hi)
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
-            paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+            paired_masks: if self.p.wave64 { self.masks } else { HashMap::default() },
             active: self.active,
             wide: self.wide,
             host_wide: self.host,
@@ -1466,7 +1535,7 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = self.b.forget(e, i, &mut HashMap::default());
                     }
                     c = self.b.or(c, e);
                 }
@@ -1546,6 +1615,73 @@ mod tests {
                 .collect();
             meet_anew(b, next, budget)
         })
+    }
+
+    #[test]
+    fn conditions_answer_as_their_truth_tables_do() {
+        // Functions of 12 variables put together at random, beside what they are for each of
+        // the 4,096 ways the variables can stand; more nodes than the tables start with.
+        const WAYS: usize = 1 << 12;
+        type Table = [u64; WAYS / 64];
+        let mut b = Bools::new();
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let table = |of: &dyn Fn(usize) -> bool| -> Table {
+            std::array::from_fn(|w| (0..64).fold(0, |bits, k| bits | u64::from(of(w * 64 + k)) << k))
+        };
+        let vars: Vec<Table> = (0..12).map(|v| table(&|way| way >> v & 1 != 0)).collect();
+        let mut f: Vec<(Bool, Table)> = vec![(Bool::FALSE, [0; 64]), (Bool::TRUE, [u64::MAX; 64])];
+        f.extend((0..12).map(|v| (b.atom(Atom::Constant(v as u64 + 2), 0), vars[v])));
+        for _ in 0..500 {
+            let ((x, xt), (y, yt)) = (f[random(f.len())], f[random(f.len())]);
+            f.push(match random(4) {
+                0 => (b.and(x, y), std::array::from_fn(|w| xt[w] & yt[w])),
+                1 => (b.or(x, y), std::array::from_fn(|w| xt[w] | yt[w])),
+                2 => (b.xor(x, y), std::array::from_fn(|w| xt[w] ^ yt[w])),
+                _ => (b.not(x), std::array::from_fn(|w| !xt[w])),
+            });
+        }
+        assert!(b.unique.len() > 1 << 12, "the tables grew once at most");
+        let holds = |b: &Bools, mut x: Bool, way: usize| loop {
+            match b.nodes[x.0 as usize] {
+                (TERMINAL, ..) => return x == Bool::TRUE,
+                (v, lo, hi) => x = if way >> v & 1 != 0 { hi } else { lo },
+            }
+        };
+        let (mut implied, mut fixed) = (0, 0);
+        for _ in 0..4000 {
+            let ((x, xt), (y, yt)) = (f[random(f.len())], f[random(f.len())]);
+            // equal functions are equal nodes
+            assert_eq!(x == y, xt == yt);
+            let way = random(WAYS);
+            assert_eq!(holds(&b, x, way), xt[way / 64] >> (way % 64) & 1 != 0);
+            let implies = (0..64).all(|w| xt[w] & !yt[w] == 0);
+            assert_eq!(b.implies(x, y), implies);
+            implied += usize::from(implies && x != Bool::FALSE && y != Bool::TRUE && x != y);
+            if x == Bool::FALSE {
+                continue;
+            }
+            for v in 0..12 {
+                let ever = |value: bool| (0..64).any(|w| xt[w] & if value { vars[v][w] } else { !vars[v][w] } != 0);
+                let want = match (ever(false), ever(true)) {
+                    (false, _) => Some(true),
+                    (_, false) => Some(false),
+                    _ => None,
+                };
+                assert_eq!(b.decided(x, v as u32), want);
+                fixed += usize::from(want.is_some());
+            }
+            // what is known changes nothing where it holds
+            let given = b.given(y, x);
+            let agree = (0..WAYS).all(|way| !holds(&b, x, way) || holds(&b, given, way) == holds(&b, y, way));
+            assert!(agree);
+        }
+        assert!(implied > 50 && fixed > 1000, "{implied} {fixed}");
     }
 
     #[test]
@@ -1988,8 +2124,8 @@ mod tests {
         // `meet` exhausts `MAX_MEET` on the 2^22 tree paths and conservatively returns `true`,
         // while `sat_under_atoms` decides the ROBDD DAG exactly in O(|BDD|).
         assert!(b.meet(&[(deep, true), (phi, true)]));
-        let fix_true = HashMap::from([(phi_atom, true)]);
-        let fix_false = HashMap::from([(phi_atom, false)]);
+        let fix_true = HashMap::from_iter([(phi_atom, true)]);
+        let fix_false = HashMap::from_iter([(phi_atom, false)]);
         assert!(!b.sat_under_atoms(deep, true, &fix_true));
         assert!(b.sat_under_atoms(deep, true, &fix_false));
         assert!(b.sat_under_atoms(Bool::TRUE, true, &fix_true));

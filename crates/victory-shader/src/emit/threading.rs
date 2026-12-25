@@ -1,10 +1,10 @@
 //! Jump threading for uniform diamonds. One arm can set a flag that fixes
 //! the join's next branch. Registers recycled on that arm then never reach
 //! the other successor, even if an ordinary SSA phi joins their values.
+use crate::hash::HashMap;
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
-use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
     v.abs == 0
@@ -25,7 +25,7 @@ fn immediate(op: Operand) -> Option<u32> {
 }
 
 pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize, usize)> {
-    let mut constants = HashMap::new();
+    let mut constants = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             if inst.name() == "v_mov_b32"

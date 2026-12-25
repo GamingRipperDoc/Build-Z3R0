@@ -6,8 +6,9 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
+use crate::hash::{HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
@@ -129,7 +130,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     loop {
         match Lower::new(parts, &bad).run(counted) {
             Ok(l) => return Ok(l),
@@ -174,7 +175,7 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
         i.name() == "s_sendmsg"
             && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == ORDERED_PS_DONE)
     };
-    let mut section = HashSet::new();
+    let mut section = HashSet::default();
     let mut entered = vec![false; p.blocks.len()];
     let mut work: Vec<Site> = p
         .blocks
@@ -277,6 +278,57 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// What lowering a descriptor load asks of the whole program ([`Lower::descriptor_data`]), found
+/// in one walk: a program has hundreds of such loads, and a walk for each was a third of a
+/// translation.
+struct Reads {
+    /// Every value an instruction reads and where, by value.
+    by: Vec<(Value, Site)>,
+    /// The values some join takes.
+    joined: HashSet<Value>,
+    /// The resources each load is, or may be, the descriptor of, in the order of
+    /// [`Resources::descriptors`]: where they are used, and their first dword in the load.
+    uses: HashMap<Site, Vec<(Site, u8)>>,
+    /// The loads from each address, in the order of [`Resources::scalar`].
+    loads: HashMap<Address, Vec<Site>>,
+}
+
+impl Reads {
+    fn of(x: &Parts) -> Self {
+        let (mut by, mut joined) = (Vec::new(), HashSet::default());
+        for (b, block) in x.p.blocks.iter().enumerate() {
+            joined.extend(block.phis.iter().flat_map(|p| p.args.iter().copied()));
+            for (i, inst) in block.insts.iter().enumerate() {
+                by.extend(inst.reads.iter().map(|r| (r.1, (b, i))));
+            }
+        }
+        by.sort_unstable();
+        let mut uses: HashMap<Site, Vec<(Site, u8)>> = HashMap::default();
+        for d in x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+            for l in d.source.leaves() {
+                if let Source::Loaded { load, first } = *l {
+                    let of = uses.entry(load).or_default();
+                    // (one that picks from two parts of a load: the first)
+                    if of.last().is_none_or(|u| u.0 != d.site) {
+                        of.push((d.site, first));
+                    }
+                }
+            }
+        }
+        let mut loads: HashMap<Address, Vec<Site>> = HashMap::default();
+        for &(site, address) in &x.res.scalar {
+            loads.entry(address).or_default().push(site);
+        }
+        Reads { by, joined, uses, loads }
+    }
+
+    /// Where instructions read `v`.
+    fn of_value(&self, v: Value) -> impl Iterator<Item = Site> {
+        let from = self.by.partition_point(|r| r.0 < v);
+        self.by[from..].iter().take_while(move |r| r.0 == v).map(|r| r.1)
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -331,6 +383,7 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    reads: Reads,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -643,7 +696,7 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
             _ => Vec::new(),
         }
     };
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
         for head in succ(latch).into_iter().filter(|&h| rpo[h] <= rpo[latch]) {
             // the loop's blocks: the head, and what reaches the latch without passing it
@@ -716,7 +769,7 @@ fn lane_uniform(
     unstable: &HashSet<(usize, usize)>,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: HashSet<Value> = HashSet::default();
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
@@ -1069,8 +1122,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         }
         Ok(())
     };
-    let mut kind: HashMap<Value, Wave> = HashMap::new();
-    let mut firsts: HashSet<Value> = HashSet::new();
+    let mut kind: HashMap<Value, Wave> = HashMap::default();
+    let mut firsts: HashSet<Value> = HashSet::default();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
@@ -1449,7 +1502,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
     // a program still stops with "a constant lane mask" or "an opaque lane mask".
-    let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+    let (mut seen, mut joins) = (HashSet::default(), HashSet::default());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
             continue;
@@ -1838,7 +1891,7 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
     let mut free: Vec<u8> = outputs
@@ -1873,7 +1926,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
         inputs: entries, ..
     } = io
     else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let packed = || entries.iter().filter(|i| i.fp16 && i.pack2);
     let mut free: Vec<u8> = inputs
@@ -1887,7 +1940,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     free.dedup();
     let mut missing: Vec<_> = packed().filter(|i| i.row2 == i.row).collect();
     missing.sort_by_key(|i| i.row);
-    let mut partners = HashMap::new();
+    let mut partners = HashMap::default();
     for i in missing {
         if let Some(k) = free.iter().position(|&r| r > i.row) {
             partners.insert(i.row, free.remove(k));
@@ -1903,7 +1956,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let mut phi_at = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -1957,7 +2010,7 @@ impl<'a> Lower<'a> {
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
             let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
-            let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
+            let looped = if loop_atomics_on() { all.looped } else { HashSet::default() };
             if PAIR_MEETINGS.get() {
                 LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
             } else {
@@ -2151,9 +2204,9 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         } else {
-            HashSet::new()
+            HashSet::default()
         };
-        let mut no_barrier = HashSet::new();
+        let mut no_barrier = HashSet::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2203,20 +2256,20 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: HashMap::default(),
+            vals: HashMap::default(),
+            floats: HashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
+            bools: HashMap::default(),
+            lane_bits: HashMap::default(),
             phi_at,
-            mask_phis: HashMap::new(),
+            mask_phis: HashMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            stale: HashSet::new(),
-            coherent: HashSet::new(),
+            read_phis: HashSet::default(),
+            stale: HashSet::default(),
+            coherent: HashSet::default(),
             root_copy: None,
             page_there: None,
             looks: Vec::new(),
@@ -2224,15 +2277,15 @@ impl<'a> Lower<'a> {
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
-                HashSet::new()
+                HashSet::default()
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
-            rq_handles: HashMap::new(),
-            rq_merge_phis: HashMap::new(),
+            rq_handles: HashMap::default(),
+            rq_merge_phis: HashMap::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2241,6 +2294,7 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            reads: Reads::of(x),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2261,10 +2315,10 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
-            handles: HashMap::new(),
-            strides: HashMap::new(),
-            constant_slots: HashMap::new(),
-            edges: HashMap::new(),
+            handles: HashMap::default(),
+            strides: HashMap::default(),
+            constant_slots: HashMap::default(),
+            edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -2280,7 +2334,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
                 }
-                _ => HashSet::new(),
+                _ => HashSet::default(),
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
@@ -2312,8 +2366,8 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
-            balloting: HashSet::new(),
+            ballots: HashMap::default(),
+            balloting: HashSet::default(),
             number: None,
             filling: false,
             def_block: p
@@ -2329,10 +2383,10 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            sections: HashMap::default(),
+            section_out: HashSet::default(),
             code_table: None,
-            counters: HashMap::new(),
+            counters: HashMap::default(),
             abort: None,
         }
     }
@@ -2504,7 +2558,7 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -3524,13 +3578,10 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        let number = |(b, i): Site| {
+            matches!(self.x.p.blocks[b].insts[i].fields, Fields::Sop { .. } | Fields::Valu(_))
+        };
+        self.reads.joined.contains(&v) || self.reads.of_value(v).any(number)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -3539,10 +3590,8 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        self.reads.of_value(v).any(|(b, i)| {
+            let i = &self.x.p.blocks[b].insts[i];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -3636,12 +3685,7 @@ impl<'a> Lower<'a> {
     ///   the record count, nothing else.
     fn sized_view(&self, inst: &Inst, site: Site, code: u8, count: u32) -> Option<bool> {
         let dword = |k: u8| inst.write(Reg::S(code + k));
-        let read = |v: Value| {
-            self.x.p.blocks.iter().any(|b| {
-                b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
-                    || b.phis.iter().any(|p| p.args.contains(&v))
-            })
-        };
+        let read = |v: Value| self.reads.joined.contains(&v) || self.reads.of_value(v).next().is_some();
         let only = |allowed: &[u8]| {
             (0..count as u8).all(|k| allowed.contains(&k) || !dword(k).is_some_and(read))
         };
@@ -7702,7 +7746,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -7768,18 +7812,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let reads = &self.reads;
+        let uses = |of: Site| reads.uses.get(&of).into_iter().flatten().copied();
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
@@ -7795,11 +7829,8 @@ impl<'a> Lower<'a> {
         let twin = || {
             let a = address?;
             let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
-                .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
+            let others = reads.loads.get(&a)?.iter().copied();
+            others.filter(|&s| s != site && same(s)).find_map(use_of)
         };
         let use_at = use_of(site).or_else(twin);
         // A view whose kind no use tells, but what is read of it does.
@@ -8100,14 +8131,8 @@ impl<'a> Lower<'a> {
             return None;
         }
         let read = |k: u32| {
-            inst.write(Reg::S(code + k as u8)).is_some_and(|v| {
-                self.x
-                    .p
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| i.reads.iter().any(|r| r.1 == v))
-            })
+            let v = inst.write(Reg::S(code + k as u8));
+            v.is_some_and(|v| self.reads.of_value(v).next().is_some())
         };
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };

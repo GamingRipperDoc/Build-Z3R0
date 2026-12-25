@@ -18,8 +18,9 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::hash::{HashMap, HashSet};
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
@@ -358,11 +359,11 @@ struct IrIndex<'a> {
 
 impl<'a> IrIndex<'a> {
     fn build(p: &'a Program) -> Self {
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
-        let mut def_block = HashMap::new();
-        let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::new();
-        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut def_inst = HashMap::default();
+        let mut def_phi = HashMap::default();
+        let mut def_block = HashMap::default();
+        let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::default();
+        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
@@ -431,7 +432,7 @@ impl<'a> IrIndex<'a> {
         if back_edges.is_empty() {
             return None;
         }
-        let mut body = HashSet::new();
+        let mut body = HashSet::default();
         body.insert(h);
         let mut work = Vec::new();
         for u in back_edges {
@@ -515,7 +516,7 @@ impl<'a> IrIndex<'a> {
     /// `v_mov_b32`, `s_mov_b32`, `v_cndmask_b32` where one arm is the PHI, and
     /// forward incoming edges of inner-loop / merge PHIs inside `loop_blocks`).
     fn trace_to_header_phi(&self, start: Value, header: usize, loop_blocks: &HashSet<usize>) -> Option<Value> {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut work = vec![start];
         while let Some(v) = work.pop() {
             if !visited.insert(v) || visited.len() > 64 {
@@ -694,7 +695,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // Phase 1: Run structural analysis (Steps 1..7) on every `bvh64` site AND
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
-    let mut claimed_blocks: HashSet<usize> = HashSet::new();
+    let mut claimed_blocks: HashSet<usize> = HashSet::default();
     for bvh_site in bvh64_sites {
         match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks) {
             Ok(cand) => {
@@ -786,10 +787,10 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 continue;
             }
             // Build `other_skipped`, `other_dead_sites`, and `other_seeds` from all OTHER active candidates.
-            let mut other_skipped: HashSet<usize> = HashSet::new();
-            let mut other_dead_sites: HashSet<Site> = HashSet::new();
+            let mut other_skipped: HashSet<usize> = HashSet::default();
+            let mut other_dead_sites: HashSet<Site> = HashSet::default();
             let mut other_seeds: Vec<(Value, usize)> = Vec::new();
-            let mut all_active_blocks: HashSet<usize> = HashSet::new();
+            let mut all_active_blocks: HashSet<usize> = HashSet::default();
             for (j, other) in candidates.iter().enumerate() {
                 if active[j] {
                     all_active_blocks.extend(other.loop_blocks.iter().copied());
@@ -802,9 +803,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 let cb_blocks: HashSet<usize> = match &other.tri_info.callback {
                     Some(cb) => match &cb.kind {
                         CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-                        CallbackKind::Inline { .. } => HashSet::new(),
+                        CallbackKind::Inline { .. } => HashSet::default(),
                     },
-                    None => HashSet::new(),
+                    None => HashSet::default(),
                 };
                 for &b in &other.loop_blocks {
                     if !cb_blocks.contains(&b) {
@@ -926,7 +927,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // Phase 3: Assign TLAS root SRV slots & populate `Plan` for all surviving candidates.
     let mut tlas_slot_map: BTreeMap<(u8, u32), u8> = BTreeMap::new();
     let mut next_tlas_slot = SLOT_TLAS_BASE;
-    let mut all_lifted_blocks: HashSet<usize> = HashSet::new();
+    let mut all_lifted_blocks: HashSet<usize> = HashSet::default();
     let mut surviving_bvh32: Vec<(usize, Option<Site>, Vec<Value>)> = Vec::new();
     let mut surviving_meta: Vec<SurvivingMeta> = Vec::new();
 
@@ -1489,7 +1490,7 @@ fn analyze_bvh32_structure(
     // of `v_writelane_b32` sites feeding only `outer_blocks`) for dead pre-loop cleanup AND
     // cross-query liveness pruning!
     let mut bvh32_preloop_dead: Vec<Site> = Vec::new();
-    let mut wl_seen: HashSet<Site> = HashSet::new();
+    let mut wl_seen: HashSet<Site> = HashSet::default();
     for phi in &p.blocks[outer_header].phis {
         if matches!(phi.reg, Reg::V(_))
             && let Some(ev) = ir.header_phi_entry_val(phi.value, &outer_blocks)
@@ -1759,7 +1760,7 @@ fn trace_tlas_source_bvh32(
     outer_blocks: &HashSet<usize>,
 ) -> Result<(TlasInfo, Option<Site>), String> {
     let mut cur = rsrc_lo;
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut shr_site = None;
     for _ in 0..32 {
         if !visited.insert(cur) {
@@ -1905,7 +1906,7 @@ fn trace_tlas_from_shr(
     }
     let ld_d0 = load_inst.write(Reg::S(ld_reg)).ok_or("missing ld_d0")?;
 
-    let mut tlas_lo_vals = HashSet::new();
+    let mut tlas_lo_vals = HashSet::default();
     let mut d0_copies = vec![ld_d0];
     let mut idx = 0;
     while idx < d0_copies.len() {
@@ -1941,7 +1942,7 @@ fn trace_tlas_from_shr(
     // Also collect `s_lshl_b64 ..., [base_lo_copy, _], 8` from `shr_site` dst0,
     // and track direct non-PHI copies of `base_lo0` (`tlas_shr8_lo_vals`) for
     // cross-query Near+Far merge detection!
-    let mut tlas_shr8_lo_vals = HashSet::new();
+    let mut tlas_shr8_lo_vals = HashSet::default();
     if let Some(Operand::Scalar { code: shr_dst_reg, .. }) = *dst
         && let Some(base_lo0) = shr_inst.write(Reg::S(shr_dst_reg))
     {
@@ -1964,7 +1965,7 @@ fn trace_tlas_from_shr(
         }
 
         let mut base_copies = vec![base_lo0];
-        let mut seen_base = HashSet::from([base_lo0]);
+        let mut seen_base = HashSet::from_iter([base_lo0]);
         let mut bi = 0;
         while bi < base_copies.len() {
             let bv = base_copies[bi];
@@ -2032,7 +2033,7 @@ fn find_bvh32_active_mask_and_preloop(
 ) -> (Option<Value>, Vec<Value>) {
     let mut preloop_regs = Vec::new();
     let blk = &ir.p.blocks[outer_header];
-    let mut lane_bit_vals: HashSet<Value> = HashSet::new();
+    let mut lane_bit_vals: HashSet<Value> = HashSet::default();
     for inst in &blk.insts {
         if inst.name() == "v_lshlrev_b32"
             && let Fields::Valu(v) = &inst.fields
@@ -2102,7 +2103,7 @@ fn expand_forward_in_loop(
     header: usize,
     loop_blocks: &HashSet<usize>,
 ) -> HashSet<Value> {
-    let mut set = HashSet::from([root]);
+    let mut set = HashSet::from_iter([root]);
     let mut work = vec![root];
     while let Some(v) = work.pop() {
         if let Some(uses) = ir.inst_uses.get(&v) {
@@ -2153,7 +2154,7 @@ fn find_leaf_fetch_info_bvh32(
 ) -> Result<LeafFetchInfo, String> {
     // 1. Collect outer instance `s_load_dwordx4` dword 0 values in `outer_blocks \ inner_blocks`
     //    (skipping the transform-matrix loads at offsets 0x40/0x50/0x60!).
-    let mut dw0_vals = HashSet::new();
+    let mut dw0_vals = HashSet::default();
     for &b in outer_blocks {
         if inner_blocks.contains(&b) {
             continue;
@@ -3144,7 +3145,7 @@ fn find_triangle_hit_info(
             }
         }
 
-        let mut hit_and_cb_blocks = HashSet::from([tri_block, search_blk]);
+        let mut hit_and_cb_blocks = HashSet::from_iter([tri_block, search_blk]);
         if let Some(ab) = tri_accept_block {
             hit_and_cb_blocks.insert(ab);
         }
@@ -3372,13 +3373,13 @@ fn find_triangle_hit_info(
     // site is in `loop_blocks \ callback`!
     let cb_block_set: HashSet<usize> = match &cb_kind {
         CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-        CallbackKind::Inline { block, .. } => HashSet::from([*block]),
+        CallbackKind::Inline { block, .. } => HashSet::from_iter([*block]),
     };
     let cb_site_set: HashSet<Site> = cb_inst_sites.iter().copied().collect();
     let mut prebound_lanes = Vec::new();
     let mut prebound_mask_phis = Vec::new();
-    let mut seen_lanes = HashSet::new();
-    let mut seen_phis = HashSet::new();
+    let mut seen_lanes = HashSet::default();
+    let mut seen_phis = HashSet::default();
     let mut collect_bool_atoms = |b: Bool| {
         for atom in st.bools.support(b) {
             match atom {
@@ -3470,7 +3471,7 @@ fn find_triangle_hit_info(
     // whose definitions lie in `loop_blocks \ cb_inst_sites` (e.g. `v_mov_b32 v50, v28`
     // right before `v_cmpx_ne_u32 exec, 1, v51` in `CS_ScreenProbes`!).
     let mut dead_old_dsts = Vec::new();
-    let mut seen_old = HashSet::new();
+    let mut seen_old = HashSet::default();
     for &site in &cb_inst_sites {
         let inst = ir.inst(site);
         for &(reg, rv) in &inst.reads {
@@ -3495,7 +3496,7 @@ fn find_triangle_hit_info(
         }
     }
 
-    let mut cand_flags_set: HashSet<Value> = HashSet::new();
+    let mut cand_flags_set: HashSet<Value> = HashSet::default();
     for root in flags_vals_roots {
         cand_flags_set.extend(expand_forward_in_loop(ir, root, header, loop_blocks));
     }
@@ -3505,7 +3506,7 @@ fn find_triangle_hit_info(
     // PHI or pre-loop value when `cb_body` is lowered!
     // Exclude values already explicitly bound as candidate/committed/flags inputs
     // so we never falsely seed dead pre-loop scratch values into other queries!
-    let mut already_bound: HashSet<Value> = HashSet::new();
+    let mut already_bound: HashSet<Value> = HashSet::default();
     already_bound.insert(v_t);
     already_bound.insert(inv_d);
     already_bound.insert(tmax_old);
@@ -3536,7 +3537,7 @@ fn find_triangle_hit_info(
     already_bound.extend(cand_flags_set.iter().copied());
 
     let mut forwarded_in_loop_vals = Vec::new();
-    let mut seen_fwd = HashSet::new();
+    let mut seen_fwd = HashSet::default();
     for &site in &cb_inst_sites {
         let inst = ir.inst(site);
         for &(reg, rv) in &inst.reads {
@@ -3596,7 +3597,7 @@ fn find_triangle_hit_info(
         forwarded_in_loop_vals,
     };
 
-    let mut hit_and_cb_blocks = HashSet::from([tri_block, search_blk, tri_merge_block]);
+    let mut hit_and_cb_blocks = HashSet::from_iter([tri_block, search_blk, tri_merge_block]);
     if let Some(ab) = tri_accept_block {
         hit_and_cb_blocks.insert(ab);
     }
@@ -3696,7 +3697,7 @@ fn eval_pre_callback_lane_bit(
 
 /// Checks whether `v_state_val` flows into the loop latch's `v_cmp[x]_ne_u32 ..., 3, v_state`.
 fn feeds_latch_state_check(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
         if !seen.insert(v) {
@@ -3739,7 +3740,7 @@ fn find_updated_header_phi(
     header: usize,
     loop_blocks: &HashSet<usize>,
 ) -> Option<Value> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
         if !seen.insert(v) {
@@ -3802,7 +3803,7 @@ fn extract_callback_region(
             return Err("callback entry or merge outside loop".to_owned());
         }
         // BFS from `cb_entry` stopping at `merge_block`.
-        let mut cb_set = HashSet::new();
+        let mut cb_set = HashSet::default();
         let mut work = vec![cb_entry];
         while let Some(b) = work.pop() {
             if b == merge_block || !cb_set.insert(b) {
@@ -3869,7 +3870,7 @@ fn extract_callback_region(
                 })
             };
             let mut merge_found: Option<usize> = None;
-            let mut cb_set = HashSet::new();
+            let mut cb_set = HashSet::default();
             let mut work = vec![cb_entry];
             let mut ok = true;
             while let Some(b) = work.pop() {
@@ -4204,7 +4205,7 @@ fn compute_live_outside(
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
 ) -> HashSet<Value> {
-    let mut obs: HashMap<Value, ObsState> = HashMap::new();
+    let mut obs: HashMap<Value, ObsState> = HashMap::default();
     let mut work: Vec<Value> = Vec::new();
     let mut meets = crate::structure::Meets::default();
 
@@ -4427,9 +4428,9 @@ fn classify_live_outs(
     // inside `loop_blocks` that preserve that register down to `latch`).
     let mut live_outs: Vec<(Value, LiveOutKind, Option<Value>)> = Vec::new();
     let mut accumulators: Vec<Accumulator> = Vec::new();
-    let mut acc_by_phi: HashMap<Value, usize> = HashMap::new();
-    let mut committed_inst_vals: HashSet<Value> = HashSet::new();
-    let mut committed_tri_vals: HashSet<Value> = HashSet::new();
+    let mut acc_by_phi: HashMap<Value, usize> = HashMap::default();
+    let mut committed_inst_vals: HashSet<Value> = HashSet::default();
+    let mut committed_tri_vals: HashSet<Value> = HashSet::default();
 
     // Map EVERY back-edge value (from any predecessor of `header` inside `loop_blocks`) -> `header_phi`.
     let back_edge_indices: Vec<usize> = p.blocks[header]
@@ -4442,7 +4443,7 @@ fn classify_live_outs(
     if back_edge_indices.is_empty() {
         return Err("no back-edge pred in header preds".to_owned());
     }
-    let mut back_to_header_phi: HashMap<Value, Value> = HashMap::new();
+    let mut back_to_header_phi: HashMap<Value, Value> = HashMap::default();
     for phi in &p.blocks[header].phis {
         for &bi in &back_edge_indices {
             back_to_header_phi.insert(phi.args[bi], phi.value);
@@ -4489,7 +4490,7 @@ fn classify_live_outs(
         .as_ref()
         .map(|cb| callback_sites(p, cb).into_iter().collect())
         .unwrap_or_default();
-    let mut iter_counter_phis: HashSet<Value> = HashSet::new();
+    let mut iter_counter_phis: HashSet<Value> = HashSet::default();
     for phi in &p.blocks[header].phis {
         if back_edge_indices
             .iter()
@@ -4739,7 +4740,7 @@ fn is_pure_bvh_internal_scratch(
     loop_blocks: &HashSet<usize>,
     hit_and_cb_blocks: &HashSet<usize>,
 ) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut work = vec![start];
     let mut saw_bvh_internal_def = false;
     while let Some(v) = work.pop() {
@@ -4835,10 +4836,10 @@ fn find_callback_accumulator_next(
     let cb_sites: HashSet<Site> = callback_sites(ir.p, cb).into_iter().collect();
     let cb_blocks: HashSet<usize> = match &cb.kind {
         CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-        CallbackKind::Inline { block, .. } => HashSet::from([*block]),
+        CallbackKind::Inline { block, .. } => HashSet::from_iter([*block]),
     };
 
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut work = vec![out_v];
     let mut found = None;
     while let Some(v) = work.pop() {
@@ -4895,7 +4896,7 @@ fn is_only_implicit_or_disjoint_outside(
 ) -> bool {
     // 1. Collect all SSA values reachable from `start` via PHIs outside
     //    `loop_blocks ∪ other_skipped`.
-    let mut tainted = HashSet::new();
+    let mut tainted = HashSet::default();
     let mut tainted_phis: Vec<(usize, usize, Value)> = Vec::new();
     let mut work = vec![start];
     tainted.insert(start);
@@ -4945,8 +4946,8 @@ fn is_only_implicit_or_disjoint_outside(
     tainted_phis.sort_by_key(|&(pb, pi, _)| (ir.rpo[pb], pi));
     let header_reach = st.reach[header];
     let mut valid_phi_conds: HashMap<Value, Vec<(crate::structure::Atom, Bool, bool)>> =
-        HashMap::new();
-    let mut has_header_reach: HashMap<Value, bool> = HashMap::new();
+        HashMap::default();
+    let mut has_header_reach: HashMap<Value, bool> = HashMap::default();
     valid_phi_conds.insert(start, Vec::new());
     has_header_reach.insert(start, header_reach != Bool::TRUE);
 
@@ -5027,7 +5028,7 @@ fn is_only_implicit_or_disjoint_outside(
         let phi_conds = valid_phi_conds.get(&v).map(Vec::as_slice).unwrap_or(&[]);
         if !phi_conds.is_empty() {
             let mut fixed: HashMap<crate::structure::Atom, bool> =
-                HashMap::with_capacity(phi_conds.len());
+                HashMap::with_capacity_and_hasher(phi_conds.len(), Default::default());
             let mut contradiction = false;
             for &(atom, _, expected) in phi_conds {
                 if let Some(&prev) = fixed.get(&atom)
@@ -5086,8 +5087,8 @@ fn find_attr_loads(
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
     let mut blas_base_loads: Vec<(Site, Value)> = Vec::new();
-    let mut blas_base_vals: HashSet<Value> = HashSet::new();
-    let mut handled_loads: HashSet<Site> = HashSet::new();
+    let mut blas_base_vals: HashSet<Value> = HashSet::default();
+    let mut handled_loads: HashSet<Site> = HashSet::default();
 
     for &site in sites {
         let inst = ir.inst(site);
@@ -5260,12 +5261,12 @@ fn find_merged_attr_loads(
     let st = parts.st;
 
     // Build reverse maps from per-query committed sentinel values & TLAS shifted-base values.
-    let mut inst_owner: HashMap<Value, usize> = HashMap::new();
-    let mut inst_ambig: HashSet<Value> = HashSet::new();
-    let mut tri_owner: HashMap<Value, usize> = HashMap::new();
-    let mut tri_ambig: HashSet<Value> = HashSet::new();
-    let mut tlas_shr8_owner: HashMap<Value, Vec<usize>> = HashMap::new();
-    let mut tlas_lo_owner: HashMap<Value, Vec<usize>> = HashMap::new();
+    let mut inst_owner: HashMap<Value, usize> = HashMap::default();
+    let mut inst_ambig: HashSet<Value> = HashSet::default();
+    let mut tri_owner: HashMap<Value, usize> = HashMap::default();
+    let mut tri_ambig: HashSet<Value> = HashSet::default();
+    let mut tlas_shr8_owner: HashMap<Value, Vec<usize>> = HashMap::default();
+    let mut tlas_lo_owner: HashMap<Value, Vec<usize>> = HashMap::default();
 
     for (qidx, meta) in surviving.iter().enumerate() {
         for &v in &meta.committed_inst_vals {
@@ -5318,7 +5319,7 @@ fn find_merged_attr_loads(
                                 merge_block: usize,
                                 max_rpo: usize|
      -> Resolved {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![start];
         let mut found: Option<usize> = None;
         let mut saw_zero = false;
@@ -5419,8 +5420,8 @@ fn find_merged_attr_loads(
                             merge_block: usize,
                             max_rpo: usize|
      -> HashSet<usize> {
-        let mut out = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut out = HashSet::default();
+        let mut seen = HashSet::default();
         let mut work = vec![start];
         while let Some(v) = work.pop() {
             if !seen.insert(v) || seen.len() > 24 {
@@ -5532,7 +5533,7 @@ fn find_merged_attr_loads(
             let query_set: HashSet<usize> = queries.iter().copied().collect();
 
             // 2. Find matching `hit_tri` PHIs in `b` agreeing with `pred_query`.
-            let mut tri_roots: HashSet<Value> = HashSet::new();
+            let mut tri_roots: HashSet<Value> = HashSet::default();
             for phi in &blk.phis {
                 if !matches!(phi.reg, Reg::V(_)) {
                     continue;
@@ -5568,8 +5569,8 @@ fn find_merged_attr_loads(
                 if !matches!(phi.reg, Reg::V(_)) {
                     continue;
                 }
-                let mut shr_matched = HashSet::new();
-                let mut lo_matched = HashSet::new();
+                let mut shr_matched = HashSet::default();
+                let mut lo_matched = HashSet::default();
                 for ((&pr, &arg), &expected) in
                     blk.preds.iter().zip(&phi.args).zip(&pred_query)
                 {
@@ -5701,7 +5702,7 @@ fn find_merged_attr_loads(
                 kind: TlasKind::Table((0, 0)),
                 load_site: (b, 0),
                 tlas_lo_vals: merged_tlas_lo_vals,
-                tlas_shr8_lo_vals: HashSet::new(),
+                tlas_shr8_lo_vals: HashSet::default(),
             };
             let mut merged_attrs = Vec::new();
             let mut merged_dead = Vec::new();
@@ -5815,7 +5816,7 @@ fn in_set_guarded(
     load_cond: &[(Bool, bool)],
     meets: &mut crate::structure::Meets,
 ) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(cur) = work.pop() {
         if !seen.insert(cur) || seen.len() > 24 {
@@ -5865,7 +5866,7 @@ fn classify_tri_vertex_loads(
 
     for (idx, &site) in loads.iter().enumerate() {
         let Some(w0) = primary_write(ir.inst(site)) else { continue };
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![w0];
         while let Some(v) = work.pop() {
             if !seen.insert(v) || seen.len() > 32 {
@@ -5917,7 +5918,7 @@ fn classify_tri_vertex_loads(
     // Distinguish `v1` from `v2`: normalized `e1.x = (v1 - v0).x` feeds `src[0]` of
     // `v_mad_f32(..., neg: 4)` (`e1.x * e2.y - e1.y * e2.x`), whereas `e2.x` feeds `src[1]`.
     let feeds_mad_src0 = |idx: usize| -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = sub_dsts[idx].clone();
         while let Some(v) = work.pop() {
             if !seen.insert(v) || seen.len() > 24 {
@@ -6015,7 +6016,7 @@ fn match_node_byte_offset(
     load_cond: &[(Bool, bool)],
     meets: &mut crate::structure::Meets,
 ) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
         if !seen.insert(v) || seen.len() > 24 {
@@ -6047,7 +6048,7 @@ fn match_node_byte_offset(
                 if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(6) =>
             {
                 if let Some(src_lo0) = read_op_word(inst, &val.src[1], 0) {
-                    let mut shr_seen = HashSet::new();
+                    let mut shr_seen = HashSet::default();
                     let mut shr_work = vec![src_lo0];
                     while let Some(src_lo) = shr_work.pop() {
                         if !shr_seen.insert(src_lo) || shr_seen.len() > 16 {
@@ -6172,7 +6173,7 @@ fn match_tlas_base_with_off(
     load_cond: &[(Bool, bool)],
     meets: &mut crate::structure::Meets,
 ) -> Option<u32> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![(start, 0u32)];
     while let Some((cur, off)) = work.pop() {
         if !seen.insert((cur, off)) || seen.len() > 24 {
@@ -6227,7 +6228,7 @@ fn match_instance_addr(
     meets: &mut crate::structure::Meets,
 ) -> Option<u32> {
     let off0 = inst_off.max(0) as u32;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![(addr_lo, off0)];
     while let Some((cur, off)) = work.pop() {
         if !seen.insert((cur, off)) || seen.len() > 32 {
@@ -6324,7 +6325,7 @@ fn match_blas_tri_addr(
         return None;
     }
     let is_blas_shl8 = |start: Value, meets: &mut crate::structure::Meets| -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![start];
         while let Some(x) = work.pop() {
             if !seen.insert(x) || seen.len() > 16 {
@@ -6386,7 +6387,7 @@ fn match_blas_tri_addr(
             && matches!(&si.fields, Fields::Valu(sv) if sv.src.len() >= 2 && (const_u32(&sv.src[0]) == Some(12) || const_u32(&sv.src[1]) == Some(12)))
     };
 
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![(addr_lo, inst_off.max(0) as u32)];
     while let Some((base_lo, off)) = work.pop() {
         if !seen.insert((base_lo, off)) || seen.len() > 24 {
@@ -6509,7 +6510,7 @@ fn blas_base_has_unhandled_load(
     handled_loads: &HashSet<Site>,
     allowed_blocks: &HashSet<usize>,
 ) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
         if !seen.insert(v) {
@@ -6762,7 +6763,7 @@ fn collect_dead_preloop_bvh32_sites(
     all_lifted_blocks: &HashSet<usize>,
     dead_sites: &mut HashMap<Site, u32>,
 ) {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut work: Vec<Value> = preloop_regs.to_vec();
     while let Some(v) = work.pop() {
         if !visited.insert(v) {
@@ -6805,7 +6806,7 @@ fn collect_dead_preloop_bvh32_sites(
 
 /// Returns true if every explicit transitive use of `start` is inside `loop_blocks`.
 fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
         if !seen.insert(v) {
@@ -7737,8 +7738,8 @@ mod tests {
         let root_v1 = p.blocks[0].insts[0].write(Reg::V(1)).unwrap();
         let copy_v3 = p.blocks[0].insts[2].write(Reg::V(3)).unwrap();
         let overwritten_v1 = p.blocks[0].insts[3].write(Reg::V(1)).unwrap();
-        let roots = HashSet::from([root_v1]);
-        let allowed = HashSet::from([0usize]);
+        let roots = HashSet::from_iter([root_v1]);
+        let allowed = HashSet::from_iter([0usize]);
         let expanded = expand_ptr_vals(&ir, &roots, &allowed);
         assert!(expanded.contains(&root_v1));
         assert!(expanded.contains(&copy_v3), "explicit v_mov_b32 copy must propagate");
@@ -7775,8 +7776,8 @@ mod tests {
         let st = crate::structure::structure(&p).unwrap();
         let ir = IrIndex::build(&p);
         let loop_v1 = p.blocks[1].insts[0].write(Reg::V(1)).unwrap();
-        let loop_blocks = HashSet::from([1usize]);
-        let other_skipped = HashSet::new();
+        let loop_blocks = HashSet::from_iter([1usize]);
+        let other_skipped = HashSet::default();
         assert!(
             is_only_implicit_or_disjoint_outside(&ir, &st, 1, loop_v1, &loop_blocks, &other_skipped),
             "else-branch read of v1 must be proven disjoint from then-branch def via Atom::Phi"

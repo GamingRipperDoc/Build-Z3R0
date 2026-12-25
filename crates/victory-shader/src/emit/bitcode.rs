@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 pub mod census;
 pub mod opt;
@@ -227,7 +227,7 @@ pub(crate) struct Module {
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
     /// See [`Module::keep_apart`]: by instruction.
-    apart: std::collections::HashSet<u32>,
+    apart: crate::hash::HashSet<u32>,
 }
 
 impl Module {
