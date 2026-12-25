@@ -904,8 +904,8 @@ fn budget_of(value: Option<&str>) -> u64 {
 }
 
 /// A BLAS a sampled TLAS named this lately is not let go for the budget: a TLAS
-/// is sampled every [`SAMPLE_EVERY_MS`] and read [`SAMPLE_READ_AFTER_MS`] later,
-/// so what a scene names now was seen well within this.
+/// is sampled every [`SAMPLE_EVERY_MS`] and read when that submission has run, so
+/// what a scene names now was seen well within this.
 const BUDGET_FLOOR_MS: u64 = 1_500;
 
 /// The BLAS to let go for the budget: of `ours` (last seen, bytes, address: the
@@ -925,11 +925,12 @@ fn over_budget(mut ours: Vec<(u64, u64, u64)>, mut live: u64, budget: u64, seen_
 }
 
 /// How often each TLAS (by its address) has its instances' BLAS addresses
-/// copied back from the card, and how old a copy must be before it is read.
+/// copied back from the card; read once the submission that copies them has run.
 /// (2026-11-30 drive: 970 BLAS named again after being let go in 23 min, each
-/// missing from the rays until read and built again: was 250 / 800 ms.)
+/// missing from the rays until read and built again: was 250 ms.)
 const SAMPLE_EVERY_MS: u64 = 150;
-const SAMPLE_READ_AFTER_MS: u64 = 400;
+/// A sample whose list was not submitted for this long is given up.
+const SAMPLE_LOST_MS: u64 = 10_000;
 /// Readback buffers in flight at most (a sample is skipped when all are busy).
 const SAMPLE_SLOTS: usize = 32;
 /// A TLAS not built for this long has its graveyard let go (the title builds
@@ -946,6 +947,19 @@ struct SeenSlot {
     /// Instances copied (0: the slot is free).
     n: u32,
     recorded_ms: u64,
+    /// The submission that copies them ([`crate::host::submissions`]; 0: not submitted yet).
+    sent: Arc<AtomicU64>,
+}
+
+/// What to do with a sample recorded `age` ms ago and sent as submission `sent`, with those
+/// up to `finished` run: read it (true), give it up (false), or wait. (Read by the clock, as
+/// until 2026-12-24, a late one gave the addresses of an older sample, and meshes the title
+/// had let go of were built again from memory that held something else.)
+fn sample_due(age: u64, sent: u64, finished: u64) -> Option<bool> {
+    match sent {
+        0 => (age > SAMPLE_LOST_MS).then_some(false),
+        _ => (sent <= finished).then_some(true),
+    }
 }
 
 /// The liveness sampling's buffers and clocks ([`HwRtManager::harvest`]).
@@ -1634,9 +1648,10 @@ impl HwRtManager {
                     cap,
                     n: 0,
                     recorded_ms: 0,
+                    sent: Arc::default(),
                 };
                 if let Some(i) = free_small {
-                    // Free: read SAMPLE_READ_AFTER_MS after its last copy (a list still running it keeps the old buffer).
+                    // Free: its last copy has run, or its list keeps the old buffer.
                     let old = std::mem::replace(&mut lv.slots[i], slot);
                     retire_resource(old.rb);
                     Some(i)
@@ -1654,25 +1669,35 @@ impl HwRtManager {
         let s = &mut lv.slots[i];
         s.n = n;
         s.recorded_ms = now;
+        s.sent = Arc::default();
+        let sent = s.sent.clone();
+        // (The submission being prepared counts as begun.)
+        list.defer_host(move || sent.store(crate::host::submissions().0, Ordering::Release));
         list.keep(&s.rb);
         Some((seen, Some(s.rb.clone())))
     }
 
-    /// Liveness: reads the sampled TLAS instance addresses old enough to have
-    /// been copied, stamps the BLAS they name, and lets go of those idle for
+    /// Liveness: reads the sampled TLAS instance addresses that have been
+    /// copied, stamps the BLAS they name, and lets go of those idle for
     /// [`idle_ms`] ([`HwRtManager::sweep`]). Returns the kept builds of named
     /// BLAS we had let go, to build again before this TLAS.
     fn harvest(&self, now: u64) -> Vec<OwnedBuild> {
         let mut named: Vec<(u64, u64)> = Vec::new();
         {
             let mut lv = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            for slot in lv.slots.iter_mut() {
-                if slot.n == 0 || now.saturating_sub(slot.recorded_ms) < SAMPLE_READ_AFTER_MS {
-                    continue;
+            let finished = crate::host::submissions().1;
+            for slot in lv.slots.iter_mut().filter(|s| s.n != 0) {
+                let age = now.saturating_sub(slot.recorded_ms);
+                match sample_due(age, slot.sent.load(Ordering::Acquire), finished) {
+                    Some(true) => {}
+                    Some(false) => {
+                        slot.n = 0;
+                        continue;
+                    }
+                    None => continue,
                 }
                 // SAFETY: persistently mapped readback buffer of `cap >= n * 8`
-                // bytes; its copy was recorded SAMPLE_READ_AFTER_MS ago (a copy not yet run
-                // leaves older addresses: only stamps a little late).
+                // bytes, whose copy has run.
                 let vas = unsafe { std::slice::from_raw_parts(slot.ptr, slot.n as usize) };
                 named.extend(vas.iter().map(|&va| (va, slot.recorded_ms)));
                 slot.n = 0;
@@ -3687,6 +3712,15 @@ mod tests {
     }
 
     /// (last seen, bytes, address) of four structures of 100 bytes each.
+    #[test]
+    fn a_sample_is_read_once_its_submission_has_run() {
+        // Recorded long ago, on the card still.
+        assert_eq!(sample_due(500, 8, 7), None);
+        assert_eq!(sample_due(1, 8, 8), Some(true));
+        // Its list not submitted yet, and never.
+        assert_eq!((sample_due(500, 0, 7), sample_due(SAMPLE_LOST_MS + 1, 0, 7)), (None, Some(false)));
+    }
+
     fn four() -> Vec<(u64, u64, u64)> {
         vec![(4000, 100, 0xD), (1000, 100, 0xA), (3000, 100, 0xC), (2000, 100, 0xB)]
     }
