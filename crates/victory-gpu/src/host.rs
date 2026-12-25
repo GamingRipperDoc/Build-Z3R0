@@ -10672,7 +10672,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
     if let Some(soft) = crate::watch::soft() {
-        let _timed = TimedRead { started: std::time::Instant::now(), len };
+        let _timed = reads_timed().then(|| TimedRead { started: std::time::Instant::now(), len });
         let mut done = 0;
         while done < len {
             let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
@@ -10693,16 +10693,26 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
-    let started = std::time::Instant::now();
+    let started = reads_timed().then(std::time::Instant::now);
     crate::watch::materialize(src as usize, len);
-    READ_SPLIT[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if let Some(started) = started {
+        READ_SPLIT[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     read_plain(src, dst, len)
 }
 
 /// Reads of title memory for copies, since the start: through the runtime's books
 /// (`VICTORY_SOFT_VIEWS`: us, bytes), and making lazily mapped title memory real first
-/// otherwise (us). Read per frame with `VICTORY_FRAME_TIMES`.
+/// otherwise (us). Counted and read per frame with `VICTORY_FRAME_TIMES`.
 pub(crate) static READ_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether [`READ_SPLIT`] is wanted: a frame fills upload memory 7,000 to 12,000 times,
+/// some 500 bytes each, and two looks at the clock and counters eight threads share are
+/// much of such a read.
+fn reads_timed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_TIMES").is_some_and(|p| !p.is_empty()))
+}
 
 /// Counts a read through the runtime's books when it ends, whichever way it returns.
 struct TimedRead {
