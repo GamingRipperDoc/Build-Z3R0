@@ -3706,14 +3706,34 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.left_on_card() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
+        self.card_writes(list, address, len);
+    }
+
+    /// Whether what shaders write stays on the card (see [`Shadow::gpu_writes`]).
+    pub(crate) fn left_on_card(&self) -> bool {
+        (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.through_bus()) && self.write_combined()
+    }
+
+    /// Whether it is in card memory that the CPU maps, with no side of the CPU's.
+    fn through_bus(&self) -> bool {
+        self.mapped && !self.window
+    }
+
+    /// [`Shadow::gpu_writes`] of what the card alone knows, wherever it is
+    /// written: title memory gets it.
+    ///
+    /// shortcut: not with `VICTORY_WC_BAR=1` (off by default), whose copies have no side to
+    /// compare with: there a copy out of what shaders wrote is still undone.
+    pub(crate) fn card_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         self.written.store(true, Ordering::Relaxed);
+        if self.place.is_some() || self.through_bus() && self.write_combined() {
+            return;
+        }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }

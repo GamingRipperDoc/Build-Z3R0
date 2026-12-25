@@ -47,8 +47,9 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and copies into one whose
+/// shader writes stay on the card ([`Shadow::left_on_card`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -65,10 +66,13 @@ impl Placed {
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
-        if source && self.from.is_some() {
+        let to = touches(written, self.dst, self.dst + self.len);
+        // (Where shader writes stay on the card this one is told to nobody: title memory has
+        // it from `prepare` or not at all.)
+        if self.from.is_some() && (source || to && self.shadow.left_on_card()) {
             return Waits::Yes;
         }
-        match source || touches(written, self.dst, self.dst + self.len) {
+        match source || to {
             true => Waits::ForReaders,
             false => Waits::No,
         }
@@ -202,10 +206,13 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let own = shaders_own(src, len);
+        // (Of what shaders wrote and title memory never gets, the card's is the only one.)
+        let only = || own.as_ref().filter(|s| s.left_on_card()).and_then(|_| crate::shadow::find(dst as u64, len as u64));
+        let to = crate::shadow::peek(dst as u64, len as u64).or_else(only);
+        let Some(to) = to.filter(|s| !s.in_place()) else {
             return false;
         };
-        let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -247,7 +254,15 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        // Of what shaders wrote, told also where shader writes stay on the card: title memory
+        // takes the source's older bytes, and the next refresh would send those up over the
+        // card's. (Any other copy is of bytes title memory takes itself at submission.)
+        if own.is_some() {
+            STATS[4].fetch_add(u64::from(to.left_on_card()), Ordering::Relaxed);
+            to.card_writes(self, dst as u64, len as u64);
+        } else {
+            to.gpu_writes(self, dst as u64, len as u64);
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,

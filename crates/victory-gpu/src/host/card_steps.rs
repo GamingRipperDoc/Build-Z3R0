@@ -335,6 +335,14 @@ enum Does {
     Run,
 }
 
+/// Whether a copy at its place in one of `runs` is only right once the flights have landed
+/// ([`place::Waits::Yes`]), whatever else the card could do in front of the lists.
+pub(super) fn placed_waits(written: &[(usize, usize)], runs: &[&HostList]) -> bool {
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| matches!(step, Step::Placed(p) if matches!(p.waits(written), place::Waits::Yes)))
+    })
+}
+
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
@@ -900,6 +908,8 @@ impl Host {
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
+        } else if placed_waits(&written, runs) {
+            Err("a copy at its place waits for the flights")
         } else {
             self.take_steps(&written, runs, later)
         };

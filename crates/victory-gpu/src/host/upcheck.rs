@@ -1189,6 +1189,56 @@ mod tests {
         }
     }
 
+    /// Where shader writes stay on the card, a copy out of what a shader wrote
+    /// is still there a submission later, and title memory has it, also where
+    /// nothing on the card had used the destination yet.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_WC_NO_BACK=1 and a process of its own"]
+    fn a_copy_out_of_what_stays_on_the_card_stays() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9500, true, LEN);
+        crate::shadow::title_memory_write_combined(start, LEN);
+        assert!(shadow.left_on_card(), "set VICTORY_WC_NO_BACK=1");
+        let back: &'static mut [u8] = Box::leak(vec![1u8; 1 << 16].into_boxed_slice());
+        crate::shadow::register(0x9600, back.as_ptr() as u64, back.len() as u64);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        const D: usize = 0x10000;
+        const S: usize = 0x20000;
+        title[S..S + 64].fill(1);
+        let list = host.new_list().unwrap();
+        shadow.refresh(&list, start as u64, LEN as u64);
+        shadow.gpu_writes(&list, (start + S) as u64, 64);
+        write(host, &list, &shadow, S, &[7; 64]);
+        assert!(list.place_copy(start + D, start + S, 64));
+        assert!(list.place_copy(back.as_ptr() as usize, start + S, 64), "the card's is the only one");
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        let next = host.new_list().unwrap();
+        read_out(&next, &shadow, D, 64, (&out, 0));
+        next.close();
+        host.execute_own(&next);
+        settle_now(WHY_SYNC);
+        // SAFETY: the mapping; the copy into it has run.
+        let read = unsafe { std::slice::from_raw_parts(out_data, 64) };
+        assert_eq!((read[0], title[D], back[0]), (7, 7, 7));
+        // One of the CPU's own bytes: title memory takes them, nothing is compared for it.
+        const P: usize = 0x30000;
+        let plain: &'static [u8] = Box::leak(vec![9u8; 64].into_boxed_slice());
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(start + P, plain.as_ptr() as usize, 64));
+        assert!(!list.deferred().copies.iter().any(|step| matches!(step, Step::GpuWrite(..))));
+        // Flights that write there land first, also where the card could do the other steps.
+        assert!(card_steps::placed_waits(&[(start + P, start + P + 64)], &[&list]));
+        assert!(!card_steps::placed_waits(&[(start + S, start + S + 64)], &[&list]));
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        assert_eq!(title[P..P + 64], [9; 64]);
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte
