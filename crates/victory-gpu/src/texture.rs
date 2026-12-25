@@ -1561,6 +1561,19 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether it is read once and never looked at again ([`once`]).
+    pub(crate) fn read_once(&self) -> bool {
+        self.once.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The first `len` bytes of the staging buffer.
+    #[cfg(test)]
+    pub(crate) fn staged(&self, len: usize) -> Vec<u8> {
+        assert!(len as u64 <= self.bytes);
+        // SAFETY: the mapped staging buffer, which nothing writes now.
+        unsafe { std::slice::from_raw_parts(self.data, len) }.to_vec()
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {

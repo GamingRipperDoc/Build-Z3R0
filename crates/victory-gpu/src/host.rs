@@ -10169,6 +10169,8 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
+        // Title memory that steps so far write.
+        let mut written: Vec<(usize, usize)> = Vec::new();
         self.touches.clear();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
@@ -10181,10 +10183,19 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        // One that is read a single time is left to its own
+                        // step behind a step that writes its memory: read
+                        // here it kept the bytes of before (any other is
+                        // looked at again there).
+                        let (at, len) = staging.memory();
+                        let early = staging.read_once() && written.iter().any(|w| w.0 < at + len && at < w.1);
+                        if !early && self.texture_due(staging) {
                             due.push(staging.clone());
                         }
                     }
+                    Step::Copy(dst, _, len) => written.push((*dst, *dst + *len)),
+                    Step::Placed(p) => written.push((p.dst, p.dst + p.len)),
+                    Step::Run(_) => written.push((0, usize::MAX)),
                     _ => {}
                 }
             }
@@ -13749,6 +13760,49 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    /// A texture picked by index, read a single time, behind a copy into its
+    /// memory in the same submission: what is uploaded is what the copy put
+    /// there, with everything brought up to date in front of the steps too.
+    #[test]
+    fn a_texture_read_once_waits_for_the_copy_in_front_of_it() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = super::host() else { return };
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 7 + i / 251) as u8)) };
+        let new: Vec<u8> = (0..whole).map(|i| (i * 13 + i / 509) as u8).collect();
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let list = host.new_list().unwrap();
+        list.close();
+        list.reset();
+        list.defer_copy(at, new.as_ptr(), whole);
+        crate::texture::PICKING.set(Some(whole as u64));
+        crate::texture::upload_from(&list, texture, 0);
+        crate::texture::PICKING.set(None);
+        list.close();
+        let staging = list.deferred().copies.iter().find_map(|step| match step {
+            super::Step::Texture(staging) => Some(staging.clone()),
+            _ => None,
+        });
+        let Some(staging) = staging.filter(|s| s.read_once()) else { return };
+        let mut batch = Batch::default();
+        batch.refresh_front(&[&list], &[]);
+        list.run_deferred(&mut batch, &[], |_| false);
+        batch.flush();
+        // Level 0 as the layout says, 64 rows of blocks.
+        let layout = crate::resource::texture_memory(texture)
+            .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
+            .unwrap();
+        let mut expected = vec![0u8; 1024 * 64];
+        layout.detile(&new, 0, 0, &mut expected, 1024, 1024 * 64).unwrap();
+        assert!(staging.staged(expected.len()) == expected, "the bytes of before the copy");
     }
 
     /// The hashing a submission does for textures in physical-page memory,
