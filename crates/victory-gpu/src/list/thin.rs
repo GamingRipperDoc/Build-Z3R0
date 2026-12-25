@@ -335,7 +335,8 @@ impl Recording {
         }
     }
 
-    /// The list of ours it went to (null: it was never begun).
+    /// The list of ours it went to (null: it was never begun, or records
+    /// nothing).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
     }
@@ -359,13 +360,14 @@ impl Recording {
                 if since != 0 {
                     HELD_BACK[1].fetch_add(crate::host::now_us().saturating_sub(since), Relaxed);
                 }
-                if inner.back == 0 {
+                if inner.back == 0 && !empty(&chunk) {
                     inner.back = back_list(self.kind) as usize;
                 }
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) =
+                if back.is_null() { (0, true) } else { translate(back, &chunk, || self.abandoned.load(Acquire)) };
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -400,6 +402,9 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // Never sent: its host list serves another.
+            let (host, order) = super::detach(&[inner.back as This]);
+            super::recycle(host, &order);
             held(&BACKS).push(inner.back);
         }
     }
@@ -413,6 +418,13 @@ fn give_back(streams: Vec<Vec<u64>>) {
             words.push(s);
         }
     }
+}
+
+/// Whether a recording's first stream is all of it and records nothing: a
+/// list closed as it was made or reset. It needs no list of ours (the title
+/// makes some 600 lists at its start and closes them so).
+fn empty(stream: &[u64]) -> bool {
+    matches!(*stream, [reset, _, close] if reset == RESET | 1 << 16 && close == CLOSE)
 }
 
 /// A list of ours, closed.
@@ -1105,6 +1117,25 @@ mod tests {
         }
         assert_eq!(mine, 1);
         assert!(held(&r.inner).scheduled);
+    }
+
+    /// A list closed as it was reset is done without a list of ours.
+    #[test]
+    fn a_recording_of_nothing_takes_no_list() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        f.put(CLOSE, &[]);
+        assert!(empty(&f.words));
+        let r = Arc::new(Recording::new(0));
+        // (Whatever the slots say.)
+        r.wanted.store(true, Release);
+        held(&r.inner).chunks.push_back(std::mem::take(&mut f.words));
+        r.run();
+        assert!(r.done() && r.back().is_null());
+        f.begin(0, std::ptr::null());
+        f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        f.put(CLOSE, &[]);
+        assert!(!empty(&f.words));
     }
 
     /// Arguments come out of a stream as they went in.

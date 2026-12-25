@@ -752,8 +752,8 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
-/// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
-/// given to the title's lists), under the line's lock and not in [`BUSY`].
+/// Microseconds of [`Lane::unfold`] (the lists detached), under the line's
+/// lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
 
 /// How many submissions may be in the line when a submit call returns

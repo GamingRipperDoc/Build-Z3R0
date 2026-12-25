@@ -510,8 +510,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// as [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -541,20 +540,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        // (None: submitted again without a reset.)
+        let Some(host) = list.host.take() else {
             continue;
         };
-        // (Submitted again without a reset: it runs closed, empty.)
-        host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -602,8 +594,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it): what was taken, and which of them run in what
+/// order. A list has none until its next reset, which takes one that has
+/// run ([`fresh_list`]). It was given one here before: the title keeps some
+/// 650 lists that it submitted and does not record into yet, and each held
+/// an open host list for nothing, a megabyte of the PC's memory with AMD's
+/// driver.
+/// shortcut: a list submitted again without a reset runs nothing.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -616,21 +613,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
-            // (Submitted again without a reset: it runs closed, empty.)
-            host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let mut state =
@@ -829,12 +818,24 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Its submission took its host list ([`detach`]): another one, as
+        // open and empty as the reset leaves one.
+        let taken = list.host.is_none();
+        if taken {
+            list.host = fresh_list();
+            if list.host.is_none() {
+                // (As when none could be made at a submission before: what it records is not drawn.)
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("no host list could be made: a list's commands are left out"));
+            }
+        }
+        with_state(this, |host, state| {
+            if !taken {
+                host.reset();
+            }
+            state.reset(pipeline);
+        });
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -2632,6 +2633,35 @@ mod tests {
         // A 64-bit wait ignores the mask.
         assert!(decide(3, 0x1_0000_0001, 0x1_0000_0001, true, 0x1));
         assert!(!decide(3, 0x1_0000_0001, 1, true, 0x1));
+    }
+
+    /// A submitted list has no host list until its next reset, which takes
+    /// one that is open: what is recorded then runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_submitted_list_has_no_host_list_until_its_reset() {
+        let Some(host) = crate::host::host() else { return };
+        let (null, allocator): (This, This) = (std::ptr::null(), std::ptr::NonNull::<u64>::dangling().as_ptr().cast());
+        let list: This = Box::into_raw(boxed(0, null, false)).cast_const().cast();
+        close(list);
+        let (first, order) = detach(&[list, list]);
+        assert_eq!((first.len(), &order[..]), (1, &[0, 0][..]));
+        assert!(host_list(list).is_none());
+        // Submitted again without a reset: nothing to run.
+        assert!(detach(&[list]).1.is_empty());
+        assert!(detach_parts(&[list]).is_empty());
+        host.execute(&[]);
+        for _ in 0..3 {
+            assert_eq!(reset(list, allocator, null), S_OK);
+            assert!(host_list(list).is_some_and(|h| h.untouched()));
+            close(list);
+            let (taken, order) = detach(&[list]);
+            host.execute(&order.iter().map(|&i| taken[i].host()).collect::<Vec<_>>());
+            recycle(taken, &order);
+        }
+        recycle(first, &[]);
+        // SAFETY: made above; nobody else has it.
+        drop(unsafe { Box::from_raw(list.cast_mut().cast::<List>()) });
     }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
