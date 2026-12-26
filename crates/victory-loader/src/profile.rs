@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{Reader, name_of, other_threads, start_of};
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -76,6 +76,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
     eprintln!("VIctory: the profile begins");
+    let mut reader = Reader::new();
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -92,7 +93,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let (frames, _) = reader.frames_of(t.handle);
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;

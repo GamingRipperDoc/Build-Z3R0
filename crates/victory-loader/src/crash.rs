@@ -671,7 +671,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < low || high.saturating_sub(rsp) < 8 {
             break;
         }
         let mut image = 0;
@@ -679,7 +679,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
