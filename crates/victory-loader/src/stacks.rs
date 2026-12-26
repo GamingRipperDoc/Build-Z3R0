@@ -9,7 +9,7 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -161,9 +161,6 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
-    // holds the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -172,11 +169,30 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
+            // The TEB's NT_TIB holds the stack base at +8 and the limit at
+            // +0x10. (Read only now: `SuspendThread` can return before the
+            // thread stands still.)
+            let (high, limit) = (info.teb.add(1).read(), info.teb.add(2).read());
+            let low = lowest(context.0.Rip, context.0.Rsp as usize, limit);
             unwind_into(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }
     (frames, (info.priority, info.base_priority, info.affinity))
+}
+
+/// From where on a thread's stack can be read, stopped at `rip` with its stack
+/// at `rsp`: from `limit`, or from `rsp` where the function has just taken its
+/// frame and not written to it yet, so that the stack has not grown to it. Such
+/// a frame is under a page (a function that takes more touches it first), and
+/// unwinding it reads only what was written: above the limit.
+/// shortcut: a broken `rsp` that happens to lie there is taken for one too, and
+/// can end the report in a fault.
+fn lowest(rip: u64, rsp: usize, limit: usize) -> usize {
+    let mut image = 0;
+    // SAFETY: looks up the function table entry covering `rip`, if any.
+    let mut known = || !unsafe { RtlLookupFunctionEntry(rip, &mut image, std::ptr::null_mut()) }.is_null();
+    if rsp < limit && limit - rsp < 0x1000 && known() { rsp } else { limit }
 }
 
 pub(crate) fn start_of(thread: HANDLE) -> usize {
@@ -213,6 +229,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_not_written_to_yet_is_part_of_the_stack() {
+        let limit = 0x7000;
+        let code = lowest as *const () as u64;
+        assert_eq!(lowest(code, 0x7100, limit), limit);
+        assert_eq!(lowest(code, 0x6f70, limit), 0x6f70);
+        assert_eq!(lowest(code, 0x6000, limit), limit, "a page or more: not a new frame");
+        assert_eq!(lowest(1, 0x6f70, limit), limit, "no function: its return address would be read there");
+    }
+
+    #[test]
     fn another_threads_stack_unwinds_to_its_start() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
@@ -232,7 +258,8 @@ mod tests {
         };
         assert!(!thread.is_null());
         let (frames, _) = frames_of(thread);
-        // Waiting in the kernel, several frames down from the thread start.
+        // Waiting in the kernel or on its way there, several frames down from
+        // the thread start.
         assert!(frames.len() >= 3, "{frames:?}");
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
