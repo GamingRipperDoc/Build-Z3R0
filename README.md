@@ -867,7 +867,7 @@ unit tests; none of it has been run with the title yet.**
 
 | What | How it is switched | State here |
 |---|---|---|
-| Hang watch: when the title begins no frame for so many seconds, every thread's stack goes to the log, and once more at twice that | `VICTORY_HANG_WATCH_S=<seconds>` | Off |
+| Hang watch: when the title begins no frame for so many seconds, every thread's stack goes to the log, and once more at twice that. A thread that is just loading a library can no longer hang the report, and itself with it | `VICTORY_HANG_WATCH_S=<seconds>` | Off |
 | Shaders note which textures of the view heap they read, so that slot eviction can also let go of textures no shader has read for a minute | `VICTORY_BINDLESS_FEEDBACK=1`, with `VICTORY_SLOT_EVICT=1` | Off. With it on, shaders are translated differently and kept in a cache of their own, and pipelines in a library file of their own, so both are made again |
 | Texture pool: a piece takes the tightest free range that fits, and pieces still resting are not counted as room | `VICTORY_POOL_LOWEST_FIT=1` and `VICTORY_TEXTURE_ROOM_RESTING=1` give the way before | On |
 | Pipelines: a frame number older than the last one seen no longer gives the wait for a pipeline its whole budget back | | On |
@@ -945,6 +945,7 @@ title):
 | Copies between two formats of one texture | A buffer for each of 59 textures, 220 MB | One buffer for all, as large as the largest: 14 MB for a picture of 2560×1440 |
 | Shaders | The 19,000 the title gives at its start (189 MB) and the 4,000 to 5,000 a session translates (137 MB, 268 MB with the title's ray tracing) stayed in memory to the end | What nobody used for 30 seconds goes, once it was read back from disk whole (the title's own from the file `VICTORY_PIPELINE_BOOK=1` keeps, which the launcher sets); a pipeline that needs it reads it again (0.01 ms each here). `VICTORY_SHADERS_IN_MEMORY=1` keeps them |
 | The kinds of views of the title's memory | Every thread kept a table of its own: 32 MB each with the title's ray tracing, and 14 MB more on some | One table for all threads |
+| Notes on what each of the two million places for textures and buffers shows | 40 bytes for each, 78 MB in all, most of it in use from the start | 24 bytes for each, 47 MB in all, and places nobody uses take none of the PC's memory. Looking through all of them takes 7 to 10 ms where it took about 20 |
 
 Less work per draw: finding a draw's textures took three locks that all eight
 threads recording the game's lists share. Each thread now remembers the
