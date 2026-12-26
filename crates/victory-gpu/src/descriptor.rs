@@ -13,6 +13,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 mod shapes;
+#[cfg(windows)]
+pub(crate) mod slots;
 
 use shapes::{Shape, Shapes};
 
@@ -1060,16 +1062,23 @@ pub(crate) fn woken(pins: &[HeapPins]) -> Option<u64> {
     Some(pins.iter().filter(|p| p.idle && !same(p)).count() as u64)
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Gives back dynamic slots: for each range the title heap in front of their
+/// host heap, that host heap's instance (left alone if it is gone), the first
+/// and how many.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32, how: host::Released) {
+pub(crate) fn release_dynamic(slots: &[(usize, u64, u32, u32)], how: host::Released) {
+    if slots.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n, how);
+    for of_heap in slots.chunk_by(|a, b| a.0 == b.0) {
+        let heap = of_heap[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(of_heap, how);
+        }
     }
 }
 

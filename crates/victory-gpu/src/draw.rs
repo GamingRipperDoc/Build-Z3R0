@@ -578,9 +578,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, host heap id, first,
-    /// count; given back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u64, u32, u32)>,
+    /// The dynamic slots the list holds; given back when the list has run, is
+    /// reset or released.
+    dynamic: crate::descriptor::slots::ListSlots,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -598,24 +598,15 @@ pub(crate) struct State {
     /// The longest copy this list made of each table: its address in the
     /// title's heap -> slots, first dynamic slot, the hash of its records.
     fresh_longest: std::collections::HashMap<u64, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// For `crate::host::slot_stats`: the tables found in `fresh_tables`
-    /// since they were last forgotten.
-    tables_had: u64,
-    /// For `crate::host::slot_stats`: the dynamic slots held, where the list
-    /// is (0: not submitted yet, 1: submitted, 2: sent to the card), and
-    /// when it took its first.
-    slots_held: u32,
-    slots_stage: u8,
-    slots_since: Option<std::time::Instant>,
+    /// The tables made, and those found in `fresh_tables`, since the latter
+    /// were last forgotten.
+    counts: crate::host::slot_stats::Lists,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        crate::host::slot_stats::had(std::mem::take(&mut self.tables_had));
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n, crate::descriptor::host::Released::OwnerGone);
-        }
-        self.slots_back();
+        self.counts.tell();
+        self.dynamic.give_back(crate::descriptor::host::Released::OwnerGone);
     }
 }
 
@@ -635,10 +626,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, how);
-        }
-        self.slots_back();
+        self.dynamic.give_back(how);
         self.forget_tables();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -646,32 +634,9 @@ impl State {
         self.tables_gone = true;
     }
 
-    /// For `crate::host::slot_stats`: a list at `stage` took `n` dynamic
-    /// slots (`since`, `held`: its `slots_since` and `slots_held`; by field,
-    /// for callers that hold other fields of the list).
-    fn slots_taken(since: &mut Option<std::time::Instant>, held: &mut u32, stage: u8, n: u32) {
-        since.get_or_insert_with(std::time::Instant::now);
-        *held += n;
-        crate::host::slot_stats::held(stage, i64::from(n));
-    }
-
     /// The list is at `stage` now (1: submitted, 2: sent to the card).
     pub(crate) fn slots_at(&mut self, stage: u8) {
-        if self.slots_held > 0 {
-            crate::host::slot_stats::held(self.slots_stage, -i64::from(self.slots_held));
-            crate::host::slot_stats::held(stage, i64::from(self.slots_held));
-        }
-        self.slots_stage = stage;
-    }
-
-    /// The list gave its dynamic slots back.
-    fn slots_back(&mut self) {
-        let held = std::mem::take(&mut self.slots_held);
-        let since = self.slots_since.take();
-        if held > 0 {
-            crate::host::slot_stats::held(self.slots_stage, -i64::from(held));
-            crate::host::slot_stats::back(held, since.map_or(0, |s| s.elapsed().as_millis() as u64));
-        }
+        self.dynamic.at(stage);
     }
 }
 
@@ -1976,7 +1941,7 @@ impl State {
     fn forget_tables(&mut self) {
         self.fresh_tables.clear();
         self.fresh_longest.clear();
-        crate::host::slot_stats::had(std::mem::take(&mut self.tables_had));
+        self.counts.tell();
     }
 
     /// The list copies over `[at, at + len)` of title memory: tables whose
@@ -2725,12 +2690,10 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
+                let Some(index) = self.dynamic.take(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, 1);
-                crate::host::slot_stats::root_view();
+                self.counts.root_view();
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2798,12 +2761,10 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
+                let Some(index) = self.dynamic.take(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, 1);
-                crate::host::slot_stats::root_view();
+                self.counts.root_view();
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -5350,7 +5311,7 @@ impl State {
                 }
             }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
-                self.tables_had += 1;
+                self.counts.had();
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5418,16 +5379,13 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
+            let Some(first) = self.dynamic.take(std::ptr::from_ref(heap) as usize, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             let mut constants = Few::default();
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
-            Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, n);
             self.count_made(key, first, compute);
             // The title's own slots of this table (`title_first`): what the
             // draw reads of them it brings up to date here, in the dynamic
@@ -5554,17 +5512,13 @@ impl State {
     /// Counts it, and whether the list had another length of that table, or
     /// another list made the same copy this frame.
     fn count_made(&mut self, (table, n, hash): (u64, u32, u64), first: u32, compute: bool) {
-        use crate::host::slot_stats::{self, ELSEWHERE, LONGER, SHORTER};
-        slot_stats::made(n, compute);
+        use crate::host::slot_stats::{ELSEWHERE, SHORTER};
+        self.counts.made(n, compute);
         match self.fresh_longest.get(&table).copied() {
-            Some((longest, _, hashed)) if longest > n => {
-                // (Only if the longer copy's records are the title's still.)
-                if records_hash(table, longest) == hashed {
-                    slot_stats::cache(LONGER, n);
-                }
-            }
+            // (Its records are the title's no more: it would have served.)
+            Some((longest, _, _)) if longest > n => {}
             Some((shorter, _, _)) => {
-                slot_stats::cache(SHORTER, shorter);
+                self.counts.cache(SHORTER, shorter);
                 self.fresh_longest.insert(table, (n, first, hash));
             }
             None => {
@@ -5578,7 +5532,7 @@ impl State {
         let mixed = (hash ^ table.rotate_left(29) ^ u64::from(n).rotate_left(51)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let tag = mixed & !0xff | crate::frame::current() & 0xff;
         if SEEN[(mixed >> 50) as usize].swap(tag, Ordering::Relaxed) == tag {
-            slot_stats::cache(ELSEWHERE, n);
+            self.counts.cache(ELSEWHERE, n);
         }
     }
 
@@ -6904,12 +6858,12 @@ mod tests {
         let table = super::FreshTable { first: 7, epoch: 0, ready: Vec::new(), told: [0; 3], constants };
         state.fresh_tables.insert((0x1000, 4, 1), table);
         state.fresh_longest.insert(0x1000, (4, 7, 1));
-        state.dynamic.push((usize::MAX, u64::MAX, 7, 4));
+        state.dynamic.hold_some();
         state.replay(&list);
         assert_eq!((state.fresh_tables.len(), state.fresh_longest.len()), (1, 1));
         state.cut(&list);
         assert_eq!((state.fresh_tables.len(), state.fresh_longest.len()), (0, 0));
-        assert_eq!(state.dynamic.len(), 1);
+        assert!(!state.dynamic.is_empty());
         list.close();
     }
 

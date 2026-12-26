@@ -2561,7 +2561,44 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken, marks) = &mut *guard;
+        let found = self.dynamic_in(&mut guard, n);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        if found.is_none() {
+            DYNAMIC_LOW[0].fetch_min(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+            self.note_room();
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+        }
+        found
+    }
+
+    /// [`HostHeap::dynamic`] for more slots than are needed yet: only while
+    /// at least half of them are free.
+    pub(super) fn dynamic_if_roomy(&self, n: u32) -> Option<u32> {
+        let roomy = || self.free.load(std::sync::atomic::Ordering::Relaxed) >= (self.dynamic / 2).max(n);
+        if self.sampler || !roomy() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        // (Others may have taken theirs since.)
+        let found = if roomy() { self.dynamic_in(&mut guard, n) } else { None };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::DynamicAsked, u64::from(found.is_some()));
+            add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+        }
+        found
+    }
+
+    fn dynamic_in(&self, guard: &mut (u32, Vec<bool>, Vec<u8>), n: u32) -> Option<u32> {
+        let (next, taken, marks) = guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
@@ -2590,21 +2627,8 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            DYNAMIC_LOW[0].fetch_min(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
-            DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
-            self.note_room();
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
             return None;
         };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         // A new owner: not dead until it is gone (replayable stays).
         marks[first..first + n].iter_mut().for_each(|m| *m &= !DEAD);
@@ -3970,19 +3994,35 @@ impl HostHeap {
         self.dynamic
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap; `how` marks them
-    /// ([`DEAD`], [`REPLAYABLE`]).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
+    /// [`HostHeap::release_all`] of one range.
+    #[cfg(test)]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32, how: Released) {
-        if id != self.id {
-            return;
+        self.release_all(&[(0, id, first, n)], how);
+    }
+
+    /// Gives back dynamic slots, as (the title's heap,) this host heap's
+    /// [`id`] (others are left out), the first (an index [`dynamic`] returned)
+    /// and how many; `how` marks them ([`DEAD`], [`REPLAYABLE`]). The lock is
+    /// taken once for 64 ranges, not for each: a frame gives back some 10,000,
+    /// while other threads take theirs under it.
+    ///
+    /// [`id`]: HostHeap::id
+    /// [`dynamic`]: HostHeap::dynamic
+    pub(crate) fn release_all(&self, slots: &[(usize, u64, u32, u32)], how: Released) {
+        for slots in slots.chunks(64) {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(_, id, first, n) in slots {
+                if id == self.id {
+                    self.release_in(&mut guard, first, n, how);
+                }
+            }
         }
+    }
+
+    fn release_in(&self, guard: &mut (u32, Vec<bool>, Vec<u8>), first: u32, n: u32, how: Released) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         self.released.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -8015,6 +8055,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Many ranges go back at once, each as if alone; another heap's are left out.
+    #[test]
+    fn many_ranges_go_back_at_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(heap), Some(other)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            return;
+        };
+        let free = heap.free.load(Relaxed);
+        let taken: Vec<_> = (0..150u32).map(|i| (0, heap.id(), heap.dynamic(i % 3 + 1).unwrap(), i % 3 + 1)).collect();
+        let kept = heap.dynamic(2).unwrap();
+        let mut back = taken.clone();
+        back.insert(70, (0, other.id(), kept, 2));
+        heap.release_all(&back, Released::OwnerGone);
+        assert_eq!(heap.free.load(Relaxed), free - 2);
+        assert_eq!(heap.released.load(Relaxed), 150);
+        let guard = heap.next.lock().unwrap();
+        let at = (kept - heap.count) as usize;
+        assert!((0..302).all(|i| guard.1[i] == (at..at + 2).contains(&i)));
+        assert!((0..302).all(|i| guard.2[i] == if (at..at + 2).contains(&i) { 0 } else { DEAD }));
     }
 
     /// A release by an owner that is gone marks its slots dead, only its own, and taking

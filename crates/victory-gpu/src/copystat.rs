@@ -47,7 +47,7 @@ pub(crate) enum C {
     RecordNs,
     /// Waiting for host pipelines being made (`pipeline::make`).
     PipelineWaitUs,
-    /// Dynamic descriptor slots: tables asked for, refused (no free run),
+    /// Dynamic descriptor slots: rooms and tables asked for, refused (no free run),
     /// and the nanoseconds of the searches.
     DynamicAsked,
     DynamicRefused,
@@ -1276,7 +1276,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
-         threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
+         threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} times taken (rooms of 256 and big tables), {:.0} \
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \

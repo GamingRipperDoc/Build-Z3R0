@@ -762,7 +762,7 @@ other numbers are not ours.
 | Texture copies let go under video-memory pressure | `VICTORY_SLOT_EVICT=1` | Off here: it lets go at 85 % of the card's budget, and this tree's own sweep keeps to about 95 %, so the two have to be measured together first |
 | Compute and mesh programs: every access to their shared memory bounds-checked, its first set-up always on thread 0 | `VICTORY_LDS_BOUNDS`, `VICTORY_LDS_FIRST_INIT` (`=0` turns each off) | On. These change translated shaders |
 | Ray tracing with the title's builder: its low memory reserved at the start | `VICTORY_LOW_EARLY_MB` | On with the builder |
-| Processor time of a frame: descriptor slots without a lock where nothing changes, pooled scratch buffers, retired resources in batches, write faults that ask about one page | `VICTORY_UAV_POOL`, `VICTORY_READBACK_POOL`, `VICTORY_RETIRE_BATCH`, `VICTORY_PAGE_ASK` (`=0` turns each off) | On |
+| Processor time of a frame: descriptor slots without a lock where nothing changes and taken 256 at a time for a command list's tables, pooled scratch buffers, retired resources in batches, write faults that ask about one page | `VICTORY_UAV_POOL`, `VICTORY_READBACK_POOL`, `VICTORY_RETIRE_BATCH`, `VICTORY_PAGE_ASK` (`=0` turns each off) | On |
 | The next submission prepared while the last is sent | `VICTORY_SUBMIT_SPLIT=1`, `VICTORY_OFF_LINE=1` | Off |
 | Guarded textures hashed every n-th frame | `VICTORY_TEXTURE_HASH_EVERY` (8; that tree's launcher sets 64) | 8 as before |
 | Threads on the processor die the title does not use (Ryzen 9 with two dies) | `VICTORY_OTHER_LLC=1`, `VICTORY_THIN_THREADS=6` | Off |
@@ -927,9 +927,12 @@ was free:
   [Unified memory](#unified-memory-what-a-pc-can-do-of-it).
 - **The title's own memory** is most of the rest. About 0.5 GB is not
   accounted for. Of the 1 to 1.5 GB of the card's nobody could name at the
-  title's menu, most was the driver's rounding of small buffers (below).
+  title's menu, some 0.8 GB should be the driver's rounding of small buffers
+  (below): that is what the 4,096 made ahead cost in a test of their own.
 
-What was kept or made for nothing, and is not any more:
+What was kept or made for nothing, and is not any more ("before" is from logs
+of sessions; "now" is checked in tests on the RX 9070 XT, and not yet measured in the
+title):
 
 | What | Before | Now |
 |---|---|---|
@@ -938,9 +941,9 @@ What was kept or made for nothing, and is not any more:
 | Memory for what goes up to the card | Up to 768 MB kept from the busiest moment on, in blocks of 8 MB or more | Goes by the same rule, in blocks from 1 MB |
 | Staging blocks for textures | 320 to 512 MB of empty ones kept beside some 60 MB in use | Eight at most stay, as before, and all but one go when nobody asked for them in ten seconds (the last one too while Windows is nearly out of memory to give) |
 | Copies of title memory made for a read across a 4 MB line | A second copy of both sides, 250 to 500 MB in a world | A draw's vertices, indices and arguments take only what lies around the line (256 KB to 2 MB on each side; what reaches further takes both sides whole), as long as the two sides have no whole copy. `VICTORY_WINDOW_LINES=0` gives the old behaviour |
-| Small buffers on the card | The driver takes 256 KB for each, on the card and of the PC's memory, however small it is. The 4,096 of 64 KB made ahead took 1 GB of both | Those of up to 192 KB lie in shared pieces of 256 KB: the 4,096 take 256 MB, and are made in a quarter of the time (0.4 s for 1.7). `VICTORY_SMALL_HEAPS=0` gives the old behaviour |
-| Copies between two formats of one texture | A buffer for each of 59 textures, 220 MB | One buffer for all, as large as the largest: 14 MB |
-| Shaders | The 19,000 the title gives at its start (189 MB) and the 4,000 to 5,000 a session translates (137 MB, 268 MB with the title's ray tracing) stayed in memory to the end | What nobody used for 30 seconds goes, once it was read back from disk whole; a pipeline that needs it reads it again (0.01 ms each here). `VICTORY_SHADERS_IN_MEMORY=1` keeps them |
+| Small buffers on the card | The RX 9070 XT's driver takes 256 KB for each, on the card and of the PC's memory, however small it is. The 4,096 of 64 KB made ahead took 1 GB of both | Those of up to 192 KB lie in shared pieces of 256 KB: the 4,096 take 256 MB, and are made in a quarter of the time (0.4 s for 1.7). `VICTORY_SMALL_HEAPS=0` gives the old behaviour |
+| Copies between two formats of one texture | A buffer for each of 59 textures, 220 MB | One buffer for all, as large as the largest: 14 MB for a picture of 2560×1440 |
+| Shaders | The 19,000 the title gives at its start (189 MB) and the 4,000 to 5,000 a session translates (137 MB, 268 MB with the title's ray tracing) stayed in memory to the end | What nobody used for 30 seconds goes, once it was read back from disk whole (the title's own from the file `VICTORY_PIPELINE_BOOK=1` keeps, which the launcher sets); a pipeline that needs it reads it again (0.01 ms each here). `VICTORY_SHADERS_IN_MEMORY=1` keeps them |
 | The kinds of views of the title's memory | Every thread kept a table of its own: 32 MB each with the title's ray tracing, and 14 MB more on some | One table for all threads |
 
 Less work per draw: finding a draw's textures took three locks that all eight

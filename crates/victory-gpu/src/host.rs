@@ -4179,11 +4179,9 @@ pub(crate) mod slot_stats {
     /// bound as one-slot tables.
     static KINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     /// Tables the list had already; then, each as tables and slots: made
-    /// though the list had a longer copy of the same table with the same
-    /// records; made longer than a copy the list had (the shorter one's
-    /// slots); made though another list, or this one before a cut, made the
-    /// same this frame.
-    static CACHE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// longer than a copy the list had (the shorter one's slots); made though
+    /// another list, or this one before a cut, made the same this frame.
+    static CACHE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     /// Given back: slots, lists, slots times the milliseconds held, the
     /// longest held in milliseconds.
     static BACK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -4196,9 +4194,8 @@ pub(crate) mod slot_stats {
     static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
     const HAD: usize = 0;
-    pub(crate) const LONGER: usize = 1;
-    pub(crate) const SHORTER: usize = 3;
-    pub(crate) const ELSEWHERE: usize = 5;
+    pub(crate) const SHORTER: usize = 1;
+    pub(crate) const ELSEWHERE: usize = 3;
 
     fn class(n: u32) -> usize {
         match n {
@@ -4212,31 +4209,51 @@ pub(crate) mod slot_stats {
         }
     }
 
-    /// A table of `n` slots was made afresh, for a dispatch or a draw.
-    pub(crate) fn made(n: u32, compute: bool) {
-        let class = &MADE[class(n)];
-        class[0].fetch_add(1, Relaxed);
-        class[1].fetch_add(u64::from(n), Relaxed);
-        KINDS[usize::from(compute)].fetch_add(u64::from(n), Relaxed);
+    /// What one list adds to [`MADE`], [`KINDS`] and [`CACHE`], told once a
+    /// list ([`Lists::tell`]): counts for all threads had the threads that
+    /// record wait for each other at each of some 10,000 tables a frame.
+    #[derive(Default)]
+    pub(crate) struct Lists {
+        made: [[u64; 2]; CLASSES],
+        kinds: [u64; 3],
+        cache: [u64; 5],
     }
 
-    /// A root view took a slot.
-    pub(crate) fn root_view() {
-        KINDS[2].fetch_add(1, Relaxed);
-    }
-
-    /// `n` tables a list had already (told once a list: most draws find
-    /// theirs so, and a count for all threads had them wait for each other).
-    pub(crate) fn had(n: u64) {
-        if n > 0 {
-            CACHE[HAD].fetch_add(n, Relaxed);
+    impl Lists {
+        /// A table of `n` slots was made afresh, for a dispatch or a draw.
+        pub(crate) fn made(&mut self, n: u32, compute: bool) {
+            let class = &mut self.made[class(n)];
+            class[0] += 1;
+            class[1] += u64::from(n);
+            self.kinds[usize::from(compute)] += u64::from(n);
         }
-    }
 
-    /// One of [`LONGER`], [`SHORTER`], [`ELSEWHERE`], of `n` slots.
-    pub(crate) fn cache(what: usize, n: u32) {
-        CACHE[what].fetch_add(1, Relaxed);
-        CACHE[what + 1].fetch_add(u64::from(n), Relaxed);
+        /// A root view took a slot.
+        pub(crate) fn root_view(&mut self) {
+            self.kinds[2] += 1;
+        }
+
+        /// A table the list had already.
+        pub(crate) fn had(&mut self) {
+            self.cache[HAD] += 1;
+        }
+
+        /// One of [`SHORTER`], [`ELSEWHERE`], of `n` slots.
+        pub(crate) fn cache(&mut self, what: usize, n: u32) {
+            self.cache[what] += 1;
+            self.cache[what + 1] += u64::from(n);
+        }
+
+        /// Adds them to all lists' counts, and begins again.
+        pub(crate) fn tell(&mut self) {
+            let Lists { made, kinds, cache } = std::mem::take(self);
+            let all = MADE.iter().flatten().chain(&KINDS).chain(&CACHE);
+            for (count, n) in all.zip(made.into_iter().flatten().chain(kinds).chain(cache)) {
+                if n != 0 {
+                    count.fetch_add(n, Relaxed);
+                }
+            }
+        }
     }
 
     /// `by` slots more or fewer are held by lists at `stage` (0: not
@@ -4280,9 +4297,9 @@ pub(crate) mod slot_stats {
         tracing::info!(
             "dynamic descriptor slots taken per frame: {:.0} in {:.0} tables ({:.0} for draws, {:.0} for dispatches) and {:.0} \
              for root views; tables/slots by size 1, 2-8, 9-16, 17-32, 33-64, 65-128, 129 and more: {}; the list had the \
-             table already {:.0} times; made though the list had a longer copy with the same records {:.0} ({:.0} slots); \
+             table already {:.0} times; \
              made longer than a copy the list had {:.0} ({:.0} slots of the shorter); made though another list, or this one before a cut, made the \
-             same this frame {:.0} ({:.0} slots); given back {:.0} by {:.0} lists, held {:.0} ms on average and {} ms at \
+             same this frame {:.0} ({:.0} slots); given back, in the rooms of 256 lists take, {:.0} by {:.0} lists, held {:.0} ms on average and {} ms at \
              most; the most held at once by lists not taken for sending yet {}, being prepared {}, sent to the card {}; \
              held when a draw found none (the average of {} such moments): {}, {}, {}",
             per(kinds[0] + kinds[1] + kinds[2]),
@@ -4292,8 +4309,6 @@ pub(crate) mod slot_stats {
             per(kinds[2]),
             sizes.join(", "),
             per(cache[HAD]),
-            per(cache[LONGER]),
-            per(cache[LONGER + 1]),
             per(cache[SHORTER]),
             per(cache[SHORTER + 1]),
             per(cache[ELSEWHERE]),
@@ -4310,6 +4325,27 @@ pub(crate) mod slot_stats {
             at_refusal(2),
             at_refusal(3),
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// (Other tests' lists count too: at least these.)
+        #[test]
+        fn a_lists_counts_are_told_once() {
+            let mut list = Lists::default();
+            list.made(3, true);
+            list.made(200, false);
+            list.had();
+            list.cache(ELSEWHERE, 9);
+            assert_eq!((list.made[1], list.made[6], list.kinds), ([1, 3], [1, 200], [200, 3, 0]));
+            assert_eq!(list.cache, [1, 0, 0, 1, 9]);
+            let before = CACHE[ELSEWHERE + 1].load(Relaxed);
+            list.tell();
+            assert!(CACHE[ELSEWHERE + 1].load(Relaxed) >= before + 9);
+            assert_eq!((list.made, list.kinds, list.cache), Default::default());
+        }
     }
 }
 
@@ -10094,6 +10130,26 @@ impl Batch {
         PREPARING[1].fetch_add(copied, Ordering::Relaxed);
     }
 
+    /// Brings `spans` up to date, but for those known to copy nothing if
+    /// `check`; counted once for all of them.
+    fn update_all(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], check: bool) {
+        let (mut us, mut bytes, mut unchanged) = (0, 0, 0);
+        for (shadow, from, to) in spans {
+            if check && shadow.nothing_new(*from, *to - *from) {
+                unchanged += 1;
+                continue;
+            }
+            let (took, copied) = Self::timed_update(shadow, *from, *to);
+            us += took;
+            bytes += copied;
+        }
+        for (count, n) in [(&PREPARING[0], us), (&PREPARING[1], bytes), (&FLUSHES[2], unchanged)] {
+            if n != 0 {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -10187,18 +10243,16 @@ impl Batch {
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // Short stretches of the copies are claimed and counted together, as
+        // at a flush.
+        let grain = if spans.len() < 64 { 1 } else { 8 };
+        crate::shadow::wide_each(due.len() + spans.len().div_ceil(grain), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
+            Self::update_all(&spans[i * grain..spans.len().min((i + 1) * grain)], many);
         });
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
@@ -10376,27 +10430,7 @@ impl Batch {
                 // (Sifted already, VICTORY_FLUSH_SIFT: no second look.)
                 let check = refreshes.len() > FEW && !sifted;
                 let grain = if refreshes.len() < 64 { 1 } else { 8 };
-                crate::shadow::wide_ranges(refreshes.len(), grain, move |range| {
-                    let (mut us, mut bytes, mut unchanged) = (0, 0, 0);
-                    for (shadow, from, to) in &refreshes[range] {
-                        if check && shadow.nothing_new(*from, *to - *from) {
-                            unchanged += 1;
-                            continue;
-                        }
-                        let (took, copied) = Self::timed_update(shadow, *from, *to);
-                        us += took;
-                        bytes += copied;
-                    }
-                    if us != 0 {
-                        PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    }
-                    if bytes != 0 {
-                        PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
-                    }
-                    if unchanged != 0 {
-                        FLUSHES[2].fetch_add(unchanged, Ordering::Relaxed);
-                    }
-                });
+                crate::shadow::wide_ranges(refreshes.len(), grain, move |range| Self::update_all(&refreshes[range], check));
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
