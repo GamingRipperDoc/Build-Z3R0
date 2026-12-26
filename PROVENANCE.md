@@ -114,7 +114,7 @@ reading it. All three are off unless their switch is set.
 |---|---|---|
 | A 32-bit GPU wait compares its value under the title's mask | `VICTORY_WAIT_MASK` | [larp](https://github.com/larpcity/larp) (was `gamingwithhomie/larp`), `7f6b7a3` |
 | Detours of title functions that stay callable, and the two sites of the title's ray-tracing structure memory (offsets and a hash of the displaced bytes, never the bytes), observed only | `VICTORY_HW_RT_TITLE_MEMORY=observe` | larp, `larp-loader/src/detour.rs` and its hook table at `459db13` |
-| Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH` | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), `a64e958` |
+| Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH`, until 25 December 2026: all copies go through one buffer since | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), `a64e958` |
 
 What was changed on the way: the detour table holds a hash of the displaced
 bytes, not the bytes (docs/asset-policy.md); each detour call takes its own

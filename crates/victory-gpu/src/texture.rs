@@ -157,135 +157,43 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
-/// The buffer a texture the host writes is copied through into the texture
-/// of a view the title placed in its memory in another format
+/// How a texture the host writes is laid out in the buffer it is copied through
+/// into the texture of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
 /// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
+/// texture's layout first; and the bytes of it all.
 struct Through {
-    buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
-    /// Its bytes, and when [`alias`] last used it (`crate::host::moment`).
     bytes: u64,
-    used: std::sync::atomic::AtomicU64,
-    /// Let go by [`trim_through`]: counted as released when it drops.
-    trimmed: std::sync::atomic::AtomicBool,
 }
 
-impl Drop for Through {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.trimmed.load(Relaxed) {
-            TRIM_COUNTS[2].fetch_add(1, Relaxed);
-            TRIM_COUNTS[3].fetch_add(self.bytes, Relaxed);
-        }
+/// The buffer the copies of [`alias`] go through, at least `bytes` long: one for all
+/// of them. Each writes it and reads it back at once, and leaves nothing in it a later
+/// one needs; the lists run one after the other, each with the barriers of its own
+/// copies. (One for each view took 220 MB: 59 of them, 11 of the picture's size.)
+/// Outgrown, the old one goes with the last list that keeps it.
+fn between(host: &crate::host::Host, bytes: u64) -> Option<ID3D12Resource> {
+    static BUFFER: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+    let mut now = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buffer, holds)) = &*now
+        && *holds >= bytes
+    {
+        return Some(buffer.clone());
     }
-}
-
-/// Copy buffers [`trim_through`] let go and their bytes; of them those
-/// released (dropped, past the submissions running when they were let go).
-static TRIM_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// `VICTORY_TRIM_THROUGH=1` (the port plan's Item 4, after ReVIctory `a64e958`
-/// `trim_through`, see PROVENANCE.md): copy buffers of [`alias`] idle for 10
-/// seconds and 60 frames, held by nothing but the map, are let go once a
-/// second. The next read of the view makes a new one (a list's first read
-/// copies anyway). Off by default.
-fn trim_through_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_THROUGH").is_some_and(|v| v == "1"))
-}
-
-/// Once a second (`crate::host::sweep`), with `VICTORY_TRIM_THROUGH=1`: lets
-/// go of the copy buffers of [`alias`] that are [`trimmable`]. Tested under the
-/// map's lock, which [`alias`] clones an entry under, so no thread is in it with
-/// one taken out; each goes past the submissions running now.
-pub(crate) fn trim_through() {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !trim_through_on() {
-        return;
-    }
-    let gone: Vec<Arc<Through>> = {
-        // Only tried, as the census: `alias` holds the map while it makes a buffer, which can wait
-        // on the card, and this runs in the submission's sweep. Busy: the next second's sweep.
-        let mut map = match THROUGH.try_lock() {
-            Ok(map) => map,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
-        let Some(map) = map.as_mut() else { return };
-        let keys: Vec<usize> = map
-            .iter()
-            .filter(|(_, t)| {
-                let idle = crate::host::long_ago(t.used.load(Relaxed), 10_000, 60);
-                trimmable(Arc::strong_count(t), idle, || crate::host::references(&t.buffer))
-            })
-            .map(|(&k, _)| k)
-            .collect();
-        keys.iter().filter_map(|k| map.remove(k)).collect()
-    };
-    for through in &gone {
-        through.trimmed.store(true, Relaxed);
-        TRIM_COUNTS[0].fetch_add(1, Relaxed);
-        TRIM_COUNTS[1].fetch_add(through.bytes, Relaxed);
-    }
-    crate::host::retire_shared(gone);
-}
-
-/// With `VICTORY_TRIM_THROUGH=1`: copy buffers let go since the start and
-/// their bytes, and of them those released and their bytes.
-pub(crate) fn trim_counts() -> Option<[u64; 4]> {
-    trim_through_on().then(|| TRIM_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
+    let buffer = host.uav_buffer(bytes)?;
+    crate::host::name(&buffer, || "format copies".into());
+    *now = Some((buffer.clone(), bytes));
+    Some(buffer)
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
-// SAFETY: a device-local buffer only lists record copies with.
-unsafe impl Send for Through {}
-// SAFETY: as above.
-unsafe impl Sync for Through {}
-
-/// The copy buffers of [`alias`], by the placed view's texture.
+/// The layouts of [`alias`]'s copies, by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
-
-/// Whether a copy buffer of [`alias`] could go (the port plan's Item 4, not
-/// built yet): the map alone holds it (`strong`: no thread is in [`alias`]
-/// with it), nothing used it for a while (`idle`), and no list keeps its buffer
-/// (`references`: the COM count, asked last and only if the rest hold).
-fn trimmable(strong: usize, idle: bool, references: impl FnOnce() -> u32) -> bool {
-    strong == 1 && idle && references() == 1
-}
-
-/// For the census (`crate::resource::census_status`): the copy buffers of
-/// [`alias`] alive and their bytes, and of them those [`trimmable`] after 10
-/// seconds and 60 frames, and their bytes. `Err`: busy if the map is (only tried, as
-/// [`alias`] holds it while it makes a buffer, which can wait on the card, and the census
-/// runs on the present thread); late if `until` passes first.
-pub(crate) fn through_census(until: std::time::Instant) -> Result<[u64; 4], crate::resource::Missed> {
-    let map = match THROUGH.try_lock() {
-        Ok(map) => map,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return Err(crate::resource::Missed::Busy),
-    };
-    let mut out = [0u64; 4];
-    for (i, through) in map.iter().flat_map(HashMap::values).enumerate() {
-        if i % 64 == 0 && std::time::Instant::now() >= until {
-            return Err(crate::resource::Missed::Late);
-        }
-        out[0] += 1;
-        out[1] += through.bytes;
-        let idle = crate::host::long_ago(through.used.load(std::sync::atomic::Ordering::Relaxed), 10_000, 60);
-        if trimmable(Arc::strong_count(through), idle, || crate::host::references(&through.buffer)) {
-            out[2] += 1;
-            out[3] += through.bytes;
-        }
-    }
-    Ok(out)
-}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -313,7 +221,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        let through = match map.get(&(placed as usize)) {
+        match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
                 // SAFETY: live textures.
@@ -367,15 +275,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -387,21 +286,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
-                    buffer,
-                    parts: of_written.into_iter().zip(of_read).collect(),
-                    bytes: bytes[0],
-                    used: Default::default(),
-                    trimmed: Default::default(),
-                });
+                let through = Arc::new(Through { parts: of_written.into_iter().zip(of_read).collect(), bytes: bytes[0] });
                 map.insert(placed as usize, through.clone());
                 through
             }
-        };
-        // Stamped under the map's lock: the census, holding it, sees every buffer handed out
-        // as used.
-        through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
-        through
+        }
+    };
+    // (Before anything is recorded or noted: it can fail.)
+    let Some(buffer) = between(host, through.bytes) else {
+        return false;
     };
     // An upload from title memory earlier in the list is no copy of the
     // source; the title's own copy into the view is newer than one.
@@ -440,7 +333,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(&buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -457,21 +350,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(&buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.keep(&buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -782,7 +675,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// A copy of the textures the host wrote ([`host_wrote`]), taken without waiting, for the
 /// census on the present thread: `None` if the set is busy ([`forget`] holds it while it waits
-/// for `THROUGH`, which [`alias`] holds while it makes a buffer).
+/// for `THROUGH`).
 pub(crate) fn host_written_now() -> Option<std::collections::HashSet<usize>> {
     let set = match HOST_WRITTEN.try_lock() {
         Ok(set) => set,
@@ -2650,22 +2543,6 @@ mod title_memory_tests {
 }
 
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
-#[cfg(test)]
-mod through_tests {
-    /// A copy buffer could go only when the map alone holds it, no list keeps its buffer,
-    /// and it was not used for a while.
-    #[test]
-    fn a_copy_buffer_is_trimmable_only_idle_and_held_by_the_map_alone() {
-        assert!(super::trimmable(1, true, || 1));
-        assert!(!super::trimmable(2, true, || 1));
-        assert!(!super::trimmable(1, true, || 2));
-        assert!(!super::trimmable(1, false, || 1));
-        // The COM count is not asked of one in use.
-        assert!(!super::trimmable(2, true, || unreachable!()));
-        assert!(!super::trimmable(1, false, || unreachable!()));
-    }
-}
-
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;

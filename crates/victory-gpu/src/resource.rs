@@ -2816,7 +2816,6 @@ fn evacuation(budget: u64, used: u64, sparse_free: u64, block: u64) -> Option<u6
 ///   by what may still read them, in all heaps and in heaps idle 10 s; the windows of title
 ///   memory the sweep would let go but for other references, and of them those whose every
 ///   other reference is such a slot (`crate::shadow::held_by_slots`).
-/// - The copy buffers of placed views read in another format (`crate::texture::through_census`).
 /// - How long each part took.
 ///
 /// The walk only tries the table's lock (the sweep holds it for long), the set of textures
@@ -2830,7 +2829,7 @@ fn evacuation(budget: u64, used: u64, sparse_free: u64, block: u64) -> Option<u6
 ///
 /// Each part has a share of the 5 ms the port plan allows (its criterion 1), counted from the
 /// start so that what one leaves goes to the next: the slots until 1.5 ms, the windows until
-/// 2, the copy buffers until 2.5, the walk until 4.5. A part asks the clock as it goes and,
+/// 2, the walk until 4.5. A part asks the clock as it goes and,
 /// past its share, is not counted and says so ("their time ran out"; the walk with how far it
 /// got), the others standing. Outside the shares: the pool's two snapshots, the copy of the
 /// set of textures the host wrote, the second look at the heaps, the sums and the lines.
@@ -2855,10 +2854,9 @@ pub(crate) fn census_status(memory: Option<[u64; 4]>) {
     let unpin_map = unpinnable.as_ref().unwrap_or(&none);
     let slots_ms = ms(began);
     let rest_began = std::time::Instant::now();
-    // The windows' and copy buffers' maps, the pool and the texture table are only tried: their
+    // The windows' map, the pool and the texture table are only tried: their
     // holders can wait on the card (making a buffer or a block) or take long (the sweep).
     let windows = crate::shadow::held_by_slots(unpin_map, by(2_000));
-    let through = crate::texture::through_census(by(2_500));
     let others_ms = ms(rest_began);
     let walk_began = std::time::Instant::now();
     let snapped = crate::pool::snapshot();
@@ -2878,8 +2876,8 @@ pub(crate) fn census_status(memory: Option<[u64; 4]>) {
     };
     let table_busy = wanted && table.is_none();
     // The set of textures the host wrote is only tried, once, and copied: `texture::forget`
-    // holds it while it waits for the copy buffers' map, which `texture::alias` holds while it
-    // makes a buffer; draws ask it often, so a try per copy would give many walks up.
+    // holds it while it waits for another map; draws ask it often, so a try per copy would give
+    // many walks up.
     // shortcut: a texture the host writes during the walk is not seen as written; a sample.
     let host_written = table.as_ref().and_then(|_| crate::texture::host_written_now());
     let host_written_busy = table.is_some() && host_written.is_none();
@@ -3080,30 +3078,8 @@ pub(crate) fn census_status(memory: Option<[u64; 4]>) {
         "memory census, descriptor slots: {slots}; {windows}; idle heaps that took or gave back slots during the \
          census: {woken} (if any or not known, the unpinnable slots and windows of this sample do not count)"
     );
-    let mut copies = through.map_or_else(
-        |m| format!("not counted, {}", why_not(m, "their map was busy")),
-        |[n, bytes, trim, trim_bytes]| {
-            format!(
-                "{n} ({} MB), of them idle 10 s and held by nothing else (Item 4 would trim them): {trim} ({} MB)",
-                bytes >> 20,
-                trim_bytes >> 20
-            )
-        },
-    );
-    if let Some([trimmed, trimmed_bytes, released, released_bytes]) = crate::texture::trim_counts() {
-        copies += &format!(
-            "; let go since the start (VICTORY_TRIM_THROUGH=1): {trimmed} ({} MB), released {released} ({} MB), \
-             pending {} ({} MB)",
-            trimmed_bytes >> 20,
-            released_bytes >> 20,
-            // (Read apart: the released counts may be seen ahead of the trimmed ones.)
-            trimmed.saturating_sub(released),
-            trimmed_bytes.saturating_sub(released_bytes) >> 20
-        );
-    }
     tracing::info!(
-        "memory census, format-copy buffers: {copies}; the census took {:.2} ms (slots {slots_ms:.2}, windows and copy \
-         buffers {others_ms:.2}, blocks {walk_ms:.2})",
+        "memory census: it took {:.2} ms (slots {slots_ms:.2}, windows {others_ms:.2}, blocks {walk_ms:.2})",
         ms(began),
     );
 }
@@ -6915,6 +6891,121 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(view);
     }
 
+    /// Records the copy of a texture of 32-bit texels, `width` by `height` (at most 64
+    /// wide), all of them `value`.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn fill(list: &crate::host::HostList, this: This, (width, height): (u32, u32), value: u32) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let texture = host_resource(this).unwrap().clone();
+        let (upload, data) = crate::host::host().unwrap().upload_buffer(u64::from(height) * 256).unwrap();
+        crate::list::ensure_state(list, this, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+        // SAFETY: rows of at most 256 bytes in the upload's mapping; an open list,
+        // live resources and locations that borrow them.
+        unsafe {
+            for texel in (0..height as usize).flat_map(|row| (0..width as usize).map(move |x| row * 256 + x * 4)) {
+                data.add(texel).cast::<u32>().write_unaligned(value);
+            }
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: texture.GetDesc().Format,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        list.keep(&upload);
+    }
+
+    /// The copies of placed views read in another format go through one buffer: two of
+    /// different sizes in one list, the larger one second, and again in a list that was
+    /// recorded before the buffer grew, keep apart.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn format_copies_through_one_buffer_keep_apart() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let pair = |width: u32, height: u32| {
+            let (mut source, mut view) = (null, null);
+            let desc = ResourceDesc { flags: 4, ..texture(u64::from(width), height, 42, 1) };
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+            let at = resource(source).data() as u64;
+            let desc = texture(u64::from(width), height, 67, 1);
+            assert_eq!(create_at_address(null, at, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut view), S_OK);
+            resource(view).host.placed.store(true, Relaxed);
+            (source, view, (width, height), alias_of(view).expect("an alias source"))
+        };
+        let pairs = [pair(4, 4), pair(64, 300), pair(16, 32)];
+        let list = host.new_list().unwrap();
+        let values = [0x8c02_0100u32, 0x8c03_0200, 0x8c04_0300];
+        for (p, v) in pairs.iter().zip(values) {
+            fill(&list, p.0, p.2, v);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        // The first and the last texel of what each of `of` shows.
+        let shown = |list: &crate::host::HostList, of: &[usize]| -> Vec<_> {
+            for &i in of {
+                assert!(crate::texture::alias(list, pairs[i].1, pairs[i].0));
+            }
+            of.iter()
+                .map(|&i| {
+                    crate::list::ensure_state(list, pairs[i].1, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+                    let (back, rows) = crate::capture::read_back(&host.device, &list.list, host_resource(pairs[i].1).unwrap()).unwrap();
+                    (back, rows, pairs[i].2)
+                })
+                .collect()
+        };
+        // Recorded in this order, run in this order; the first with the buffer as it was.
+        let (first, second) = (host.new_list().unwrap(), host.new_list().unwrap());
+        let backs = [shown(&first, &[0]), shown(&second, &[2, 1, 0])];
+        first.close();
+        second.close();
+        host.execute(&[&first, &second]);
+        let seen: Vec<[u32; 2]> = backs
+            .iter()
+            .flatten()
+            .map(|(back, rows, (width, height))| {
+                let mut mapped = std::ptr::null_mut();
+                let last = (*height as usize - 1) * rows.Footprint.RowPitch as usize + (*width as usize - 1) * 4;
+                // SAFETY: the finished copy holds every texel.
+                unsafe {
+                    back.Map(0, None, Some(&mut mapped)).unwrap();
+                    let texel = |at: usize| mapped.cast::<u8>().add(rows.Offset as usize + at).cast::<u32>().read_unaligned();
+                    let ends = [texel(0), texel(last)];
+                    back.Unmap(0, None);
+                    ends
+                }
+            })
+            .collect();
+        for (source, view, _, held) in pairs {
+            drop(held);
+            resource_release(view);
+            resource_release(source);
+        }
+        assert_eq!(seen, [values[0], values[2], values[1], values[0]].map(|v| [v, v]));
+    }
+
     /// An upload of a view from title memory does not stand in for the copy
     /// from the texture the host wrote there, later in the same list; the
     /// title's own copy into the view does, and stays.
@@ -6942,41 +7033,6 @@ float4 lit() : SV_Target { return 1.0; }
         resource(view).host.placed.store(true, Relaxed);
         let held = alias_of(view).expect("an alias source");
         assert_eq!(held.get(), source);
-        let fill = |list: &HostList, this: This, value: u32| {
-            let texture = host_resource(this).unwrap().clone();
-            let (upload, data) = host.upload_buffer(1024).unwrap();
-            crate::list::ensure_state(list, this, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
-            // SAFETY: four rows of four texels in the upload's 1024 mapped
-            // bytes; an open list, live resources and locations that borrow them.
-            unsafe {
-                for texel in (0..4).flat_map(|row| (0..4).map(move |x| row * 256 + x * 4)) {
-                    data.add(texel).cast::<u32>().write_unaligned(value);
-                }
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&upload),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: texture.GetDesc().Format,
-                                Width: 4,
-                                Height: 4,
-                                Depth: 1,
-                                RowPitch: 256,
-                            },
-                        },
-                    },
-                };
-                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            }
-            list.keep(&upload);
-        };
         // What the view shows after `earlier` and the alias copy in one list.
         let shown = |earlier: &dyn Fn(&HostList)| {
             let list = host.new_list().unwrap();
@@ -6999,7 +7055,7 @@ float4 lit() : SV_Target { return 1.0; }
         const WRITTEN: u32 = 0x8c02_0100;
         const COPIED: u32 = 0x8c03_0200;
         let list = host.new_list().unwrap();
-        fill(&list, source, WRITTEN);
+        fill(&list, source, (4, 4), WRITTEN);
         list.close();
         host.execute(&[&list]);
 
@@ -7014,7 +7070,7 @@ float4 lit() : SV_Target { return 1.0; }
         let copied = shown(&|list| {
             list.first_use(view as usize);
             crate::texture::host_written(view);
-            fill(list, view, COPIED);
+            fill(list, view, (4, 4), COPIED);
         });
         drop(held);
         resource_release(view);

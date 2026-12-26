@@ -898,7 +898,8 @@ unit tests; none of it has been run with the title yet.**
 
 On 7 December 2026 three pieces of two more projects (named in
 [Credits](#credits)) were re-made here by reading them; neither shares history
-with this tree. [PROVENANCE.md](PROVENANCE.md) gives their commits. **They
+with this tree. [PROVENANCE.md](PROVENANCE.md) gives their commits. Two are left:
+one buffer for all format copies took the place of the third. **They
 compile and pass the lints and their unit tests; none has been measured with
 the title yet.**
 
@@ -906,7 +907,6 @@ the title yet.**
 |---|---|---|
 | A 32-bit wait of the card compares its value under the title's mask | `VICTORY_WAIT_MASK=1` | Off |
 | The title's ray-tracing structure memory watched through detours of two of its functions, which stay callable. Only recorded, nothing changed | `VICTORY_HW_RT_TITLE_MEMORY=observe` | Off. The detour table holds a hash of the bytes it displaces, never the bytes |
-| Idle format-copy buffers let go | `VICTORY_TRIM_THROUGH=1` | Off |
 
 ### Memory: what takes it, and what was cut
 
@@ -926,7 +926,8 @@ was free:
   title's ray tracing). See
   [Unified memory](#unified-memory-what-a-pc-can-do-of-it).
 - **The title's own memory** is most of the rest. About 0.5 GB is not
-  accounted for, nor are 1 to 1.5 GB of the card's at the title's menu.
+  accounted for. Of the 1 to 1.5 GB of the card's nobody could name at the
+  title's menu, most was the driver's rounding of small buffers (below).
 
 What was kept or made for nothing, and is not any more:
 
@@ -937,6 +938,9 @@ What was kept or made for nothing, and is not any more:
 | Memory for what goes up to the card | Up to 768 MB kept from the busiest moment on, in blocks of 8 MB or more | Goes by the same rule, in blocks from 1 MB |
 | Staging blocks for textures | 320 to 512 MB of empty ones kept beside some 60 MB in use | Eight at most stay, as before, and all but one go when nobody asked for them in ten seconds (the last one too while Windows is nearly out of memory to give) |
 | Copies of title memory made for a read across a 4 MB line | A second copy of both sides, 250 to 500 MB in a world | A draw's vertices, indices and arguments take only what lies around the line (256 KB to 2 MB on each side; what reaches further takes both sides whole), as long as the two sides have no whole copy. `VICTORY_WINDOW_LINES=0` gives the old behaviour |
+| Small buffers on the card | The driver takes 256 KB for each, on the card and of the PC's memory, however small it is. The 4,096 of 64 KB made ahead took 1 GB of both | Those of up to 192 KB lie in shared pieces of 256 KB: the 4,096 take 256 MB, and are made in a quarter of the time (0.4 s for 1.7). `VICTORY_SMALL_HEAPS=0` gives the old behaviour |
+| Copies between two formats of one texture | A buffer for each of 59 textures, 220 MB | One buffer for all, as large as the largest: 14 MB |
+| The kinds of views of the title's memory | Every thread kept a table of its own: 32 MB each with the title's ray tracing, and 14 MB more on some | One table for all threads |
 
 Less work per draw: finding a draw's textures took three locks that all eight
 threads recording the game's lists share. Each thread now remembers the
@@ -1365,9 +1369,9 @@ The projects and people whose work it is:
   contributors: the original project, with the loader, the runtime services,
   the Direct3D 12 back end and the shader recompiler.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis
-  (zeex64): the fix for black beaches (its commit `f165475`) and the release
-  of idle format-copy buffers (`VICTORY_TRIM_THROUGH`, its commit `a64e958`),
-  ported here by hand.
+  (zeex64): the fix for black beaches (its commit `f165475`), ported here by
+  hand, and the release of idle format-copy buffers (its commit `a64e958`),
+  ported too until one buffer for all of them took its place.
 - **[larp](https://github.com/larpcity/larp)** by larpcity (was
   gamingwithhomie/larp): the masked 32-bit card waits (`VICTORY_WAIT_MASK`)
   and the detours of the title's ray-tracing structure memory
