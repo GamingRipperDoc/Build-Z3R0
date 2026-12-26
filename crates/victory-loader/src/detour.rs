@@ -342,19 +342,26 @@ mod tests {
         // SAFETY: the test functions; nothing is written on a refusal.
         assert_eq!(unsafe { detour_all(&short) }, Err((0, DetourError::Length(4))));
         // The second site's check fails after the first site's relay was written: the page goes.
+        // (Another test's thread can take its place at once: then once more, here and below.)
         let wrong = hash(&SAME[..4]);
-        // SAFETY: as above.
-        assert_eq!(unsafe { detour_all(&sites(f, g, &hf, &wrong, &of, &og)) }, Err((1, DetourError::OtherCode(g))));
-        let pages = made();
-        assert_eq!(pages.len(), 1);
-        assert_eq!(state(pages[0]).0, MEM_FREE);
+        let gone = (0..100).any(|_| {
+            // SAFETY: as above.
+            assert_eq!(unsafe { detour_all(&sites(f, g, &hf, &wrong, &of, &og)) }, Err((1, DetourError::OtherCode(g))));
+            let pages = made();
+            assert_eq!(pages.len(), 1);
+            state(pages[0]).0 == MEM_FREE
+        });
+        assert!(gone);
         // A seal that fails: a refusal, the page goes.
         faults(&[(Step::Seal, 0)]);
-        // SAFETY: as above.
-        let sealed = unsafe { detour_all(&sites(f, g, &hf, &hg, &of, &og)) };
-        let pages = made();
-        assert_eq!(sealed, Err((0, DetourError::Protect(pages[0]))));
-        assert_eq!(state(pages[0]).0, MEM_FREE);
+        let gone = (0..100).any(|_| {
+            // SAFETY: as above.
+            let sealed = unsafe { detour_all(&sites(f, g, &hf, &hg, &of, &og)) };
+            let pages = made();
+            assert_eq!(sealed, Err((0, DetourError::Protect(pages[0]))));
+            state(pages[0]).0 == MEM_FREE
+        });
+        assert!(gone);
         // A page that cannot go: indeterminate.
         faults(&[(Step::Release, 0)]);
         // SAFETY: as above.

@@ -922,7 +922,18 @@ mod tests {
         assert_eq!(memory_at(base + 0x3008), "no access");
         // SAFETY: releases the reservation made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
-        assert_eq!(memory_at(base + 8), "nothing mapped there");
+        // (Another test's thread can take the place at once: then once more.)
+        let released = (0..100).any(|_| {
+            // SAFETY: a reservation nobody uses, released at once.
+            let base = unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!base.is_null());
+                VirtualFree(base, 0, MEM_RELEASE);
+                base as usize
+            };
+            memory_at(base + 8) == "nothing mapped there"
+        });
+        assert!(released);
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
         // This test's own code: an image page, named by its module.
