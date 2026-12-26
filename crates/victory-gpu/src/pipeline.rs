@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use bytes::Bytes;
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
@@ -62,12 +64,19 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Bytes,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Whether it is a stage of the structure builder ([`of_builder`]) and
+    /// whether it is a per-material ray-tracing resolve (`make::resolves`):
+    /// looked up in the container once, not for each of its pipelines.
+    #[cfg(windows)]
+    builder: OnceLock<bool>,
+    #[cfg(windows)]
+    resolve: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -79,27 +88,41 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
-/// the library's file (kept whole while the library lives) and what its
-/// last save wrote.
+/// containers and those of their bytes that are in memory, translations and
+/// the same of their code ([`let_go`]), the bytes of the library's file (kept
+/// whole while the library lives) and what its last save wrote.
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
+    let mut of_shaders = [0; 4];
+    let here = |b: &Bytes| if b.here() { b.len() as u64 } else { 0 };
+    for shader in all_shaders() {
+        of_shaders[0] += 1;
+        of_shaders[1] += here(&shader.container);
+        if let Some(Some(t)) = shader.translated.get() {
+            of_shaders[2] += 1;
+            of_shaders[3] += here(&t.code);
+        }
+    }
+    let [containers, container_bytes, translations, code_bytes] = of_shaders;
     [
-        KEPT[0].load(Relaxed),
-        KEPT[1].load(Relaxed),
-        KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
+        containers,
+        container_bytes,
+        translations,
+        code_bytes,
         library::BLOB.load(Relaxed),
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
     ]
+}
+
+/// Every shader so far. (To be looked at without the table's lock: their bytes
+/// may be busy being read from the disk, and the title's threads want the table.)
+#[cfg(windows)]
+fn all_shaders() -> Vec<Arc<Shader>> {
+    SHADERS.lock().unwrap_or_else(|e| e.into_inner()).iter().flat_map(HashMap::values).cloned().collect()
 }
 
 /// The shared container for `bytes`.
@@ -110,25 +133,82 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Bytes::new(bytes, *full.as_bytes(), None),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                builder: OnceLock::new(),
+                #[cfg(windows)]
+                resolve: OnceLock::new(),
             })
         })
         .clone()
 }
 
+/// Lets the bytes of `shaders` go that nobody asked for in `idle` seconds and
+/// that are on disk: containers in the file of known shaders, where `find` says,
+/// and translations in the shader cache. How many bytes went, of each.
+#[cfg(windows)]
+fn let_go(shaders: &[Arc<Shader>], idle: u32, find: impl Fn(&[u8; 32]) -> Option<bytes::Place>) -> [usize; 2] {
+    let mut went = [0; 2];
+    for shader in shaders {
+        went[0] += shader.container.let_go(idle, || find(shader.container.hash()));
+        if let Some(Some(t)) = shader.translated.get() {
+            went[1] += t.code.let_go(idle, || None);
+        }
+    }
+    went
+}
+
+/// Starts, once, the thread that lets shader bytes go ([`let_go`]).
+/// `VICTORY_SHADERS_IN_MEMORY=1`: none, all bytes stay.
+#[cfg(windows)]
+fn let_go_in_time() {
+    /// Seconds.
+    const IDLE: u32 = 30;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if std::env::var_os("VICTORY_SHADERS_IN_MEMORY").is_some_and(|v| v == "1") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("victory-shader-bytes".into()).spawn(|| {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: this thread's own.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let mut shaders = all_shaders();
+                shaders.retain(|s| s.container.due(IDLE) || matches!(s.translated.get(), Some(Some(t)) if t.code.due(IDLE)));
+                // (In the file's order, for a disk that seeks.)
+                shaders.sort_by_cached_key(|s| match known::place_of(s.container.hash()) {
+                    Some(bytes::Place::Open(_, at)) => at,
+                    _ => u64::MAX,
+                });
+                let [containers, code] = let_go(&shaders, IDLE, known::place_of);
+                if containers + code >= 16 << 20 {
+                    tracing::info!(
+                        "shader bytes let go: {} MB as the title gave them and {} MB translated (they are on disk, and read \
+                         back when a pipeline needs them; VICTORY_SHADERS_IN_MEMORY=1 keeps them)",
+                        containers >> 20,
+                        code >> 20
+                    );
+                }
+            }
+        });
+    });
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Without its code (`dxil`), which is `code` ([`Shader::code`]).
     pub(crate) host: victory_shader::emit::HostShader,
+    code: Bytes,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -150,22 +230,11 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
-                }
-                if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
+                let done = self.bytes().and_then(|container| {
+                    let done = translate(&container);
+                    self.save(&container, &done);
+                    done
+                });
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
@@ -189,10 +258,36 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The container the title gave.
+    fn bytes(&self) -> Result<Arc<[u8]>, String> {
+        self.container.get().ok_or_else(|| "its bytes can't be read back from the file of known shaders".to_owned())
+    }
+
+    /// The translated code (DXIL): from memory, from the shader cache, or
+    /// translated once more if its entry is gone or not the same since.
+    pub(crate) fn code(&self) -> Option<Arc<[u8]>> {
+        let code = &self.translated()?.code;
+        code.get().or_else(|| code.keep(&crate::shader_cache::translate(&self.bytes().ok()?).ok()?.dxil))
+    }
+
+    /// `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+    /// translated (`.dxil`), by the hash crash reports name it with
+    fn save(&self, container: &[u8], done: &Result<Translated, String>) {
+        let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let stem = format!("{}.{}", self.hash, self.stage);
+        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), container);
+        if let Some(code) = done.as_ref().ok().and_then(|t| t.code.get()) {
+            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), code);
+        }
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let bytes = self.bytes().ok()?;
+        let c = Container::parse(&bytes).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -208,7 +303,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (mut host, entry) = crate::shader_cache::host_shader(container)?;
+    let code = std::mem::take(&mut host.dxil);
+    let place = entry.map(|path| bytes::Place::Named(path, crate::shader_cache::CODE_AT));
+    let code = Bytes::new(&code, *blake3::hash(&code).as_bytes(), place);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -228,6 +326,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        code,
         threads,
         used,
         tables,
@@ -285,12 +384,13 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        let Ok(bytes) = shader.bytes() else { return false };
+        let Ok(c) = Container::parse(&bytes) else { return false };
+        c.part(FourCC::DXIL)
+            .and_then(|part| victory_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    })
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -876,6 +976,8 @@ fn hand_out(
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
+    let_go_in_time();
+    #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
@@ -1062,6 +1164,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod bytes;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1126,8 +1229,120 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.get().unwrap().to_vec()))
             .collect()
+    }
+
+    /// The shader of `container`, translated to `code`, which the shader cache
+    /// has in `entry`.
+    #[cfg(windows)]
+    fn kept_on_disk(container: &[u8], code: &[u8], entry: &std::path::Path) -> Arc<Shader> {
+        let kept = |bytes: &[u8], place| Bytes::new(bytes, *blake3::hash(bytes).as_bytes(), place);
+        let host = victory_shader::emit::HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
+        };
+        let translated = Translated {
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            host,
+            code: kept(code, Some(bytes::Place::Named(entry.to_owned(), crate::shader_cache::CODE_AT))),
+            threads: None,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            picks: Default::default(),
+        };
+        Arc::new(Shader {
+            stage: "compute",
+            hash: "bytes read back".into(),
+            container: kept(container, None),
+            ambient: None,
+            translated: OnceLock::from(Some(translated)),
+            builder: OnceLock::new(),
+            resolve: OnceLock::new(),
+        })
+    }
+
+    /// Code that was let go, and whose entry in the shader cache is gone or
+    /// another's since, is made again, the same, and stays. (Every hundredth of
+    /// the user's own `known-shaders.bin`, which `VICTORY_KNOWN_SHADERS` names.)
+    #[cfg(windows)]
+    #[test]
+    fn code_is_made_again_without_its_entry() {
+        let Some(file) = std::env::var_os("VICTORY_KNOWN_SHADERS").map(std::path::PathBuf::from) else {
+            eprintln!("VICTORY_KNOWN_SHADERS unset; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry");
+        let book = std::fs::read(&file).unwrap();
+        let (mut at, mut made) = (0, 0);
+        for n in 0.. {
+            // A stage, a hash, a length and the container.
+            let Some(head) = book.get(at..at + 37) else { break };
+            at += 37;
+            let len = u32::from_le_bytes(head[33..].try_into().unwrap()) as usize;
+            let Some(container) = book.get(at..at + len) else { break };
+            if n % 100 == 0
+                && let Ok(done) = crate::shader_cache::translate(container)
+            {
+                std::fs::write(&entry, [&[0; 12], &done.dxil[..]].concat()).unwrap();
+                let shader = kept_on_disk(container, &done.dxil, &entry);
+                let place = |_: &_| Some(bytes::Place::Named(file.clone(), at as u64));
+                assert_eq!(let_go(std::slice::from_ref(&shader), 0, place), [len, done.dxil.len()]);
+                if n % 200 == 0 {
+                    std::fs::remove_file(&entry).unwrap();
+                } else {
+                    std::fs::write(&entry, vec![7; 12 + done.dxil.len()]).unwrap();
+                }
+                assert!(shader.code().as_deref() == Some(&done.dxil[..]), "shader {n}");
+                assert!(shader.translated().unwrap().code.here());
+                made += 1;
+            }
+            at += len;
+        }
+        assert!(made > 0);
+        eprintln!("{made} shaders made again, the same");
+    }
+
+    /// A shader whose container and code were let go makes its pipeline from
+    /// what is on disk; without that there is none.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipeline_is_made_of_bytes_read_back() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (container, entry) = (dir.path().join("container"), dir.path().join("entry"));
+        let hlsl = "[numthreads(1, 1, 1)] void main() {}";
+        let code = crate::host::compile(hlsl, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        std::fs::write(&container, b"not a container").unwrap();
+        std::fs::write(&entry, [&[0; 12], &code[..]].concat()).unwrap();
+        let shader = kept_on_disk(b"not a container", &code, &entry);
+        let all = [shader.clone()];
+        let place = |hash: &[u8; 32]| {
+            assert_eq!(hash, blake3::hash(b"not a container").as_bytes());
+            Some(bytes::Place::Named(container.clone(), 0))
+        };
+        assert_eq!(let_go(&all, 60, place), [0, 0], "used just now");
+        assert!(host::HostPipeline::new(&all, None).is_some());
+        assert_eq!(let_go(&all, 0, place), [15, code.len()]);
+        assert!(!shader.container.here() && !shader.translated().unwrap().code.here());
+        assert!(host::HostPipeline::new(&all, None).is_some(), "read back");
+        assert_eq!(shader.bytes().as_deref(), Ok(&b"not a container"[..]));
+        // The shader cache emptied meanwhile: translated again, which this can't be.
+        let_go(&all, 0, place);
+        std::fs::remove_file(&entry).unwrap();
+        assert!(host::HostPipeline::new(&all, None).is_none());
     }
 
     #[test]

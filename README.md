@@ -940,6 +940,7 @@ What was kept or made for nothing, and is not any more:
 | Copies of title memory made for a read across a 4 MB line | A second copy of both sides, 250 to 500 MB in a world | A draw's vertices, indices and arguments take only what lies around the line (256 KB to 2 MB on each side; what reaches further takes both sides whole), as long as the two sides have no whole copy. `VICTORY_WINDOW_LINES=0` gives the old behaviour |
 | Small buffers on the card | The driver takes 256 KB for each, on the card and of the PC's memory, however small it is. The 4,096 of 64 KB made ahead took 1 GB of both | Those of up to 192 KB lie in shared pieces of 256 KB: the 4,096 take 256 MB, and are made in a quarter of the time (0.4 s for 1.7). `VICTORY_SMALL_HEAPS=0` gives the old behaviour |
 | Copies between two formats of one texture | A buffer for each of 59 textures, 220 MB | One buffer for all, as large as the largest: 14 MB |
+| Shaders | The 19,000 the title gives at its start (189 MB) and the 4,000 to 5,000 a session translates (137 MB, 268 MB with the title's ray tracing) stayed in memory to the end | What nobody used for 30 seconds goes, once it was read back from disk whole; a pipeline that needs it reads it again (0.01 ms each here). `VICTORY_SHADERS_IN_MEMORY=1` keeps them |
 | The kinds of views of the title's memory | Every thread kept a table of its own: 32 MB each with the title's ray tracing, and 14 MB more on some | One table for all threads |
 
 Less work per draw: finding a draw's textures took three locks that all eight

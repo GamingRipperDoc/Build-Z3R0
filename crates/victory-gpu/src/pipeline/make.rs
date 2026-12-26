@@ -71,7 +71,12 @@ static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.bytes().is_ok_and(|bytes| bytes.windows(name.len()).any(|w| w == name)))
+}
+
+/// Whether `shaders` are a per-material ray-tracing resolve ([`Pending::no_wait`]).
+fn resolves(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| *s.resolve.get_or_init(|| named(std::slice::from_ref(s), b"CS_RaytracingResolve")))
 }
 
 /// Shader hashes whose pipelines are left out in every build
@@ -130,7 +135,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
+    if skip_rt && resolves(shaders) {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     // The screen probes' ray activation runs without the structure builder
@@ -183,7 +188,7 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
-        let no_wait = named(&shaders, b"CS_RaytracingResolve");
+        let no_wait = resolves(&shaders);
         Pending {
             screen,
             scene_input,

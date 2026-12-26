@@ -18,6 +18,7 @@
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -31,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
 use super::Shader;
+use super::bytes::Place;
 use super::host::{GraphicsState, HostPipeline};
 
 const SHADERS: &str = "known-shaders.bin";
@@ -48,7 +50,10 @@ fn on() -> bool {
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
-    shaders: HashSet<[u8; 32]>,
+    /// Where each container starts in the file ([`WAITS`]: not written yet).
+    shaders: HashMap<[u8; 32], u64>,
+    /// The file of containers, to read them back ([`place_of`]).
+    file: Option<Arc<std::fs::File>>,
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
@@ -57,7 +62,21 @@ struct Book {
     failed: bool,
 }
 
+/// In [`Book::shaders`]: still in [`Book::new`].
+const WAITS: u64 = u64::MAX;
+
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
+
+/// Where the container hashed `hash` lies on disk, if it does.
+pub(super) fn place_of(hash: &[u8; 32]) -> Option<Place> {
+    let mut book = BOOK.get()?.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+    let at = *book.shaders.get(hash).filter(|&&at| at != WAITS)?;
+    if book.file.is_none() {
+        // (Shares everything: what adds to the file, here and elsewhere, still can.)
+        book.file = Some(Arc::new(std::fs::File::open(book.dir.join(SHADERS)).ok()?));
+    }
+    Some(Place::Open(book.file.clone()?, at))
+}
 
 fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
@@ -71,10 +90,10 @@ fn book() -> Option<&'static Mutex<Book>> {
             return None;
         }
         let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
+        let mut shaders = HashMap::new();
         let walks = [
-            walk_shaders(&dir, |_, hash, _, _| {
-                shaders.insert(hash);
+            walk_shaders(&dir, |_, hash, at, _| {
+                shaders.insert(hash, at);
             }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
@@ -102,7 +121,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         });
         spawned.ok()?;
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0, failed: false }))
+        Some(Mutex::new(Book { dir, keys, shaders, file: None, new: Default::default(), added: 0, failed: false }))
     })
     .as_ref()
 }
@@ -118,16 +137,19 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        let hash = *s.container.hash();
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
-        if book.shaders.insert(hash) {
+        if let Entry::Vacant(place) = book.shaders.entry(hash) {
+            // (In memory: what is on no disk is not let go.)
+            let Some(bytes) = s.container.get() else { return };
+            place.insert(WAITS);
             let new = &mut book.new[0];
             new.push(stage);
             new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            new.extend((bytes.len() as u32).to_le_bytes());
+            new.extend(&bytes[..]);
         }
     }
     entry.push(u8::from(graphics.is_some()));
@@ -150,13 +172,22 @@ fn flush() {
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
     for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
-        if let Err(e) = append(&dir.join(file), |f| f.write_all(bytes)) {
-            tracing::warn!(error = %e, file, "title pipelines not written down, nor any more in this run");
-            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-            book.failed = true;
-            book.new = Default::default();
-            book.added = 0;
-            return;
+        match append(&dir.join(file), |f| f.write_all(bytes)) {
+            Ok(end) if *file == SHADERS => {
+                let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = walk_shaders_in(std::io::Cursor::new(bytes), Ok(bytes.len() as u64), |_, hash, at, _| {
+                    book.shaders.insert(hash, end + at);
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, file, "title pipelines not written down, nor any more in this run");
+                let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+                book.failed = true;
+                book.new = Default::default();
+                book.added = 0;
+                return;
+            }
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
@@ -165,14 +196,15 @@ fn flush() {
 /// Has `write` add to the end of the file at `path`. If it fails (a full
 /// disk) the file is as long as before: what comes behind a part of an entry
 /// is not read. Nobody else writes to it meanwhile: a second game that would
-/// is refused, and writes nothing down any more.
-fn append(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+/// is refused, and writes nothing down any more. Where what was added starts.
+fn append(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<u64> {
     // (Not opened to append: such a handle can't cut the file.)
     let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).share_mode(READERS).open(path)?;
     let end = file.seek(SeekFrom::End(0))?;
     write(&mut file).inspect_err(|_| {
         let _ = file.set_len(end);
-    })
+    })?;
+    Ok(end)
 }
 
 /// A key as the book keeps it: its first 16 bytes, from hex.
@@ -970,7 +1002,7 @@ mod tests {
     fn a_failed_append_leaves_the_file_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PIPELINES);
-        append(&path, |f| f.write_all(b"one")).unwrap();
+        assert_eq!(append(&path, |f| f.write_all(b"one")).unwrap(), 0);
         let half = |f: &mut std::fs::File| f.write_all(b"tw").and(Err(ErrorKind::StorageFull.into()));
         assert!(append(&path, half).is_err());
         // While another writes, a torn end is not cut off.
@@ -985,7 +1017,58 @@ mod tests {
             f.write_all(b"three")
         })
         .unwrap();
+        // One that only reads, as what reads containers back does, is no hindrance.
+        let reader = std::fs::File::open(&path).unwrap();
+        assert_eq!(append(&path, |f| f.write_all(b"four")).unwrap(), 8);
+        assert_eq!(reader.metadata().unwrap().len(), 12);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(8).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"onethree");
+    }
+
+    /// Containers are read back from the book: one an earlier run wrote down and
+    /// one of this run, which stays in memory until it is written. (In a process
+    /// of its own: the book is one for the process.)
+    #[test]
+    fn containers_are_read_back_from_the_book() {
+        const ALONE: &str = "VICTORY_BOOK_TEST_ALONE";
+        let Some(dir) = std::env::var_os(ALONE).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let me = "pipeline::known::tests::containers_are_read_back_from_the_book";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env(ALONE, dir.path())
+                .env("VICTORY_PIPELINE_BOOK", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("read back: 3"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let entry = |bytes: &[u8]| {
+            let hash = blake3::hash(bytes);
+            [&[5], &hash.as_bytes()[..], &(bytes.len() as u32).to_le_bytes(), bytes].concat()
+        };
+        std::fs::write(dir.join(SHADERS), [entry(b"an earlier run's"), entry(b"another")].concat()).unwrap();
+        super::super::library::use_pipeline_cache(dir.clone());
+        let shader = |bytes: &[u8]| super::super::shader("compute", bytes);
+        let all = [shader(b"an earlier run's"), shader(b"this run's"), shader(b"this run's second")];
+        let gone = |idle| super::super::let_go(&all, idle, place_of)[0];
+        assert_eq!(gone(0), 0, "no book yet");
+        // (The book's own thread may write in between: what goes when is only
+        // sure once this one has written too.)
+        note(&key(1), &all[..2], None);
+        let first = gone(0);
+        assert!(first == 16 || first == 26, "what an earlier run wrote down goes: {first}");
+        flush();
+        note(&key(2), &all[2..], None);
+        flush();
+        assert_eq!(first + gone(0), 43, "all of them");
+        let back = |n: usize| all[n].bytes().unwrap().to_vec();
+        assert_eq!([back(0), back(1), back(2)], [&b"an earlier run's"[..], b"this run's", b"this run's second"]);
+        let mut whole = 0;
+        walk_shaders(&dir, |_, _, _, _| whole += 1).unwrap();
+        assert_eq!(whole, 4, "each once");
+        println!("read back: 3");
     }
 
     #[test]

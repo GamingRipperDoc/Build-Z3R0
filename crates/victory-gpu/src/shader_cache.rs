@@ -190,17 +190,23 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+/// there is one, and its entry there (its code is at [`CODE_AT`]), if it could
+/// be kept.
+pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
+        None => translate(container).map(|shader| (shader, None)),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
-    crate::pipeline::samplers::know(&shader.static_samplers);
+    crate::pipeline::samplers::know(&shader.0.static_samplers);
     Ok(shader)
+}
+
+/// The translation of a console shader container, made now, whatever is in the
+/// cache.
+pub(crate) fn translate(container: &[u8]) -> Result<HostShader, String> {
+    victory_shader::emit::translate(container).map_err(|e| e.to_string())
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -234,7 +240,7 @@ fn cached(
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<PathBuf>), String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -253,7 +259,7 @@ fn cached(
                 ONCE.call_once(|| tracing::warn!(error = format!("{e:#}"), "translated shaders can't be kept on disk"));
                 MISSES.fetch_add(1, Ordering::Relaxed);
                 NOT_KEPT.fetch_add(1, Ordering::Relaxed);
-                return Ok(shader);
+                return Ok((shader, None));
             }
         };
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
@@ -264,7 +270,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return Ok((shader, Some(path)));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -273,8 +279,12 @@ fn cached(
     MISSES.fetch_add(1, Ordering::Relaxed);
     let shader = (converter.translate)(container)?;
     NOT_KEPT.fetch_add(1, Ordering::Relaxed);
-    Ok(shader)
+    Ok((shader, None))
 }
+
+/// Where a translation's code starts in its entry ([`encode`]): behind the mark,
+/// the stage and its length.
+pub(crate) const CODE_AT: u64 = 12;
 
 const MAGIC: &[u8; 4] = b"VSH1";
 /// [`MAGIC`] of an entry that ends with its TLAS bindings: a build that
@@ -568,6 +578,26 @@ mod tests {
             }],
             tlas_srvs: Vec::new(),
         }
+    }
+
+    /// [`super::cached`] without the entry's path.
+    fn cached(
+        cache: &Cache,
+        build: &[u8; 32],
+        container: &[u8],
+        translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    ) -> Result<HostShader, String> {
+        super::cached(cache, build, container, translate).map(|(shader, _)| shader)
+    }
+
+    /// The code is where its bytes are read back from, and the entry says so.
+    #[test]
+    fn the_code_is_read_back_from_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let (made, path) = super::cached(&cache, &[7; 32], b"a console container", |_| Ok(shader())).unwrap();
+        let entry = std::fs::read(path.expect("kept")).unwrap();
+        assert_eq!(entry[CODE_AT as usize..][..made.dxil.len()], made.dxil);
     }
 
     #[test]
