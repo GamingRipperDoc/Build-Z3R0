@@ -4338,30 +4338,31 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         // On a window of the title's page pool in place (`crate::port`,
         // renderer port 2): noted, so that the slot is made again when the
-        // window goes. Noted first and asked again after: a window let go in
-        // between is found gone here, or finds the slot noted.
+        // window goes. Noted first and asked again once the slot has it: a
+        // window let go in between is found gone here, or finds the slot
+        // noted and showing it.
+        let mut window = None;
         if crate::port::pool()
             && let Some(resource) = &resource
         {
             let raw = windows::core::Interface::as_raw(resource) as usize;
             if crate::shadow::pool_buffer(raw).is_some() {
-                {
-                    let mut pooled = self.pooled.lock().unwrap_or_else(|e| e.into_inner());
-                    let slots = pooled.entry(raw).or_default();
-                    if !slots.contains(&index) {
-                        slots.push(index);
-                    }
+                let mut pooled = self.pooled.lock().unwrap_or_else(|e| e.into_inner());
+                let slots = pooled.entry(raw).or_default();
+                if !slots.contains(&index) {
+                    slots.push(index);
                 }
-                if crate::shadow::pool_buffer(raw) != Some(true) {
-                    self.pool_due.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                    POOL_DUE.store(true, std::sync::atomic::Ordering::Release);
-                }
+                window = Some(raw);
             }
         }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = self.kept.put(index, resource) {
             crate::host::retire_resource(old);
+        }
+        if window.is_some_and(|raw| crate::shadow::pool_buffer(raw) != Some(true)) {
+            self.pool_due.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            POOL_DUE.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
