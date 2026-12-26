@@ -4890,6 +4890,7 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) use send::alive as sends_alive;
+pub(crate) mod small;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -12572,6 +12573,7 @@ impl Host {
 
     /// [`Host::uav_buffer`], made now.
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        static SMALL: small::Small = small::Small::new(true);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12592,6 +12594,11 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        if let Some(buffer) = SMALL.buffer(&self.device, &desc, D3D12_RESOURCE_STATE_COMMON) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "an unordered access buffer".into());
+            return Some(buffer);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {

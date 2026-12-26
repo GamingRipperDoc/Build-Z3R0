@@ -1081,31 +1081,34 @@ fn create_default_buffer(
     flags: D3D12_RESOURCE_FLAGS,
     state: D3D12_RESOURCE_STATES,
 ) -> windows::core::Result<ID3D12Resource> {
-    let mut res: Option<ID3D12Resource> = None;
-    let width = bytes.max(256).next_multiple_of(256);
-    // SAFETY: plain committed default buffer creation.
-    unsafe {
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: width,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: flags,
-                ..Default::default()
-            },
-            state,
-            None,
-            &mut res,
-        )?;
+    static SMALL: crate::host::small::Small = crate::host::small::Small::new(false);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(256).next_multiple_of(256),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut res = SMALL.buffer(device, &desc, state);
+    if res.is_none() {
+        // SAFETY: plain committed default buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut res,
+            )?;
+        }
     }
     // (Named for a removed device's fault report: `VICTORY_D3D12_DRED`.)
     #[cfg(feature = "diagnostics")]
