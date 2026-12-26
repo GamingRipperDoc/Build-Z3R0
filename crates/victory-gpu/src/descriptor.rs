@@ -12,6 +12,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod shapes;
+
+use shapes::{Shape, Shapes};
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -1305,9 +1308,10 @@ impl View {
 /// entries any more: their records name them whole ([`constant_words`],
 /// [`placed_words`]), and the table holds only what is bounded: views of
 /// resource objects (freed with the resource), samplers (as many as there
-/// are sampler states), and the shapes of placed views (their descriptions
+/// are sampler states). The shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// buffers, however often it moves them) have a table of their own
+/// ([`PLACED_SHAPES`]).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
     /// Each entry's view and generation.
@@ -1316,9 +1320,6 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -1328,17 +1329,22 @@ struct Views {
 
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
+/// world. Readers share it; only a view not seen before (a new table entry)
+/// and a released resource take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
     ownerless: std::collections::VecDeque::new(),
 });
+
+/// The shapes of views of placed memory, by the numbers their records carry.
+/// Read without a lock: the title's job threads name some 190,000 views of
+/// placed memory a second, and the threads that translate its lists look up
+/// every slot of every draw (through the lock above `views_read` took them
+/// 30 to 40 ms a second each, WPR prof-own6).
+static PLACED_SHAPES: Shapes<{ SHAPES / shapes::BLOCK }> = Shapes::new();
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
@@ -1378,41 +1384,6 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
-/// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
-
-/// A hasher for [`Shape`]s: eight bytes at a time.
-#[derive(Default)]
-struct ShapeHasher(u64);
-
-impl std::hash::Hasher for ShapeHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 29)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-}
-
-thread_local! {
-    /// This thread's numbers of the shapes it has met ([`Views::shape`]).
-    /// Shapes are only ever added, and keep their number for the run, so a
-    /// number once known stays right. The title's job threads made views of
-    /// placed memory through the shared table's lock and a search of its
-    /// ordered map of 29-word keys every time: in the WPR trace prof-own6
-    /// (2026-11-29) 156 ms a second of their time was `descriptor::record`
-    /// (`views_read` 41, the map's search 36), while the title's main thread
-    /// waited for those jobs.
-    static SHAPE_NUMBERS: std::cell::RefCell<std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<ShapeHasher>>> =
-        std::cell::RefCell::new(std::collections::HashMap::default());
-}
-
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1422,7 +1393,9 @@ fn inline() -> bool {
 }
 
 /// Views named whole in their records since the start: constant buffer
-/// views, views of placed memory (for the memory line).
+/// views, views of placed memory (for the memory line of a diagnostics build:
+/// some 300,000 a second, on many threads).
+#[cfg(all(windows, feature = "diagnostics"))]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
@@ -1473,20 +1446,36 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
-/// Diagnostics: which words of placed views' shapes vary. Each new shape's
-/// 29 words (unordered, the resource's 14, the view's 14 without its
-/// address) go into a set per word, of at most 4,096 values; at 1,000 shapes
+/// Diagnostics: which words of placed views' shapes vary (called with every
+/// number named; a new one counts). Each new shape's 29 words (unordered, the resource's 14,
+/// the view's 14 without its address) go into a set per word, of at most 4,096 values; at 1,000 shapes
 /// and then every 50,000 the distinct values per word are logged, with the
 /// last shape's words. (Shapes were meant to be as many as the title has
 /// kinds of textures and buffers; run leak1 filled all 4,194,304.)
 #[cfg(all(windows, feature = "diagnostics"))]
-fn shape_census(shape: &Shape, count: usize) {
+fn shape_census(number: u32) {
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static SEEN: std::sync::Mutex<Vec<HashSet<u32>>> = std::sync::Mutex::new(Vec::new());
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    if number < NEXT.load(Relaxed) {
+        return;
+    }
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.is_empty() {
         seen.resize_with(29, HashSet::new);
     }
+    // (All up to it: another thread's may not have been counted yet.)
+    for n in NEXT.load(Relaxed)..=number {
+        if let Some(shape) = PLACED_SHAPES.get(n) {
+            count_shape(&mut seen, n as usize, shape);
+        }
+    }
+    NEXT.fetch_max(number + 1, Relaxed);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn count_shape(seen: &mut [std::collections::HashSet<u32>], count: usize, shape: &Shape) {
     let (unordered, resource, rest) = shape;
     let words: Vec<u32> = std::iter::once(u32::from(*unordered)).chain(resource.iter().copied()).chain(rest.iter().copied()).collect();
     for (set, &w) in seen.iter_mut().zip(&words) {
@@ -1513,23 +1502,6 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
-        }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        shape_census(&shape, self.shapes.len());
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1600,38 +1572,27 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before: this
-                    // thread's own numbers first ([`SHAPE_NUMBERS`]).
-                    let cached = SHAPE_NUMBERS.with(|c| c.borrow().get(&shape).copied());
-                    let shape = cached.or_else(|| {
-                        let known = views_read().shape_index.get(&shape).copied();
-                        let number = known.or_else(|| views_write().shape(shape));
-                        if let Some(number) = number {
-                            SHAPE_NUMBERS.with(|c| {
-                                let mut c = c.borrow_mut();
-                                if c.len() < SHAPES {
-                                    c.insert(shape, number);
-                                }
-                            });
-                        }
-                        number
-                    });
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                // (No number when the shapes are full: a table entry.)
+                if address >> PLACED_ADDRESS_BITS == 0
+                    && let Some(shape) = PLACED_SHAPES.number(&shape)
+                {
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    {
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        shape_census(shape);
                     }
+                    return placed_words(shape, address);
                 }
             }
             _ => {}
@@ -1673,7 +1634,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes likewise); then the entries that are constant
+/// a tree node) and for the shapes; then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record, or all of them with `VICTORY_VIEW_INLINE=0`), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -1683,7 +1644,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
+    let (shapes, shape_bytes) = PLACED_SHAPES.kept();
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -1697,11 +1658,10 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + shape_bytes as u64,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -2059,39 +2019,16 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
-/// The view of placed memory [`placed_words`] named, with the shape from this thread's copy
-/// ([`SHAPES_SEEN`]), the shared table read only for a shape this thread has
-/// not met: shapes are only added and never change, and the list-translating
-/// threads asked the table's lock for every slot of every draw
-/// (`views_read` ~30 ms a second each, WPR prof-own6).
+/// The view of placed memory [`placed_words`] named.
 fn placed_view(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
-    let shape = SHAPES_SEEN.with(|s| s.borrow().get(number).copied().flatten()).or_else(|| {
-        let shape = views_read().shapes.get(number).copied()?;
-        SHAPES_SEEN.with(|s| {
-            let mut s = s.borrow_mut();
-            if number < SHAPES {
-                if s.len() <= number {
-                    s.resize(number + 1, None);
-                }
-                s[number] = Some(shape);
-            }
-        });
-        Some(shape)
-    })?;
-    let (unordered, resource, rest) = shape;
+    let &(unordered, resource, rest) = PLACED_SHAPES.get((payload >> PLACED_ADDRESS_BITS) as u32)?;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
     desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
-}
-
-thread_local! {
-    /// This thread's copy of the shapes by number ([`placed_view`]).
-    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The words of the record at `handle`, if they are a view's.
@@ -2780,8 +2717,6 @@ mod tests {
             index: std::collections::BTreeMap::new(),
             by_resource: std::collections::BTreeMap::new(),
             free: Vec::new(),
-            shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
@@ -2875,7 +2810,7 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept).count();
+        let shapes = || (0..).map_while(|n| PLACED_SHAPES.get(n)).filter(|s| s.1 == kept).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
